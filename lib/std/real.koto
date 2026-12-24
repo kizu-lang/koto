@@ -1,0 +1,80 @@
+module StdReal
+
+import std.logic
+
+inductive Pos : Type {
+    xH : Pos,
+    xO : Pos -> Pos,
+    xI : Pos -> Pos
+}
+
+inductive Z : Type {
+    Z0 : Z,
+    Zpos : Pos -> Z,
+    Zneg : Pos -> Z
+}
+
+axiom Real : Type
+axiom Rrat : Z -> Pos -> Real
+axiom Rle : Real -> Real -> Prop
+axiom Rlt : Real -> Real -> Prop
+axiom Radd : Real -> Real -> Real
+axiom Rsub : Real -> Real -> Real
+axiom Rmul : Real -> Real -> Real
+axiom Rdiv : Real -> Real -> Real
+axiom Rneg : Real -> Real
+axiom Rabs : Real -> Real
+axiom Rsqrt : Real -> Real
+axiom Rexp : Real -> Real
+axiom Rsin : Real -> Real
+axiom Rcos : Real -> Real
+axiom Rln : Real -> Real
+axiom Ratan : Real -> Real
+axiom Rpi : Real
+axiom Re : Real
+axiom Rf32_round : Real -> Real
+axiom Rf32_add : Real -> Real -> Real
+axiom Rf32_sub : Real -> Real -> Real
+axiom Rf32_mul : Real -> Real -> Real
+axiom Rf32_div : Real -> Real -> Real
+axiom Rf32_sqrt : Real -> Real
+axiom Rf64_round : Real -> Real
+axiom Rf64_add : Real -> Real -> Real
+axiom Rf64_sub : Real -> Real -> Real
+axiom Rf64_mul : Real -> Real -> Real
+axiom Rf64_div : Real -> Real -> Real
+axiom Rf64_sqrt : Real -> Real
+
+theorem real_exp_ge_linear (x : Real) (hlo : Rle #-2 x) (hhi : Rle x #2)
+    : Rle (Radd #1 x) (Rexp x)
+{
+    numeric(max_boxes = 64, max_depth = 6)
+}
+
+theorem real_sin_le_x (x : Real) (hlo : Rle #0 x) (hhi : Rle x #3)
+    : Rle (Rsin x) x
+{
+    numeric(max_boxes = 64, max_depth = 6)
+}
+
+theorem real_ln_one_plus_le_x (x : Real) (hlo : Rle #0 x) (hhi : Rle x #3)
+    : Rle (Rln (Radd #1 x)) x
+{
+    numeric(max_boxes = 64, max_depth = 6)
+}
+
+theorem real_atan_le_x (x : Real) (hlo : Rle #0 x) (hhi : Rle x #4)
+    : Rle (Ratan x) x
+{
+    numeric(max_boxes = 64, max_depth = 6)
+}
+
+theorem real_pi_bounds : And (Rle #3.1415926 Rpi) (Rle Rpi #3.1415927)
+{
+    numeric
+}
+
+theorem real_e_bounds : And (Rle #2.7182818 Re) (Rle Re #2.7182819)
+{
+    numeric
+}

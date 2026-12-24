@@ -9,6 +9,7 @@ import koto::num;
 import koto::parser;
 import koto::prover;
 import koto::report;
+import koto::search;
 import koto::sim;
 import koto::theorem;
 import std::array;
@@ -594,5 +595,60 @@ test "Phase 2 transcendental interval prover verifies exact bounds and rejects f
             \\theorem t(x in [-1, 1]) ensures sin(x) <= x { interval() }
         ;
         testing::expect(!num::check_num_source(var r, bad_sin).ok);
+    }
+}
+
+test "Phase 3 module imports and verified std/prelude math library" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        let loaded = loader::load_with_includes_result(io_h, var r, "examples/math_stdlib_demo.koto");
+        testing::expect(loaded.ok);
+        testing::expect(cic::is_cic_source(loaded.content.as_bytes()));
+        let rep = cic::check_cic_source(var r, loaded.content.as_bytes());
+        testing::expect(rep.ok);
+        testing::expect(rep.decls_checked >= 100);
+        testing::expect(mem::contains(rep.cert_json.as_bytes(), "\"numeric_theorem\""));
+    }
+}
+
+test "Phase 3 multi-core parallel prover and certified global bound discovery" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        if loader::load_with_includes(io_h, var r, "examples/num_transcendental.koto") |src| {
+            let par = num::check_num_source_parallel(io_h, var r, src.as_bytes(), 4);
+            testing::expect(par.ok);
+            testing::expect_equal<i64>(7, par.results.len());
+            var i: i64 = 0;
+            while par.results.at(i) |nr| {
+                testing::expect(nr.passed);
+                testing::expect(nr.kernel_ok);
+                i = i + 1;
+            }
+        } else {
+            testing::expect(false);
+        }
+
+        if loader::load_with_includes(io_h, var r, "examples/num_discovery.koto") |dsrc| {
+            testing::expect(search::is_discover_source(dsrc.as_bytes()));
+            let drep = search::run_discover_source(io_h, var r, dsrc.as_bytes(), 4);
+            testing::expect(drep.ok);
+            testing::expect_equal<i64>(4, drep.results.len());
+            var i: i64 = 0;
+            while drep.results.at(i) |dr| {
+                testing::expect(dr.ok);
+                testing::expect(dr.kernel_ok);
+                testing::expect(dr.cert_boxes > 0);
+                i = i + 1;
+            }
+            testing::expect(mem::contains(drep.cert_json.as_bytes(), "\"koto-num-cert-v1\""));
+        } else {
+            testing::expect(false);
+        }
+
+        let bad_disc =
+            \\discover BadDisc
+            \\minimize bad_ln(x in [-1, 1]) objective ln(x) tol 1 / 100 max_boxes 64
+        ;
+        testing::expect(!search::run_discover_source(io_h, var r, bad_disc, 1).ok);
     }
 }

@@ -1,0 +1,124 @@
+module StdData
+
+import std.nat
+
+structure Prod (A B : Type) : Type {
+    fst : A,
+    snd : B
+}
+
+def fst {A B : Type} (p : Prod A B) : A := Prod.fst A B p
+
+def snd {A B : Type} (p : Prod A B) : B := Prod.snd A B p
+
+theorem prod_eta {A B : Type} (p : Prod A B) : Eq (Prod { fst := fst p, snd := snd p }) p {
+    cases p;
+    intros a b;
+    rfl
+}
+
+theorem prod_eq {A B : Type} {a1 a2 : A} {b1 b2 : B} (ha : Eq a1 a2) (hb : Eq b1 b2)
+    : Eq (Prod { fst := a1, snd := b1 }) (Prod { fst := a2, snd := b2 })
+{
+    rw [ha, hb];
+    rfl
+}
+
+inductive Option (A : Type) : Type {
+    none : Option A,
+    some : A -> Option A
+}
+
+inductive List (A : Type) : Type {
+    nil : List A,
+    cons : A -> List A -> List A
+}
+
+def list_append {A : Type} (xs ys : List A) : List A :=
+    match xs {
+        | nil => ys,
+        | cons x tl => List.cons A x (list_append tl ys)
+    }
+
+def list_length {A : Type} (xs : List A) : Nat :=
+    match xs {
+        | nil => Nat.zero,
+        | cons _ tl => Nat.succ (list_length tl)
+    }
+
+def list_map {A B : Type} (f : A -> B) (xs : List A) : List B :=
+    match xs {
+        | nil => List.nil B,
+        | cons x tl => List.cons B (f x) (list_map f tl)
+    }
+
+theorem list_append_nil {A : Type} (xs : List A) : Eq (list_append xs (List.nil A)) xs {
+    induction xs;
+    { rfl }
+    { intros x tl ih; rw [ih]; rfl }
+}
+
+theorem list_append_assoc {A : Type} (xs ys zs : List A)
+    : Eq (list_append (list_append xs ys) zs) (list_append xs (list_append ys zs))
+{
+    induction xs;
+    { rfl }
+    { intros x tl ih; rw [ih]; rfl }
+}
+
+theorem list_length_append {A : Type} (xs ys : List A)
+    : Eq (list_length (list_append xs ys)) (add (list_length xs) (list_length ys))
+{
+    induction xs;
+    { rfl }
+    { intros x tl ih; rw [ih]; rfl }
+}
+
+theorem list_map_id {A : Type} (xs : List A) : Eq (list_map (fun (x : A) => x) xs) xs {
+    induction xs;
+    { rfl }
+    { intros x tl ih; rw [ih]; rfl }
+}
+
+inductive Vec (A : Type) : Nat -> Type {
+    vnil : Vec A Nat.zero,
+    vcons : {n : Nat} -> A -> Vec A n -> Vec A (Nat.succ n)
+}
+
+def vhead {A : Type} {n : Nat} (v : Vec A (Nat.succ n)) : A :=
+    Vec.rec A (fun (k : Nat) (w : Vec A k) =>
+        match k {
+            | zero => Nat,
+            | succ _ => A
+        })
+        Nat.zero
+        (fun (k : Nat) (x : A) (xs : Vec A k) (ih : match k { | zero => Nat, | succ _ => A }) => x)
+        (Nat.succ n) v
+
+def vappend {A : Type} {m n : Nat} (xs : Vec A m) (ys : Vec A n) : Vec A (add m n) :=
+    match xs {
+        | vnil => ys,
+        | vcons k x tl => Vec.vcons A x (vappend tl ys)
+    }
+
+theorem vhead_vcons {A : Type} {n : Nat} (x : A) (xs : Vec A n) : Eq (vhead (Vec.vcons A x xs)) x {
+    rfl
+}
+
+theorem vappend_vnil {A : Type} {n : Nat} (ys : Vec A n) : Eq (vappend (Vec.vnil A) ys) ys {
+    rfl
+}
+
+inductive Acc (A : Type) (R : A -> A -> Prop) : A -> Prop {
+    intro : (x : A) -> ((y : A) -> R y x -> Acc A R y) -> Acc A R x
+}
+
+theorem wf_induction
+    {A : Type} (R : A -> A -> Prop) (P : A -> Prop)
+    (step : (x : A) -> ((y : A) -> R y x -> P y) -> P x)
+    (x : A) (hacc : Acc A R x)
+    : P x
+:=
+    Acc.rec A R (fun (z : A) (h : Acc A R z) => P z)
+        (fun (z : A) (f : (y : A) -> R y z -> Acc A R y) (ih : (y : A) -> R y z -> P y) => step z ih)
+        x hacc

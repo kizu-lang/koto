@@ -1,13 +1,29 @@
 import std::array;
+import std::fmt;
 import std::fs;
 import std::mem;
+import std::process;
 import std::string;
 
-/// Result of loading a .koto file and expanding its include directives.
+/// Result of loading a .koto file and expanding its include and import directives.
 pub struct LoadResult {
     pub ok: bool,
     pub content: string::String,
     pub error_msg: string::String,
+}
+
+struct ImportDirective {
+    matched: bool,
+    valid: bool,
+    is_relative: bool,
+    target: string::String,
+    error_msg: string::String,
+}
+
+struct HeaderSplit {
+    matched: bool,
+    header: string::String,
+    rest: string::String,
 }
 
 fn dirname_bytes(path: []u8) -> []u8 {
@@ -101,23 +117,66 @@ fn is_ws(ch: u8) -> bool {
     return ch == 32 or ch == 9 or ch == 13;
 }
 
-fn strip_line_comment(line: []u8) -> []u8 {
+fn is_ident_start(ch: u8) -> bool {
+    return (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95;
+}
+
+fn is_ident_cont(ch: u8) -> bool {
+    return is_ident_start(ch) or (ch >= 48 and ch <= 57);
+}
+
+fn strip_comments_line(
+    var r: mem::Region,
+    line: []u8,
+    var in_block_comment: bool,
+    line_no: i64,
+    var block_cmt_line: i64,
+) -> string::String {
     let n = mem::len(line);
+    var out = string::new(var r);
     var in_str = false;
     var i: i64 = 0;
     while i < n {
         let ch = line[i];
-        if ch == 34 {
-            in_str = !in_str;
-        } else if !in_str and ch == 47 and i + 1 < n and line[i + 1] == 47 {
-            if mem::slice(line, 0, i) |pre| {
-                return pre;
+        if in_block_comment {
+            if ch == 42 and i + 1 < n and line[i + 1] == 47 {
+                in_block_comment = false;
+                out.append_byte(var r, 32);
+                i = i + 2;
+            } else {
+                i = i + 1;
             }
-            return "";
+        } else if in_str {
+            out.append_byte(var r, ch);
+            if ch == 92 and i + 1 < n {
+                out.append_byte(var r, line[i + 1]);
+                i = i + 2;
+            } else if ch == 34 {
+                in_str = false;
+                i = i + 1;
+            } else {
+                i = i + 1;
+            }
+        } else {
+            if ch == 34 {
+                in_str = true;
+                out.append_byte(var r, ch);
+                i = i + 1;
+            } else if ch == 47 and i + 1 < n and line[i + 1] == 42 {
+                in_block_comment = true;
+                block_cmt_line = line_no;
+                i = i + 2;
+            } else if (ch == 47 and i + 1 < n and line[i + 1] == 47)
+                or (ch == 45 and i + 1 < n and line[i + 1] == 45)
+            {
+                break;
+            } else {
+                out.append_byte(var r, ch);
+                i = i + 1;
+            }
         }
-        i = i + 1;
     }
-    return line;
+    return move out;
 }
 
 fn trim_leading_ws(line: []u8) -> []u8 {
@@ -127,6 +186,17 @@ fn trim_leading_ws(line: []u8) -> []u8 {
         i = i + 1;
     }
     if mem::slice(line, i, n) |s| {
+        return s;
+    }
+    return "";
+}
+
+fn trim_trailing_ws(line: []u8) -> []u8 {
+    var end = mem::len(line);
+    while end > 0 and is_ws(line[end - 1]) {
+        end = end - 1;
+    }
+    if mem::slice(line, 0, end) |s| {
         return s;
     }
     return "";
@@ -144,11 +214,61 @@ fn starts_with_kw(trimmed: []u8, kw: []u8) -> bool {
     return is_ws(trimmed[klen]);
 }
 
-fn extract_include_path(line: []u8) -> ?[]u8 {
-    let no_cmt = strip_line_comment(line);
-    let trimmed = trim_leading_ws(no_cmt);
+fn validate_quoted_rel_path(var r: mem::Region, raw: []u8, kind: []u8, var err_msg: string::String) -> bool {
+    let n = mem::len(raw);
+    if n == 0 {
+        err_msg.clear();
+        err_msg.append_bytes(var r, "invalid ");
+        err_msg.append_bytes(var r, kind);
+        err_msg.append_bytes(var r, " path: empty path");
+        return false;
+    }
+    if raw[0] == 47 or raw[0] == 92 {
+        err_msg.clear();
+        err_msg.append_bytes(var r, "invalid ");
+        err_msg.append_bytes(var r, kind);
+        err_msg.append_bytes(var r, " path: absolute path not allowed");
+        return false;
+    }
+    var i: i64 = 0;
+    while i < n {
+        let seg_start = i;
+        while i < n and raw[i] != 47 and raw[i] != 92 {
+            if raw[i] == 0 {
+                err_msg.clear();
+                err_msg.append_bytes(var r, "invalid ");
+                err_msg.append_bytes(var r, kind);
+                err_msg.append_bytes(var r, " path: NUL byte in path");
+                return false;
+            }
+            i = i + 1;
+        }
+        if mem::slice(raw, seg_start, i) |seg| {
+            if mem::equal_bytes(seg, "..") {
+                err_msg.clear();
+                err_msg.append_bytes(var r, "invalid ");
+                err_msg.append_bytes(var r, kind);
+                err_msg.append_bytes(var r, " path: parent directory traversal '..' not allowed");
+                return false;
+            }
+        }
+        if i < n {
+            i = i + 1;
+        }
+    }
+    return true;
+}
+
+fn parse_include_directive(var r: mem::Region, cleaned: []u8) -> ImportDirective {
+    let trimmed = trim_trailing_ws(trim_leading_ws(cleaned));
     if !starts_with_kw(trimmed, "include") {
-        return null;
+        return ImportDirective {
+            matched: false,
+            valid: false,
+            is_relative: true,
+            target: string::new(var r),
+            error_msg: string::new(var r),
+        };
     }
     let n = mem::len(trimmed);
     var i: i64 = 7;
@@ -156,53 +276,440 @@ fn extract_include_path(line: []u8) -> ?[]u8 {
         i = i + 1;
     }
     if i >= n or trimmed[i] != 34 {
-        return null;
+        return ImportDirective {
+            matched: false,
+            valid: false,
+            is_relative: true,
+            target: string::new(var r),
+            error_msg: string::new(var r),
+        };
     }
     let start = i + 1;
     var j = start;
     while j < n and trimmed[j] != 34 {
+        if trimmed[j] == 0 {
+            let msg = string::from_bytes(var r, "invalid include path: NUL byte in path");
+            return ImportDirective {
+                matched: true,
+                valid: false,
+                is_relative: true,
+                target: string::new(var r),
+                error_msg: move msg,
+            };
+        }
         j = j + 1;
     }
     if j >= n {
-        return null;
+        let msg = string::from_bytes(var r, "invalid include path: unterminated quoted path");
+        return ImportDirective {
+            matched: true,
+            valid: false,
+            is_relative: true,
+            target: string::new(var r),
+            error_msg: move msg,
+        };
     }
     var k = j + 1;
     while k < n and is_ws(trimmed[k]) {
         k = k + 1;
     }
+    if k < n and trimmed[k] == 59 {
+        k = k + 1;
+        while k < n and is_ws(trimmed[k]) {
+            k = k + 1;
+        }
+    }
     if k < n {
-        return null;
+        let msg = string::from_bytes(var r, "invalid include path: unexpected trailing tokens");
+        return ImportDirective {
+            matched: true,
+            valid: false,
+            is_relative: true,
+            target: string::new(var r),
+            error_msg: move msg,
+        };
     }
-    if mem::slice(trimmed, start, j) |p| {
-        return p;
+    if mem::slice(trimmed, start, j) |raw| {
+        var v_err = string::new(var r);
+        if !validate_quoted_rel_path(var r, raw, "include", var v_err) {
+            return ImportDirective {
+                matched: true,
+                valid: false,
+                is_relative: true,
+                target: string::new(var r),
+                error_msg: move v_err,
+            };
+        }
+        let tgt = string::from_bytes(var r, raw);
+        return ImportDirective {
+            matched: true,
+            valid: true,
+            is_relative: true,
+            target: move tgt,
+            error_msg: string::new(var r),
+        };
     }
-    return null;
+    let msg = string::from_bytes(var r, "invalid include path: empty path");
+    return ImportDirective {
+        matched: true,
+        valid: false,
+        is_relative: true,
+        target: string::new(var r),
+        error_msg: move msg,
+    };
 }
 
-fn strip_leading_spec_decl(line: []u8) -> []u8 {
-    let no_cmt = strip_line_comment(line);
-    let trimmed = trim_leading_ws(no_cmt);
-    if !starts_with_kw(trimmed, "spec") {
-        return line;
+fn is_valid_dotted_module(bytes: []u8) -> bool {
+    let n = mem::len(bytes);
+    if n == 0 {
+        return false;
+    }
+    var seg_len: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        let ch = bytes[i];
+        if ch == 46 {
+            if seg_len == 0 {
+                return false;
+            }
+            seg_len = 0;
+        } else {
+            if seg_len == 0 {
+                if !is_ident_start(ch) {
+                    return false;
+                }
+            } else {
+                if !is_ident_cont(ch) {
+                    return false;
+                }
+            }
+            seg_len = seg_len + 1;
+        }
+        i = i + 1;
+    }
+    return seg_len > 0;
+}
+
+fn parse_import_directive(var r: mem::Region, cleaned: []u8) -> ImportDirective {
+    let trimmed = trim_trailing_ws(trim_leading_ws(cleaned));
+    let n0 = mem::len(trimmed);
+    if !mem::starts_with(trimmed, "import") {
+        return ImportDirective {
+            matched: false,
+            valid: false,
+            is_relative: false,
+            target: string::new(var r),
+            error_msg: string::new(var r),
+        };
+    }
+    if n0 > 6 and !is_ws(trimmed[6]) and trimmed[6] != 59 and trimmed[6] != 34 {
+        return ImportDirective {
+            matched: false,
+            valid: false,
+            is_relative: false,
+            target: string::new(var r),
+            error_msg: string::new(var r),
+        };
+    }
+    var end = n0;
+    if end > 0 and trimmed[end - 1] == 59 {
+        end = end - 1;
+        while end > 0 and is_ws(trimmed[end - 1]) {
+            end = end - 1;
+        }
+    }
+    var i: i64 = 6;
+    while i < end and is_ws(trimmed[i]) {
+        i = i + 1;
+    }
+    if i >= end {
+        let msg = string::from_bytes(var r, "invalid import directive: missing target");
+        return ImportDirective {
+            matched: true,
+            valid: false,
+            is_relative: false,
+            target: string::new(var r),
+            error_msg: move msg,
+        };
+    }
+    if mem::slice(trimmed, i, end) |rest| {
+        let rlen = mem::len(rest);
+        if rlen > 0 and rest[0] == 34 {
+            var j: i64 = 1;
+            while j < rlen and rest[j] != 34 {
+                if rest[j] == 0 {
+                    let msg = string::from_bytes(var r, "invalid import path: NUL byte in path");
+                    return ImportDirective {
+                        matched: true,
+                        valid: false,
+                        is_relative: true,
+                        target: string::new(var r),
+                        error_msg: move msg,
+                    };
+                }
+                j = j + 1;
+            }
+            if j >= rlen or j + 1 != rlen {
+                let msg = string::from_bytes(var r, "invalid import path: malformed quoted path");
+                return ImportDirective {
+                    matched: true,
+                    valid: false,
+                    is_relative: true,
+                    target: string::new(var r),
+                    error_msg: move msg,
+                };
+            }
+            if mem::slice(rest, 1, j) |raw| {
+                var v_err = string::new(var r);
+                if !validate_quoted_rel_path(var r, raw, "import", var v_err) {
+                    return ImportDirective {
+                        matched: true,
+                        valid: false,
+                        is_relative: true,
+                        target: string::new(var r),
+                        error_msg: move v_err,
+                    };
+                }
+                var tgt = string::from_bytes(var r, raw);
+                if !mem::ends_with(raw, ".koto") and !mem::ends_with(raw, ".kspec") {
+                    tgt.append_bytes(var r, ".koto");
+                }
+                return ImportDirective {
+                    matched: true,
+                    valid: true,
+                    is_relative: true,
+                    target: move tgt,
+                    error_msg: string::new(var r),
+                };
+            }
+            let msg = string::from_bytes(var r, "invalid import path: empty path");
+            return ImportDirective {
+                matched: true,
+                valid: false,
+                is_relative: true,
+                target: string::new(var r),
+                error_msg: move msg,
+            };
+        }
+
+        if !is_valid_dotted_module(rest) {
+            var msg = string::from_bytes(var r, "invalid import module path: ");
+            msg.append_bytes(var r, rest);
+            return ImportDirective {
+                matched: true,
+                valid: false,
+                is_relative: false,
+                target: string::new(var r),
+                error_msg: move msg,
+            };
+        }
+        let tgt = string::from_bytes(var r, rest);
+        return ImportDirective {
+            matched: true,
+            valid: true,
+            is_relative: false,
+            target: move tgt,
+            error_msg: string::new(var r),
+        };
+    }
+    let msg = string::from_bytes(var r, "invalid import directive: missing target");
+    return ImportDirective {
+        matched: true,
+        valid: false,
+        is_relative: false,
+        target: string::new(var r),
+        error_msg: move msg,
+    };
+}
+
+fn dotted_to_rel_file(var r: mem::Region, dotted: []u8) -> string::String {
+    var out = string::new(var r);
+    let n = mem::len(dotted);
+    var i: i64 = 0;
+    while i < n {
+        let ch = dotted[i];
+        if ch == 46 {
+            out.append_byte(var r, 47);
+        } else {
+            out.append_byte(var r, ch);
+        }
+        i = i + 1;
+    }
+    out.append_bytes(var r, ".koto");
+    return move out;
+}
+
+fn path_exists(io: Io, path: []u8) -> bool {
+    if fs::exists(io, path) |ok| {
+        return ok;
+    } else |_| {
+        return false;
+    }
+}
+
+fn is_project_root_dir(io: Io, var r: mem::Region, dir: []u8) -> bool {
+    let kt = join_rel_path(var r, dir, "kizu.toml");
+    if path_exists(io, kt.as_bytes()) {
+        return true;
+    }
+    let git = join_rel_path(var r, dir, ".git");
+    if path_exists(io, git.as_bytes()) {
+        return true;
+    }
+    return false;
+}
+
+fn resolve_library_module(
+    io: Io,
+    var r: mem::Region,
+    base_dir: []u8,
+    dotted: []u8,
+    var out_path: string::String,
+) -> bool {
+    let mod_rel = dotted_to_rel_file(var r, dotted);
+    let mod_rel_b = mod_rel.as_bytes();
+
+    if process::env("KOTO_LIB_DIR") |env_dir| {
+        if mem::len(env_dir) > 0 {
+            let cand = join_rel_path(var r, env_dir, mod_rel_b);
+            if path_exists(io, cand.as_bytes()) {
+                out_path.clear();
+                out_path.append_bytes(var r, cand.as_bytes());
+                return true;
+            }
+        }
+    }
+
+    var cur_dir = string::from_bytes(var r, base_dir);
+    var level: i64 = 0;
+    while level <= 6 {
+        if is_project_root_dir(io, var r, cur_dir.as_bytes()) {
+            let cand_lib = join_rel_path(var r, cur_dir.as_bytes(), "lib");
+            let cand_file = join_rel_path(var r, cand_lib.as_bytes(), mod_rel_b);
+            if path_exists(io, cand_file.as_bytes()) {
+                out_path.clear();
+                out_path.append_bytes(var r, cand_file.as_bytes());
+                return true;
+            }
+            break;
+        }
+        if mem::equal_bytes(cur_dir.as_bytes(), "/") {
+            break;
+        }
+        cur_dir = join_rel_path(var r, cur_dir.as_bytes(), "..");
+        level = level + 1;
+    }
+
+    let cwd_cand = join_rel_path(var r, "lib", mod_rel_b);
+    if path_exists(io, cwd_cand.as_bytes()) {
+        out_path.clear();
+        out_path.append_bytes(var r, cwd_cand.as_bytes());
+        return true;
+    }
+
+    var walk_dir = string::from_bytes(var r, base_dir);
+    var wlevel: i64 = 0;
+    while wlevel <= 6 {
+        let cand_lib = join_rel_path(var r, walk_dir.as_bytes(), "lib");
+        let cand_file = join_rel_path(var r, cand_lib.as_bytes(), mod_rel_b);
+        if path_exists(io, cand_file.as_bytes()) {
+            out_path.clear();
+            out_path.append_bytes(var r, cand_file.as_bytes());
+            return true;
+        }
+        if is_project_root_dir(io, var r, walk_dir.as_bytes()) or path_exists(io, cand_lib.as_bytes()) {
+            break;
+        }
+        if mem::equal_bytes(walk_dir.as_bytes(), "/") {
+            break;
+        }
+        walk_dir = join_rel_path(var r, walk_dir.as_bytes(), "..");
+        wlevel = wlevel + 1;
+    }
+
+    return false;
+}
+
+fn split_leading_header_decl(var r: mem::Region, cleaned: []u8) -> HeaderSplit {
+    let trimmed = trim_trailing_ws(trim_leading_ws(cleaned));
+    var klen: i64 = 0;
+    if starts_with_kw(trimmed, "spec") {
+        klen = 4;
+    } else if starts_with_kw(trimmed, "module") {
+        klen = 6;
+    } else if starts_with_kw(trimmed, "numeric") {
+        klen = 7;
+    } else if starts_with_kw(trimmed, "discover") {
+        klen = 8;
+    } else {
+        return HeaderSplit {
+            matched: false,
+            header: string::new(var r),
+            rest: string::new(var r),
+        };
     }
     let n = mem::len(trimmed);
-    var i: i64 = 4;
+    var i: i64 = klen;
     while i < n and is_ws(trimmed[i]) {
         i = i + 1;
     }
-    while i < n and !is_ws(trimmed[i]) {
+    if i >= n or !is_ident_start(trimmed[i]) {
+        return HeaderSplit {
+            matched: false,
+            header: string::new(var r),
+            rest: string::new(var r),
+        };
+    }
+    while i < n and is_ident_cont(trimmed[i]) {
         i = i + 1;
     }
+    let header_end = i;
     while i < n and is_ws(trimmed[i]) {
         i = i + 1;
     }
-    if i >= n {
-        return "";
+    if i < n and trimmed[i] == 59 {
+        i = i + 1;
+        while i < n and is_ws(trimmed[i]) {
+            i = i + 1;
+        }
     }
-    if mem::slice(trimmed, i, n) |rest| {
-        return rest;
+    var hdr = string::new(var r);
+    if mem::slice(trimmed, 0, header_end) |hb| {
+        hdr.append_bytes(var r, hb);
     }
-    return "";
+    var rst = string::new(var r);
+    if i < n {
+        if mem::slice(trimmed, i, n) |rb| {
+            rst.append_bytes(var r, rb);
+        }
+    }
+    return HeaderSplit {
+        matched: true,
+        header: move hdr,
+        rest: move rst,
+    };
+}
+
+fn set_loc_err(
+    var r: mem::Region,
+    var err_msg: string::String,
+    file: []u8,
+    line_no: i64,
+    msg: []u8,
+    detail: []u8,
+) {
+    err_msg.clear();
+    if mem::len(file) > 0 {
+        err_msg.append_bytes(var r, file);
+        err_msg.append_byte(var r, 58);
+        if line_no > 0 {
+            fmt::append_i64(var r, var err_msg, line_no);
+            err_msg.append_byte(var r, 58);
+        }
+        err_msg.append_byte(var r, 32);
+    }
+    err_msg.append_bytes(var r, msg);
+    err_msg.append_bytes(var r, detail);
 }
 
 fn has_path(list: array::Array<string::String>, target: []u8) -> bool {
@@ -234,7 +741,10 @@ fn expand_rec(
     var r: mem::Region,
     file_path: []u8,
     is_root: bool,
+    via_import: bool,
     depth: i64,
+    caller_file: []u8,
+    caller_line: i64,
     var out: string::String,
     var active: array::Array<string::String>,
     var loaded: array::Array<string::String>,
@@ -242,28 +752,45 @@ fn expand_rec(
 ) -> bool {
     let norm = normalize_path(var r, file_path);
     let norm_b = norm.as_bytes();
-    if depth > 16 {
-        err_msg.clear();
-        err_msg.append_bytes(var r, "include nesting depth exceeded: ");
-        err_msg.append_bytes(var r, norm_b);
+    var key = string::from_bytes(var r, norm_b);
+    if fs::real_path(io, var r, norm_b) |rp| {
+        key = move rp;
+    } else |_| {
+    }
+    let key_b = key.as_bytes();
+    let err_file = if mem::len(caller_file) > 0 { caller_file } else { norm_b };
+    let err_line = if caller_line > 0 { caller_line } else { 1 };
+    if depth > 32 {
+        if via_import {
+            set_loc_err(var r, var err_msg, err_file, err_line, "import nesting depth exceeded: ", key_b);
+        } else {
+            set_loc_err(var r, var err_msg, err_file, err_line, "include nesting depth exceeded: ", key_b);
+        }
         return false;
     }
-    if has_path(active, norm_b) {
-        err_msg.clear();
-        err_msg.append_bytes(var r, "circular include detected: ");
-        err_msg.append_bytes(var r, norm_b);
+    if has_path(active, key_b) {
+        if via_import {
+            set_loc_err(var r, var err_msg, err_file, err_line, "circular import detected: ", key_b);
+        } else {
+            set_loc_err(var r, var err_msg, err_file, err_line, "circular include detected: ", key_b);
+        }
         return false;
     }
-    if has_path(loaded, norm_b) {
+    if has_path(loaded, key_b) {
         return true;
     }
-    let a_copy = string::from_bytes(var r, norm_b);
+    let a_copy = string::from_bytes(var r, key_b);
     active.push(var r, move a_copy);
 
-    if fs::read_file(io, var r, norm_b, mem::Limit::Bytes(4 * 1024 * 1024)) |raw| {
+    if fs::read_file(io, var r, key_b, mem::Limit::Bytes(4 * 1024 * 1024)) |raw| {
         let bytes = raw.as_bytes();
-        let base_dir = dirname_bytes(norm_b);
+        let base_dir = dirname_bytes(key_b);
         let n = mem::len(bytes);
+        var header_done = false;
+        var pre_imports = string::new(var r);
+        var in_block_comment = false;
+        var block_cmt_line: i64 = 0;
+        var line_no: i64 = 1;
         var line_start: i64 = 0;
         while line_start < n {
             var line_end = line_start;
@@ -271,52 +798,137 @@ fn expand_rec(
                 line_end = line_end + 1;
             }
             if mem::slice(bytes, line_start, line_end) |line| {
-                if extract_include_path(line) |inc_rel| {
-                    let inc_path = join_rel_path(var r, base_dir, inc_rel);
-                    if !expand_rec(io, var r, inc_path.as_bytes(), false, depth + 1, var out, var active, var loaded, var err_msg) {
+                let cleaned = strip_comments_line(var r, line, var in_block_comment, line_no, var block_cmt_line);
+                let cleaned_b = cleaned.as_bytes();
+                let inc = parse_include_directive(var r, cleaned_b);
+                if inc.matched {
+                    if !inc.valid {
+                        set_loc_err(var r, var err_msg, norm_b, line_no, inc.error_msg.as_bytes(), "");
                         return false;
                     }
-                    out.append_byte(var r, 10);
+                    let inc_path = join_rel_path(var r, base_dir, inc.target.as_bytes());
+                    if is_root and !header_done {
+                        if !expand_rec(io, var r, inc_path.as_bytes(), false, false, depth + 1, norm_b, line_no, var pre_imports, var active, var loaded, var err_msg) {
+                            return false;
+                        }
+                        pre_imports.append_byte(var r, 10);
+                    } else {
+                        if !expand_rec(io, var r, inc_path.as_bytes(), false, false, depth + 1, norm_b, line_no, var out, var active, var loaded, var err_msg) {
+                            return false;
+                        }
+                        out.append_byte(var r, 10);
+                    }
                 } else {
-                    if !is_root {
-                        let kept = strip_leading_spec_decl(line);
-                        if mem::len(kept) > 0 {
-                            out.append_bytes(var r, kept);
+                    let imp = parse_import_directive(var r, cleaned_b);
+                    if imp.matched {
+                        if !imp.valid {
+                            set_loc_err(var r, var err_msg, norm_b, line_no, imp.error_msg.as_bytes(), "");
+                            return false;
+                        }
+                        var imp_path = string::new(var r);
+                        if imp.is_relative {
+                            let rp = join_rel_path(var r, base_dir, imp.target.as_bytes());
+                            imp_path.append_bytes(var r, rp.as_bytes());
+                        } else {
+                            if !resolve_library_module(io, var r, base_dir, imp.target.as_bytes(), var imp_path) {
+                                set_loc_err(var r, var err_msg, norm_b, line_no, "module not found: ", imp.target.as_bytes());
+                                return false;
+                            }
+                        }
+                        if is_root and !header_done {
+                            if !expand_rec(io, var r, imp_path.as_bytes(), false, true, depth + 1, norm_b, line_no, var pre_imports, var active, var loaded, var err_msg) {
+                                return false;
+                            }
+                            pre_imports.append_byte(var r, 10);
+                        } else {
+                            if !expand_rec(io, var r, imp_path.as_bytes(), false, true, depth + 1, norm_b, line_no, var out, var active, var loaded, var err_msg) {
+                                return false;
+                            }
                             out.append_byte(var r, 10);
                         }
+                    } else if !header_done {
+                        let probe = trim_leading_ws(cleaned_b);
+                        if mem::len(probe) > 0 {
+                            let hs = split_leading_header_decl(var r, cleaned_b);
+                            header_done = true;
+                            if is_root {
+                                if hs.matched {
+                                    out.append_bytes(var r, hs.header.as_bytes());
+                                    out.append_byte(var r, 10);
+                                    if pre_imports.len() > 0 {
+                                        out.append_bytes(var r, pre_imports.as_bytes());
+                                        pre_imports.clear();
+                                    }
+                                    if hs.rest.len() > 0 {
+                                        out.append_bytes(var r, hs.rest.as_bytes());
+                                        out.append_byte(var r, 10);
+                                    }
+                                } else {
+                                    if pre_imports.len() > 0 {
+                                        out.append_bytes(var r, pre_imports.as_bytes());
+                                        pre_imports.clear();
+                                    }
+                                    out.append_bytes(var r, cleaned_b);
+                                    out.append_byte(var r, 10);
+                                }
+                            } else {
+                                if hs.matched {
+                                    if hs.rest.len() > 0 {
+                                        out.append_bytes(var r, hs.rest.as_bytes());
+                                        out.append_byte(var r, 10);
+                                    }
+                                } else {
+                                    out.append_bytes(var r, cleaned_b);
+                                    out.append_byte(var r, 10);
+                                }
+                            }
+                        } else {
+                            if !is_root or pre_imports.len() == 0 {
+                                out.append_byte(var r, 10);
+                            } else {
+                                pre_imports.append_byte(var r, 10);
+                            }
+                        }
                     } else {
-                        out.append_bytes(var r, line);
+                        out.append_bytes(var r, cleaned_b);
                         out.append_byte(var r, 10);
                     }
                 }
             }
+            line_no = line_no + 1;
             line_start = line_end + 1;
         }
+        if in_block_comment {
+            set_loc_err(var r, var err_msg, norm_b, block_cmt_line, "unterminated block comment", "");
+            return false;
+        }
+        if is_root and pre_imports.len() > 0 {
+            out.append_bytes(var r, pre_imports.as_bytes());
+            pre_imports.clear();
+        }
         active = pop_path(var r, active);
-        let l_copy = string::from_bytes(var r, norm_b);
+        let l_copy = string::from_bytes(var r, key_b);
         loaded.push(var r, move l_copy);
         return true;
     } else |_| {
-        err_msg.clear();
-        err_msg.append_bytes(var r, "cannot read file ");
-        err_msg.append_bytes(var r, norm_b);
+        set_loc_err(var r, var err_msg, err_file, err_line, "cannot read file ", norm_b);
         return false;
     }
 }
 
-/// Loads a .koto file and expands any `include "..."` directives with structured error reporting.
+/// Loads a .koto file and expands any `include "..."` or `import ...` directives with structured error reporting.
 pub fn load_with_includes_result(io: Io, var r: mem::Region, path: []u8) -> LoadResult {
     var out = string::new(var r);
     var active = array::new<string::String>(var r);
     var loaded = array::new<string::String>(var r);
     var err_msg = string::new(var r);
-    if expand_rec(io, var r, path, true, 0, var out, var active, var loaded, var err_msg) {
+    if expand_rec(io, var r, path, true, false, 0, "", 0, var out, var active, var loaded, var err_msg) {
         return LoadResult { ok: true, content: move out, error_msg: move err_msg };
     }
     return LoadResult { ok: false, content: move out, error_msg: move err_msg };
 }
 
-/// Loads a .koto file and expands any `include "..."` directives into one source buffer.
+/// Loads a .koto file and expands any `include "..."` or `import ...` directives into one source buffer.
 pub fn load_with_includes(io: Io, var r: mem::Region, path: []u8) -> ?string::String {
     let res = load_with_includes_result(io, var r, path);
     if res.ok {

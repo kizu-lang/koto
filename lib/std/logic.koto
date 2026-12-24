@@ -1,0 +1,112 @@
+module StdLogic
+
+inductive False : Prop {
+}
+
+inductive True : Prop {
+    intro : True
+}
+
+def Not (P : Prop) : Prop := P -> False
+
+inductive And (P Q : Prop) : Prop {
+    intro : P -> Q -> And P Q
+}
+
+inductive Or (P Q : Prop) : Prop {
+    inl : P -> Or P Q,
+    inr : Q -> Or P Q
+}
+
+def Iff (P Q : Prop) : Prop := And (P -> Q) (Q -> P)
+
+inductive Exists {A : Type} (P : A -> Prop) : Prop {
+    intro : (w : A) -> P w -> Exists P
+}
+
+inductive Eq {A : Type} (x : A) : A -> Prop {
+    refl : Eq x x
+}
+
+theorem eq_symm {A : Type} {x y : A} (h : Eq x y) : Eq y x {
+    rw [h];
+    rfl
+}
+
+theorem eq_trans {A : Type} {x y z : A} (h1 : Eq x y) (h2 : Eq y z) : Eq x z {
+    rw [h1];
+    exact h2
+}
+
+theorem eq_cong {A B : Type} (f : A -> B) {x y : A} (h : Eq x y) : Eq (f x) (f y) {
+    rw [h];
+    rfl
+}
+
+theorem ex_falso {P : Prop} (h : False) : P {
+    cases h
+}
+
+theorem modus_ponens {P Q : Prop} (hp : P) (hpq : P -> Q) : Q {
+    exact hpq hp
+}
+
+theorem and_intro {P Q : Prop} (hp : P) (hq : Q) : And P Q {
+    split;
+    { exact hp }
+    { exact hq }
+}
+
+theorem and_left {P Q : Prop} (h : And P Q) : P {
+    cases h;
+    intros hp hq;
+    exact hp
+}
+
+theorem and_right {P Q : Prop} (h : And P Q) : Q {
+    cases h;
+    intros hp hq;
+    exact hq
+}
+
+theorem and_comm {P Q : Prop} (h : And P Q) : And Q P {
+    cases h;
+    intros hp hq;
+    split;
+    { exact hq }
+    { exact hp }
+}
+
+theorem or_comm {P Q : Prop} (h : Or P Q) : Or Q P {
+    cases h;
+    { intro hp; right; exact hp }
+    { intro hq; left; exact hq }
+}
+
+theorem iff_refl (P : Prop) : Iff P P {
+    split;
+    { intro hp; exact hp }
+    { intro hp; exact hp }
+}
+
+theorem iff_symm {P Q : Prop} (h : Iff P Q) : Iff Q P {
+    cases h;
+    intros hpq hqp;
+    split;
+    { exact hqp }
+    { exact hpq }
+}
+
+theorem not_not_intro {P : Prop} (hp : P) : Not (Not P) {
+    intro hnp;
+    exact hnp hp
+}
+
+theorem exists_map {A : Type} {P Q : A -> Prop}
+    (f : (x : A) -> P x -> Q x) (h : Exists P) : Exists Q
+{
+    cases h;
+    intros w pw;
+    exists w;
+    exact f w pw
+}

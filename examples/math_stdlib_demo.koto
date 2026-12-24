@@ -1,0 +1,51 @@
+module MathStdlibDemo
+
+import std.prelude
+
+theorem nat_mul_rearrange (a b c : Nat) : Eq (mul (mul a b) c) (mul b (mul a c)) {
+    rw [mul_comm a b, mul_assoc b a c]; rfl
+}
+
+theorem list_three_append_len {A : Type} (xs ys zs : List A)
+    : Eq (list_length (list_append (list_append xs ys) zs))
+         (add (list_length xs) (add (list_length ys) (list_length zs)))
+{
+    rw [list_append_assoc xs ys zs, list_length_append xs (list_append ys zs), list_length_append ys zs]; rfl
+}
+
+theorem group_double_inv_cancel {G : Type} [Group G] (a b c : G)
+    (h : Eq (Monoid.mul a (Group.inv (Group.inv b))) (Monoid.mul a c)) : Eq b c
+{
+    rw [<- group_inv_inv b]; exact group_mul_left_cancel a (Group.inv (Group.inv b)) c h
+}
+
+theorem prod_nat_monoid_unit (p : Prod Nat Nat) : Eq (Monoid.mul Monoid.one p) p {
+    exact Monoid.one_mul p
+}
+
+theorem comm_monoid_mul_comm_unit {M : Type} [CommMonoid M] (a b : M)
+    : Eq (Monoid.mul (Monoid.mul a Monoid.one) b) (Monoid.mul b a)
+{
+    rw [Monoid.mul_one a, CommMonoid.mul_comm a b]; rfl
+}
+
+theorem demo_pi_and_e_bounds
+    : And (And (Rle #3.1415926 Rpi) (Rle Rpi #3.1415927))
+          (And (Rle #2.7182818 Re) (Rle Re #2.7182819))
+{
+    split; { exact real_pi_bounds } { exact real_e_bounds }
+}
+
+theorem demo_cos_quadratic_bound (x : Real) (hlo : Rle #-1 x) (hhi : Rle x #1)
+    : Rle (Rsub #1 (Rdiv (Rmul x x) #2)) (Rcos x)
+{
+    numeric(max_boxes = 256, max_depth = 10)
+}
+
+theorem demo_real_bounds_bundle (x : Real) (hlo_e : Rle #-2 x) (hhi_e : Rle x #2)
+    (hlo_s : Rle #0 x) (hhi_s : Rle x #3)
+    : And (Rle (Radd #1 x) (Rexp x)) (And (Rle (Rsin x) x) (Rle (Rln (Radd #1 x)) x))
+{
+    split; { exact real_exp_ge_linear x hlo_e hhi_e }
+    { split; { exact real_sin_le_x x hlo_s hhi_s } { exact real_ln_one_plus_le_x x hlo_s hhi_s } }
+}

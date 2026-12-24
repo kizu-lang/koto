@@ -1195,7 +1195,7 @@ class Kernel:
             var_domains.append((f"v{len(var_domains)}", lo_q, hi_q))
 
         if not var_fvs:
-            raise CicError("numeric reflection: theorem must quantify at least one bounded Real variable")
+            var_domains.append(("__const", Fraction(0, 1), Fraction(0, 1)))
 
         req_asts = []
         while True:

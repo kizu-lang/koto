@@ -9,6 +9,7 @@ import koto::num;
 import koto::parser;
 import koto::prover;
 import koto::report;
+import koto::search;
 import koto::sim;
 import koto::theorem;
 import std::array;
@@ -125,11 +126,12 @@ fn append_state_brief(
 
 fn print_usage(handle: Io) -> io::Error!void {
     try io::write_stdout_line(handle, "Usage:");
-    try io::write_stdout_line(handle, "  koto check <file.koto> [--html <out.html>] [--cert <out.json>] [--mermaid] [--allow-truncated]");
-    try io::write_stdout_line(handle, "  koto sim   <file.koto> [--seed N] [--count N] [--steps N]");
-    try io::write_stdout_line(handle, "  koto trace <file.koto> [--seed N] [--count N] [--steps N] [-o <out.json>]");
-    try io::write_stdout_line(handle, "  koto smt2  <file.koto> [-o <out.smt2>]");
-    try io::write_stdout_line(handle, "  koto export-cert <file.koto> [-o <out.json>]");
+    try io::write_stdout_line(handle, "  koto check    <file.koto> [--jobs N] [--html <out.html>] [--cert <out.json>] [--mermaid] [--allow-truncated]");
+    try io::write_stdout_line(handle, "  koto discover <file.koto> [--jobs N] [--cert <out.json>] [--emit-num <out.koto>]");
+    try io::write_stdout_line(handle, "  koto sim      <file.koto> [--seed N] [--count N] [--steps N]");
+    try io::write_stdout_line(handle, "  koto trace    <file.koto> [--seed N] [--count N] [--steps N] [-o <out.json>]");
+    try io::write_stdout_line(handle, "  koto smt2     <file.koto> [-o <out.smt2>]");
+    try io::write_stdout_line(handle, "  koto export-cert <file.koto> [--jobs N] [-o <out.json>]");
     try io::write_stdout_line(handle, "  koto import-machine <name> <table.json> [-o <out.koto>]");
     return;
 }
@@ -203,12 +205,13 @@ fn main() -> io::Error!process::ExitStatus {
         }
 
         let is_check = mem::equal_bytes(cmd_bytes, "check");
+        let is_discover = mem::equal_bytes(cmd_bytes, "discover");
         let is_trace = mem::equal_bytes(cmd_bytes, "trace");
         let is_sim = mem::equal_bytes(cmd_bytes, "sim");
         let is_smt2 = mem::equal_bytes(cmd_bytes, "smt2");
         let is_cert = mem::equal_bytes(cmd_bytes, "export-cert");
         var start_idx: i64 = 0;
-        if is_check or is_trace or is_sim or is_smt2 or is_cert {
+        if is_check or is_discover or is_trace or is_sim or is_smt2 or is_cert {
             start_idx = 1;
         } else if !mem::ends_with(cmd_bytes, ".koto") and !mem::ends_with(cmd_bytes, ".kspec") {
             try io::write_stderr(handle, "error: unknown subcommand ");
@@ -220,12 +223,14 @@ fn main() -> io::Error!process::ExitStatus {
         var spec_path = string::new(var r);
         var html_path = string::new(var r);
         var cert_path = string::new(var r);
+        var emit_num_path = string::new(var r);
         var out_path = string::new(var r);
         var emit_mermaid = false;
         var allow_truncated = false;
         var seed: i64 = 1;
         var count: i64 = 100;
         var steps: i64 = 25;
+        var jobs: i64 = 1;
 
         var i = start_idx;
         while argv.at(i) |arg| {
@@ -246,6 +251,32 @@ fn main() -> io::Error!process::ExitStatus {
                     cert_path.append_bytes(var r, cp.as_bytes());
                 } else {
                     try io::write_stderr_line(handle, "error: missing argument for --cert");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--emit-num") {
+                i = i + 1;
+                if argv.at(i) |ep| {
+                    emit_num_path.clear();
+                    emit_num_path.append_bytes(var r, ep.as_bytes());
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --emit-num");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--jobs") or mem::equal_bytes(s, "-j") {
+                i = i + 1;
+                if argv.at(i) |jv| {
+                    if parse_strict_i64(jv.as_bytes()) |v| {
+                        if v < 1 {
+                            try io::write_stderr_line(handle, "error: --jobs must be at least 1");
+                            return process::ExitStatus::Specific(2);
+                        }
+                        jobs = v;
+                    } else {
+                        try io::write_stderr_line(handle, "error: invalid integer for --jobs");
+                        return process::ExitStatus::Specific(2);
+                    }
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --jobs");
                     return process::ExitStatus::Specific(2);
                 }
             } else if mem::equal_bytes(s, "-o") {
@@ -329,6 +360,10 @@ fn main() -> io::Error!process::ExitStatus {
         }
 
         let src_bytes = loaded.content.as_bytes();
+        if is_discover and !search::is_discover_source(src_bytes) {
+            try io::write_stderr_line(handle, "error: input file is not a `discover` specification");
+            return process::ExitStatus::Specific(2);
+        }
         if cic::is_cic_source(src_bytes) {
             let t0 = time::monotonic_millis(handle);
             let crep = cic::check_cic_source(var r, src_bytes);
@@ -390,9 +425,89 @@ fn main() -> io::Error!process::ExitStatus {
             return process::ExitStatus::Specific(1);
         }
 
+        if search::is_discover_source(src_bytes) or is_discover {
+            let t0 = time::monotonic_millis(handle);
+            let drep = search::run_discover_source(handle, var r, src_bytes, jobs);
+            let elapsed = time::monotonic_millis(handle) - t0;
+            if is_cert {
+                if !drep.ok {
+                    try io::write_stderr(handle, "discover error: ");
+                    try io::write_stderr_line(handle, drep.error_msg.as_bytes());
+                    return process::ExitStatus::Specific(1);
+                }
+                if out_path.len() > 0 {
+                    if fs::write_file(handle, out_path.as_bytes(), drep.cert_json.as_bytes()) {
+                        return process::ExitStatus::Specific(0);
+                    } else |_| {
+                        try io::write_stderr_line(handle, "error: failed to write cert JSON");
+                        return process::ExitStatus::Specific(2);
+                    }
+                }
+                try io::write_stdout(handle, drep.cert_json.as_bytes());
+                return process::ExitStatus::Specific(0);
+            }
+            var summary = string::new(var r);
+            summary.append_bytes(var r, "discover (");
+            fmt::append_i64(var r, var summary, drep.results.len());
+            summary.append_bytes(var r, " objectives, ");
+            fmt::append_i64(var r, var summary, elapsed);
+            summary.append_bytes(var r, "ms)\n");
+            var ri: i64 = 0;
+            while drep.results.at(ri) |dr| {
+                summary.append_bytes(var r, "  ");
+                summary.append_bytes(var r, dr.kind.as_bytes());
+                summary.append_bytes(var r, "  ");
+                summary.append_bytes(var r, dr.name.as_bytes());
+                if dr.ok and dr.kernel_ok {
+                    summary.append_bytes(var r, "  PASS [");
+                    summary.append_bytes(var r, dr.best_lo.as_bytes());
+                    summary.append_bytes(var r, ", ");
+                    summary.append_bytes(var r, dr.best_hi.as_bytes());
+                    summary.append_bytes(var r, "] at ");
+                    summary.append_bytes(var r, dr.witness_point.as_bytes());
+                    summary.append_bytes(var r, " (explored=");
+                    fmt::append_i64(var r, var summary, dr.boxes_explored);
+                    summary.append_bytes(var r, ", cert_boxes=");
+                    fmt::append_i64(var r, var summary, dr.cert_boxes);
+                    summary.append_bytes(var r, ")\n");
+                } else {
+                    summary.append_bytes(var r, "  FAIL (");
+                    summary.append_bytes(var r, dr.error_msg.as_bytes());
+                    summary.append_bytes(var r, ")\n");
+                }
+                ri = ri + 1;
+            }
+            if !drep.ok and drep.error_msg.len() > 0 {
+                summary.append_bytes(var r, "  error     ");
+                summary.append_bytes(var r, drep.error_msg.as_bytes());
+                summary.append_byte(var r, 10);
+            }
+            try io::write_stdout(handle, summary.as_bytes());
+            if emit_num_path.len() > 0 and drep.ok {
+                if fs::write_file(handle, emit_num_path.as_bytes(), drep.generated_numeric_src.as_bytes()) {
+                    try io::write_stdout(handle, "  numeric   wrote ");
+                    try io::write_stdout_line(handle, emit_num_path.as_bytes());
+                } else |_| {
+                    try io::write_stderr_line(handle, "error: failed to write generated numeric file");
+                    return process::ExitStatus::Specific(2);
+                }
+            }
+            if cert_path.len() > 0 and drep.ok {
+                if fs::write_file(handle, cert_path.as_bytes(), drep.cert_json.as_bytes()) {
+                    try io::write_stdout(handle, "  certs     wrote ");
+                    try io::write_stdout_line(handle, cert_path.as_bytes());
+                } else |_| {
+                    try io::write_stderr_line(handle, "error: failed to write cert JSON");
+                    return process::ExitStatus::Specific(2);
+                }
+            }
+            if drep.ok { return process::ExitStatus::Specific(0); }
+            return process::ExitStatus::Specific(1);
+        }
+
         if num::is_num_source(src_bytes) {
             let t0 = time::monotonic_millis(handle);
-            let nrep = num::check_num_source(var r, src_bytes);
+            let nrep = num::check_num_source_parallel(handle, var r, src_bytes, jobs);
             let elapsed = time::monotonic_millis(handle) - t0;
             if is_cert {
                 if !nrep.ok {

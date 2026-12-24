@@ -1,0 +1,150 @@
+module StdNat
+
+import std.logic
+
+inductive Bool : Type {
+    false : Bool,
+    true : Bool
+}
+
+def not_bool (b : Bool) : Bool :=
+    match b {
+        | false => Bool.true,
+        | true => Bool.false
+    }
+
+def and_bool (a b : Bool) : Bool :=
+    match a {
+        | false => Bool.false,
+        | true => b
+    }
+
+def or_bool (a b : Bool) : Bool :=
+    match a {
+        | false => b,
+        | true => Bool.true
+    }
+
+theorem not_not_bool (b : Bool) : Eq (not_bool (not_bool b)) b {
+    cases b;
+    { rfl }
+    { rfl }
+}
+
+inductive Nat : Type {
+    zero : Nat,
+    succ : Nat -> Nat
+}
+
+def pred (n : Nat) : Nat :=
+    match n {
+        | zero => Nat.zero,
+        | succ k => k
+    }
+
+def is_zero (n : Nat) : Bool :=
+    match n {
+        | zero => Bool.true,
+        | succ _ => Bool.false
+    }
+
+def add (m n : Nat) : Nat :=
+    match m {
+        | zero => n,
+        | succ k => Nat.succ (add k n)
+    }
+
+def mul (m n : Nat) : Nat :=
+    match m {
+        | zero => Nat.zero,
+        | succ k => add n (mul k n)
+    }
+
+theorem add_zero_left (n : Nat) : Eq (add Nat.zero n) n {
+    rfl
+}
+
+theorem add_zero_right (n : Nat) : Eq (add n Nat.zero) n {
+    induction n;
+    { rfl }
+    { intros k ih; rw [ih]; rfl }
+}
+
+theorem add_succ_left (m n : Nat) : Eq (add (Nat.succ m) n) (Nat.succ (add m n)) {
+    rfl
+}
+
+theorem add_succ_right (m n : Nat) : Eq (add m (Nat.succ n)) (Nat.succ (add m n)) {
+    induction m;
+    { rfl }
+    { intros k ih; rw [ih]; rfl }
+}
+
+theorem add_comm (m n : Nat) : Eq (add m n) (add n m) {
+    induction m;
+    { rw [add_zero_right n]; rfl }
+    { intros k ih; rw [add_succ_right n k, ih]; rfl }
+}
+
+theorem add_assoc (a b c : Nat) : Eq (add (add a b) c) (add a (add b c)) {
+    induction a;
+    { rfl }
+    { intros k ih; rw [ih]; rfl }
+}
+
+theorem add_left_comm (a b c : Nat) : Eq (add a (add b c)) (add b (add a c)) {
+    rw [<- add_assoc a b c, add_comm a b, add_assoc b a c];
+    rfl
+}
+
+theorem mul_zero_left (n : Nat) : Eq (mul Nat.zero n) Nat.zero {
+    rfl
+}
+
+theorem mul_zero_right (n : Nat) : Eq (mul n Nat.zero) Nat.zero {
+    induction n;
+    { rfl }
+    { intros k ih; rw [ih]; rfl }
+}
+
+theorem mul_succ_left (m n : Nat) : Eq (mul (Nat.succ m) n) (add n (mul m n)) {
+    rfl
+}
+
+theorem mul_succ_right (m n : Nat) : Eq (mul m (Nat.succ n)) (add m (mul m n)) {
+    induction m;
+    { rfl }
+    { intros k ih; rw [ih, add_left_comm n k (mul k n)]; rfl }
+}
+
+theorem mul_one_left (n : Nat) : Eq (mul (Nat.succ Nat.zero) n) n {
+    exact add_zero_right n
+}
+
+theorem mul_one_right (n : Nat) : Eq (mul n (Nat.succ Nat.zero)) n {
+    rw [mul_succ_right n Nat.zero, mul_zero_right n, add_zero_right n];
+    rfl
+}
+
+theorem mul_comm (m n : Nat) : Eq (mul m n) (mul n m) {
+    induction m;
+    { rw [mul_zero_right n]; rfl }
+    { intros k ih; rw [mul_succ_right n k, ih]; rfl }
+}
+
+theorem mul_add_right (a b c : Nat) : Eq (mul (add a b) c) (add (mul a c) (mul b c)) {
+    induction a;
+    { rfl }
+    { intros k ih; rw [ih, add_assoc c (mul k c) (mul b c)]; rfl }
+}
+
+theorem mul_add_left (a b c : Nat) : Eq (mul a (add b c)) (add (mul a b) (mul a c)) {
+    rw [mul_comm a (add b c), mul_add_right b c a, mul_comm b a, mul_comm c a];
+    rfl
+}
+
+theorem mul_assoc (a b c : Nat) : Eq (mul (mul a b) c) (mul a (mul b c)) {
+    induction a;
+    { rfl }
+    { intros k ih; rw [mul_add_right b (mul k b) c, ih]; rfl }
+}

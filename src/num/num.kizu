@@ -3,6 +3,7 @@ import std::array;
 import std::fmt;
 import std::mem;
 import std::string;
+import std::thread;
 
 /// Closed exact rational interval [lo, hi] with invariant lo <= hi.
 pub struct Interval {
@@ -574,7 +575,12 @@ fn build_ln2_iv_scaled(var r: mem::Region, scale: bigint::BigInt, limbs10: i64) 
     };
 }
 
-fn build_float_consts(var r: mem::Region) -> FloatConsts {
+fn build_float_consts_from_core(
+    var r: mem::Region,
+    pi_sc: ScaledIv,
+    move e_b: Interval,
+    move ln2_b: Interval,
+) -> FloatConsts {
     let sbits: i64 = 64;
     let tlimbs: i64 = 4;
     let tbits: i64 = 128;
@@ -587,7 +593,6 @@ fn build_float_consts(var r: mem::Region) -> FloatConsts {
     let p192 = bigint::big_pow2_u64(var r, 192);
     let p256 = bigint::big_pow2_u64(var r, 256);
 
-    let pi_sc = build_pi_scaled(var r, t_scale);
     let pi_b = Interval {
         lo: bigint::rat_make_pow10_limbs(var r, pi_sc.lo, tlimbs),
         hi: bigint::rat_make_pow10_limbs(var r, pi_sc.hi, tlimbs),
@@ -637,9 +642,6 @@ fn build_float_consts(var r: mem::Region) -> FloatConsts {
         c_min_arr.push(var r, move cmin);
         m = m + 1;
     }
-
-    let e_b = build_e_iv_scaled(var r, t_scale, tlimbs);
-    let ln2_b = build_ln2_iv_scaled(var r, t_scale, tlimbs);
 
     let o32_sig = bigint::big_from_i64(var r, 33554431);
     let o32_pow = bigint::big_pow2_u64(var r, 103);
@@ -707,6 +709,16 @@ fn build_float_consts(var r: mem::Region) -> FloatConsts {
         eps_f64: move eps64,
         delta_f64: move del64,
     };
+}
+
+fn build_float_consts(var r: mem::Region) -> FloatConsts {
+    let tlimbs: i64 = 4;
+    let one = bigint::big_from_i64(var r, 1);
+    let t_scale = bigint::big_shl_limbs(var r, one, tlimbs);
+    let pi_sc = build_pi_scaled(var r, t_scale);
+    let e_b = build_e_iv_scaled(var r, t_scale, tlimbs);
+    let ln2_b = build_ln2_iv_scaled(var r, t_scale, tlimbs);
+    return build_float_consts_from_core(var r, pi_sc, move e_b, move ln2_b);
 }
 
 fn BigRat_from_int(var r: mem::Region, n: bigint::BigInt, one: bigint::BigInt) -> bigint::BigRat {
@@ -7289,7 +7301,7 @@ fn narrow_box_rec(
     spec: NumSpec,
     fc: FloatConsts,
     var tc: TrigCache,
-    thm: NumTheorem,
+    vars: array::Array<NumVarDomain>,
     req_eid: i64,
     var cur_box: array::Array<Interval>,
     widen_bits: i64,
@@ -7305,19 +7317,19 @@ fn narrow_box_rec(
         return false;
     }
     if op == NumOp::And {
-        if narrow_box_rec(var r, spec, fc, var tc, thm, a, var cur_box, widen_bits) {
+        if narrow_box_rec(var r, spec, fc, var tc, vars, a, var cur_box, widen_bits) {
             return true;
         }
-        return narrow_box_rec(var r, spec, fc, var tc, thm, b, var cur_box, widen_bits);
+        return narrow_box_rec(var r, spec, fc, var tc, vars, b, var cur_box, widen_bits);
     }
     if !is_cmp_op(op) or op == NumOp::Ne {
         return false;
     }
     let dummy_box = array::new<Interval>(var r);
-    let lv_idx = find_thm_var_idx(thm.vars, a, spec);
+    let lv_idx = find_thm_var_idx(vars, a, spec);
     if lv_idx >= 0 {
-        var env = make_box_val_env(var r, thm.vars, cur_box);
-        let rr = eval_real_expr(var r, spec, fc, var tc, b, var env, thm.vars, dummy_box, false, widen_bits);
+        var env = make_box_val_env(var r, vars, cur_box);
+        let rr = eval_real_expr(var r, spec, fc, var tc, b, var env, vars, dummy_box, false, widen_bits);
         if rr.ok {
             var old_lo = bigint::rat_zero(var r);
             var old_hi = bigint::rat_zero(var r);
@@ -7339,10 +7351,10 @@ fn narrow_box_rec(
             let _ = cur_box.replace(lv_idx, Interval { lo: move new_lo, hi: move new_hi });
         }
     }
-    let rv_idx = find_thm_var_idx(thm.vars, b, spec);
+    let rv_idx = find_thm_var_idx(vars, b, spec);
     if rv_idx >= 0 {
-        var env = make_box_val_env(var r, thm.vars, cur_box);
-        let lr = eval_real_expr(var r, spec, fc, var tc, a, var env, thm.vars, dummy_box, false, widen_bits);
+        var env = make_box_val_env(var r, vars, cur_box);
+        let lr = eval_real_expr(var r, spec, fc, var tc, a, var env, vars, dummy_box, false, widen_bits);
         if lr.ok {
             var old_lo = bigint::rat_zero(var r);
             var old_hi = bigint::rat_zero(var r);
@@ -7377,7 +7389,7 @@ fn narrow_box_by_requires(
     widen_bits: i64,
 ) -> NarrowOut {
     var cur = clone_box(var r, box_ivs);
-    let emp = narrow_box_rec(var r, spec, fc, var tc, thm, thm.req_expr, var cur, widen_bits);
+    let emp = narrow_box_rec(var r, spec, fc, var tc, thm.vars, thm.req_expr, var cur, widen_bits);
     return NarrowOut {
         empty: emp,
         box_ivs: move cur,
@@ -7545,7 +7557,13 @@ fn push_leaf_node(var r: mem::Region, var st: ProverState, kind: IvCertKind, box
     return id;
 }
 
-fn prove_box_rec(
+struct BoxStepOut {
+    outcome: i64,
+    split_v: i64,
+    mid: bigint::BigRat,
+}
+
+fn eval_single_box_step(
     var r: mem::Region,
     spec: NumSpec,
     fc: FloatConsts,
@@ -7554,29 +7572,27 @@ fn prove_box_rec(
     var st: ProverState,
     box_ivs: array::Array<Interval>,
     depth: i64,
-) -> i64 {
+) -> BoxStepOut {
     if st.failed {
-        return -1;
+        return BoxStepOut { outcome: 3, split_v: -1, mid: bigint::rat_zero(var r) };
     }
     if st.boxes_checked >= thm.max_boxes {
         st.failed = true;
         var msg = string::from_bytes(var r, "subdivision budget exhausted (max_boxes=");
         fmt::append_i64(var r, var msg, thm.max_boxes);
         msg.append_bytes(var r, ") on ");
-        region scratch_err(mem::page_backing()) {
-            let bb = format_box_brief(var scratch_err, thm.vars, box_ivs);
-            msg.append_bytes(var r, bb.as_bytes());
-        }
+        let bb2 = format_box_brief(var r, thm.vars, box_ivs);
+        msg.append_bytes(var r, bb2.as_bytes());
         st.err = move msg;
-        return -1;
+        return BoxStepOut { outcome: 3, split_v: -1, mid: bigint::rat_zero(var r) };
     }
     st.boxes_checked = st.boxes_checked + 1;
 
     var outcome: i64 = 0;
     var split_v: i64 = -1;
-    var mid = bigint::rat_zero(var r);
+    var fail_code: i64 = 0;
 
-    region scratch(mem::page_backing()) {
+    region scratch(r) {
         let trivial_req = is_trivial_true_expr(spec, thm.req_expr);
         var req_val = Kleene::True;
         if !trivial_req {
@@ -7607,19 +7623,7 @@ fn prove_box_rec(
                     if ens_res.val == Kleene::True {
                         outcome = 2;
                     } else if ens_res.val == Kleene::False and req_val == Kleene::True {
-                        var mid_box = array::with_capacity<Interval>(var scratch, box_ivs.len());
-                        var mi: i64 = 0;
-                        while box_ivs.at(mi) |iv| {
-                            let m = bigint::rat_midpoint(var scratch, iv.lo, iv.hi);
-                            let pt = iv_point(var scratch, m);
-                            mid_box.push(var scratch, move pt);
-                            mi = mi + 1;
-                        }
-                        st.failed = true;
-                        var msg = string::from_bytes(var r, "counterexample at ");
-                        let ws = format_point_witness(var scratch, thm.vars, mid_box);
-                        msg.append_bytes(var r, ws.as_bytes());
-                        st.err = move msg;
+                        fail_code = 1;
                         outcome = 3;
                     }
                 }
@@ -7637,33 +7641,18 @@ fn prove_box_rec(
                     }
                     let cex = check_point_counterexample(var scratch, spec, fc, var tc, thm, mid_pt_box);
                     if cex.len() > 0 {
-                        st.failed = true;
-                        st.err = string::from_bytes(var r, cex.as_bytes());
+                        fail_code = 2;
                         outcome = 3;
                     }
                 }
                 if outcome == 0 {
                     if depth >= thm.max_depth {
-                        st.failed = true;
-                        var msg = string::from_bytes(var r, "max_depth (");
-                        fmt::append_i64(var r, var msg, thm.max_depth);
-                        msg.append_bytes(var r, ") reached with unresolved box ");
-                        let bb = format_box_brief(var scratch, thm.vars, box_ivs);
-                        msg.append_bytes(var r, bb.as_bytes());
-                        st.err = move msg;
+                        fail_code = 3;
                         outcome = 3;
                     } else if split_v < 0 {
-                        st.failed = true;
-                        var msg = string::from_bytes(var r, "indeterminate goal on point box ");
-                        let bb = format_box_brief(var scratch, thm.vars, box_ivs);
-                        msg.append_bytes(var r, bb.as_bytes());
-                        st.err = move msg;
+                        fail_code = 4;
                         outcome = 3;
                     } else {
-                        if box_ivs.at(split_v) |sv_iv| {
-                            let m_sc = bigint::rat_midpoint(var scratch, sv_iv.lo, sv_iv.hi);
-                            mid = bigint::rat_clone(var r, m_sc);
-                        }
                         outcome = 4;
                     }
                 }
@@ -7671,23 +7660,78 @@ fn prove_box_rec(
         }
     }
 
-    if outcome == 1 {
-        return push_leaf_node(var r, var st, IvCertKind::PrunedLeaf, box_ivs);
-    }
-    if outcome == 2 {
-        return push_leaf_node(var r, var st, IvCertKind::VerifiedLeaf, box_ivs);
-    }
-    if outcome != 4 {
-        return -1;
+    if outcome == 3 {
+        st.failed = true;
+        if fail_code == 1 {
+            var mid_box = array::with_capacity<Interval>(var r, box_ivs.len());
+            var mi: i64 = 0;
+            while box_ivs.at(mi) |iv| {
+                let m = bigint::rat_midpoint(var r, iv.lo, iv.hi);
+                let pt = iv_point(var r, m);
+                mid_box.push(var r, move pt);
+                mi = mi + 1;
+            }
+            var msg = string::from_bytes(var r, "counterexample at ");
+            let ws = format_point_witness(var r, thm.vars, mid_box);
+            msg.append_bytes(var r, ws.as_bytes());
+            st.err = move msg;
+        } else if fail_code == 2 {
+            var mid_pt_box = array::with_capacity<Interval>(var r, box_ivs.len());
+            var j: i64 = 0;
+            while box_ivs.at(j) |iv| {
+                let mj = bigint::rat_midpoint(var r, iv.lo, iv.hi);
+                let pt = iv_point(var r, mj);
+                mid_pt_box.push(var r, move pt);
+                j = j + 1;
+            }
+            st.err = check_point_counterexample(var r, spec, fc, var tc, thm, mid_pt_box);
+        } else if fail_code == 3 {
+            var msg = string::from_bytes(var r, "max_depth (");
+            fmt::append_i64(var r, var msg, thm.max_depth);
+            msg.append_bytes(var r, ") reached with unresolved box ");
+            let bb = format_box_brief(var r, thm.vars, box_ivs);
+            msg.append_bytes(var r, bb.as_bytes());
+            st.err = move msg;
+        } else {
+            var msg = string::from_bytes(var r, "indeterminate goal on point box ");
+            let bb = format_box_brief(var r, thm.vars, box_ivs);
+            msg.append_bytes(var r, bb.as_bytes());
+            st.err = move msg;
+        }
+        return BoxStepOut { outcome: 3, split_v: -1, mid: bigint::rat_zero(var r) };
     }
 
+    var mid = bigint::rat_zero(var r);
+    if outcome == 4 {
+        if box_ivs.at(split_v) |sv_iv| {
+            mid = bigint::rat_midpoint(var r, sv_iv.lo, sv_iv.hi);
+        }
+    }
+
+    return BoxStepOut {
+        outcome: outcome,
+        split_v: split_v,
+        mid: move mid,
+    };
+}
+
+struct SplitBoxesPair {
+    left_box: array::Array<Interval>,
+    right_box: array::Array<Interval>,
+}
+
+fn split_box_at_var(
+    var r: mem::Region,
+    box_ivs: array::Array<Interval>,
+    split_v: i64,
+    mid: bigint::BigRat,
+) -> SplitBoxesPair {
     var blo = bigint::rat_zero(var r);
     var bhi = bigint::rat_zero(var r);
     if box_ivs.at(split_v) |sv_iv| {
         blo = bigint::rat_clone(var r, sv_iv.lo);
         bhi = bigint::rat_clone(var r, sv_iv.hi);
     }
-
     var left_box = array::with_capacity<Interval>(var r, box_ivs.len());
     var right_box = array::with_capacity<Interval>(var r, box_ivs.len());
     var j: i64 = 0;
@@ -7707,6 +7751,36 @@ fn prove_box_rec(
         }
         j = j + 1;
     }
+    return SplitBoxesPair {
+        left_box: move left_box,
+        right_box: move right_box,
+    };
+}
+
+fn prove_box_rec(
+    var r: mem::Region,
+    spec: NumSpec,
+    fc: FloatConsts,
+    var tc: TrigCache,
+    thm: NumTheorem,
+    var st: ProverState,
+    box_ivs: array::Array<Interval>,
+    depth: i64,
+) -> i64 {
+    let step = eval_single_box_step(var r, spec, fc, var tc, thm, var st, box_ivs, depth);
+    if step.outcome == 1 {
+        return push_leaf_node(var r, var st, IvCertKind::PrunedLeaf, box_ivs);
+    }
+    if step.outcome == 2 {
+        return push_leaf_node(var r, var st, IvCertKind::VerifiedLeaf, box_ivs);
+    }
+    if step.outcome != 4 {
+        return -1;
+    }
+
+    let split_v = step.split_v;
+    let mid = move step.mid;
+    let pair = split_box_at_var(var r, box_ivs, split_v, mid);
 
     let my_id = st.nodes.len();
     let cb = clone_box(var r, box_ivs);
@@ -7719,11 +7793,11 @@ fn prove_box_rec(
         right_id: -1,
     });
 
-    let lid = prove_box_rec(var r, spec, fc, var tc, thm, var st, left_box, depth + 1);
+    let lid = prove_box_rec(var r, spec, fc, var tc, thm, var st, pair.left_box, depth + 1);
     if st.failed {
         return -1;
     }
-    let rid = prove_box_rec(var r, spec, fc, var tc, thm, var st, right_box, depth + 1);
+    let rid = prove_box_rec(var r, spec, fc, var tc, thm, var st, pair.right_box, depth + 1);
     if st.failed {
         return -1;
     }
@@ -7856,7 +7930,7 @@ fn kernel_check_node(
             PrunedLeaf => {
                 var box_ok = false;
                 var leaf_ok = false;
-                region scratch(mem::page_backing()) {
+                region scratch(r) {
                     box_ok = boxes_equal_fast(nd.box_ivs, expected_box) or boxes_equal(var scratch, nd.box_ivs, expected_box);
                     if box_ok {
                         let kw = if thm.widen_bits > 192 { thm.widen_bits } else { 192 };
@@ -7884,7 +7958,7 @@ fn kernel_check_node(
             VerifiedLeaf => {
                 var box_ok = false;
                 var status: i64 = 0;
-                region scratch(mem::page_backing()) {
+                region scratch(r) {
                     box_ok = boxes_equal_fast(nd.box_ivs, expected_box) or boxes_equal(var scratch, nd.box_ivs, expected_box);
                     if box_ok {
                         let kw = if thm.widen_bits > 192 { thm.widen_bits } else { 192 };
@@ -8352,4 +8426,1730 @@ pub fn check_num_source(var r: mem::Region, src: []u8) -> NumReport {
         cert_json: move cjson,
         error_msg: move first_err,
     };
+}
+
+fn append_signed_i64_alloc(alloc: Allocator, var buf: array::Array<u8>, val: i64) -> mem::Error!void {
+    let neg_byte: u8 = if val < 0 { 1 } else { 0 };
+    try buf.push_alloc(alloc, neg_byte);
+    let mag: u64 = if val < 0 {
+        cast<u64>(0 - (val + 1)) + 1
+    } else {
+        cast<u64>(val)
+    };
+    var b: u64 = 0;
+    while b < 8 {
+        let byte = cast<u8>((mag >> (b * 8)) & 255);
+        try buf.push_alloc(alloc, byte);
+        b = b + 1;
+    }
+    return;
+}
+
+struct ReadI64Out {
+    ok: bool,
+    val: i64,
+    next_pos: i64,
+}
+
+fn read_signed_i64(bytes: []u8, pos: i64) -> ReadI64Out {
+    let total = mem::len(bytes);
+    if pos < 0 or pos + 9 > total {
+        return ReadI64Out { ok: false, val: 0, next_pos: pos };
+    }
+    let is_neg = bytes[pos] != 0;
+    var mag: u64 = 0;
+    var b: i64 = 0;
+    while b < 8 {
+        let part = cast<u64>(bytes[pos + 1 + b]);
+        mag = mag | (part << cast<u64>(b * 8));
+        b = b + 1;
+    }
+    let max_pos: u64 = 9223372036854775807;
+    if !is_neg {
+        if mag > max_pos {
+            return ReadI64Out { ok: false, val: 0, next_pos: pos };
+        }
+        return ReadI64Out { ok: true, val: cast<i64>(mag), next_pos: pos + 9 };
+    }
+    if mag == 0 or mag - 1 > max_pos {
+        return ReadI64Out { ok: false, val: 0, next_pos: pos };
+    }
+    let v = 0 - cast<i64>(mag - 1) - 1;
+    return ReadI64Out { ok: true, val: v, next_pos: pos + 9 };
+}
+
+fn encode_bigint_alloc(alloc: Allocator, var buf: array::Array<u8>, b: bigint::BigInt) -> mem::Error!void {
+    let nb: u8 = if b.neg { 1 } else { 0 };
+    try buf.push_alloc(alloc, nb);
+    let n = b.limbs.len();
+    try append_signed_i64_alloc(alloc, var buf, n);
+    let sl = b.limbs.as_slice();
+    var i: i64 = 0;
+    while i < n {
+        try append_signed_i64_alloc(alloc, var buf, sl[i]);
+        i = i + 1;
+    }
+    return;
+}
+
+struct DecodeBigIntOut {
+    ok: bool,
+    val: bigint::BigInt,
+    next_pos: i64,
+}
+
+fn decode_bigint_reg(var r: mem::Region, bytes: []u8, pos: i64) -> DecodeBigIntOut {
+    let total = mem::len(bytes);
+    if pos < 0 or pos + 1 > total {
+        return DecodeBigIntOut { ok: false, val: bigint::big_zero(var r), next_pos: pos };
+    }
+    let neg = bytes[pos] != 0;
+    let nr = read_signed_i64(bytes, pos + 1);
+    if !nr.ok or nr.val < 0 or nr.val > 1000000 {
+        return DecodeBigIntOut { ok: false, val: bigint::big_zero(var r), next_pos: pos };
+    }
+    let count = nr.val;
+    var cur = nr.next_pos;
+    if count == 0 {
+        return DecodeBigIntOut { ok: true, val: bigint::big_zero(var r), next_pos: cur };
+    }
+    var limbs = array::with_capacity<i64>(var r, count);
+    var i: i64 = 0;
+    while i < count {
+        let lr = read_signed_i64(bytes, cur);
+        if !lr.ok {
+            return DecodeBigIntOut { ok: false, val: bigint::big_zero(var r), next_pos: pos };
+        }
+        limbs.push(var r, lr.val);
+        cur = lr.next_pos;
+        i = i + 1;
+    }
+    return DecodeBigIntOut {
+        ok: true,
+        val: bigint::BigInt { neg: neg, limbs: move limbs },
+        next_pos: cur,
+    };
+}
+
+fn encode_rat_alloc(alloc: Allocator, var buf: array::Array<u8>, q: bigint::BigRat) -> mem::Error!void {
+    try encode_bigint_alloc(alloc, var buf, q.num);
+    try encode_bigint_alloc(alloc, var buf, q.den);
+    return;
+}
+
+struct DecodeRatOut {
+    ok: bool,
+    val: bigint::BigRat,
+    next_pos: i64,
+}
+
+fn decode_rat_reg(var r: mem::Region, bytes: []u8, pos: i64) -> DecodeRatOut {
+    let nr = decode_bigint_reg(var r, bytes, pos);
+    if !nr.ok {
+        return DecodeRatOut { ok: false, val: bigint::rat_zero(var r), next_pos: pos };
+    }
+    let dr = decode_bigint_reg(var r, bytes, nr.next_pos);
+    if !dr.ok {
+        return DecodeRatOut { ok: false, val: bigint::rat_zero(var r), next_pos: pos };
+    }
+    return DecodeRatOut {
+        ok: true,
+        val: bigint::BigRat { num: move nr.val, den: move dr.val },
+        next_pos: dr.next_pos,
+    };
+}
+
+fn encode_iv_alloc(alloc: Allocator, var buf: array::Array<u8>, iv: Interval) -> mem::Error!void {
+    try encode_rat_alloc(alloc, var buf, iv.lo);
+    try encode_rat_alloc(alloc, var buf, iv.hi);
+    return;
+}
+
+struct DecodeIvOut {
+    ok: bool,
+    val: Interval,
+    next_pos: i64,
+}
+
+fn decode_iv_reg(var r: mem::Region, bytes: []u8, pos: i64) -> DecodeIvOut {
+    let lr = decode_rat_reg(var r, bytes, pos);
+    if !lr.ok {
+        return DecodeIvOut { ok: false, val: zero_iv(var r), next_pos: pos };
+    }
+    let hr = decode_rat_reg(var r, bytes, lr.next_pos);
+    if !hr.ok {
+        return DecodeIvOut { ok: false, val: zero_iv(var r), next_pos: pos };
+    }
+    return DecodeIvOut {
+        ok: true,
+        val: Interval { lo: move lr.val, hi: move hr.val },
+        next_pos: hr.next_pos,
+    };
+}
+
+fn encode_box_alloc(alloc: Allocator, var buf: array::Array<u8>, box_ivs: array::Array<Interval>) -> mem::Error!void {
+    let n = box_ivs.len();
+    try append_signed_i64_alloc(alloc, var buf, n);
+    var i: i64 = 0;
+    while box_ivs.at(i) |iv| {
+        try encode_iv_alloc(alloc, var buf, iv);
+        i = i + 1;
+    }
+    return;
+}
+
+struct DecodeBoxOut {
+    ok: bool,
+    val: array::Array<Interval>,
+    next_pos: i64,
+}
+
+fn decode_box_reg(var r: mem::Region, bytes: []u8, pos: i64) -> DecodeBoxOut {
+    let nr = read_signed_i64(bytes, pos);
+    if !nr.ok or nr.val < 0 or nr.val > 65536 {
+        return DecodeBoxOut { ok: false, val: array::new<Interval>(var r), next_pos: pos };
+    }
+    let count = nr.val;
+    var cur = nr.next_pos;
+    var out = array::with_capacity<Interval>(var r, count);
+    var i: i64 = 0;
+    while i < count {
+        let ir = decode_iv_reg(var r, bytes, cur);
+        if !ir.ok {
+            return DecodeBoxOut { ok: false, val: array::new<Interval>(var r), next_pos: pos };
+        }
+        out.push(var r, move ir.val);
+        cur = ir.next_pos;
+        i = i + 1;
+    }
+    return DecodeBoxOut { ok: true, val: move out, next_pos: cur };
+}
+
+fn encode_fast_consts_alloc(var r: mem::Region, alloc: Allocator, var buf: array::Array<u8>, fc: FloatConsts) -> mem::Error!void {
+    let pi_sc_lo = rat_to_scaled_floor(var r, fc.pi_iv.lo, fc.trans_limbs);
+    let pi_sc_hi = rat_to_scaled_ceil(var r, fc.pi_iv.hi, fc.trans_limbs);
+    try encode_bigint_alloc(alloc, var buf, pi_sc_lo);
+    try encode_bigint_alloc(alloc, var buf, pi_sc_hi);
+    try encode_iv_alloc(alloc, var buf, fc.e_iv);
+    try encode_iv_alloc(alloc, var buf, fc.ln2_iv);
+    return;
+}
+
+fn decode_fast_consts_reg(var r: mem::Region, bytes: []u8) -> ?FloatConsts {
+    let plo = decode_bigint_reg(var r, bytes, 0);
+    if !plo.ok {
+        return null;
+    }
+    let phi = decode_bigint_reg(var r, bytes, plo.next_pos);
+    if !phi.ok {
+        return null;
+    }
+    let er = decode_iv_reg(var r, bytes, phi.next_pos);
+    if !er.ok {
+        return null;
+    }
+    let lr = decode_iv_reg(var r, bytes, er.next_pos);
+    if !lr.ok {
+        return null;
+    }
+    let pi_sc = ScaledIv { lo: move plo.val, hi: move phi.val };
+    return build_float_consts_from_core(var r, pi_sc, move er.val, move lr.val);
+}
+
+fn encode_subproof_alloc(
+    alloc: Allocator,
+    var buf: array::Array<u8>,
+    failed: bool,
+    boxes_checked: i64,
+    root_id: i64,
+    err_bytes: []u8,
+    nodes: array::Array<IvCertNode>,
+) -> mem::Error!void {
+    try buf.push_alloc(alloc, if failed { 1 } else { 0 });
+    try append_signed_i64_alloc(alloc, var buf, boxes_checked);
+    try append_signed_i64_alloc(alloc, var buf, root_id);
+    let elen = mem::len(err_bytes);
+    try append_signed_i64_alloc(alloc, var buf, elen);
+    if elen > 0 {
+        try buf.push_bytes_alloc(alloc, err_bytes);
+    }
+    if failed {
+        try append_signed_i64_alloc(alloc, var buf, 0);
+        return;
+    }
+    let nn = nodes.len();
+    try append_signed_i64_alloc(alloc, var buf, nn);
+    var i: i64 = 0;
+    while nodes.at(i) |nd| {
+        let kb: u8 = match nd.kind {
+            VerifiedLeaf => 0,
+            PrunedLeaf => 1,
+            Split => 2,
+        };
+        try buf.push_alloc(alloc, kb);
+        try encode_box_alloc(alloc, var buf, nd.box_ivs);
+        if nd.kind == IvCertKind::Split {
+            try append_signed_i64_alloc(alloc, var buf, nd.split_var);
+            try encode_rat_alloc(alloc, var buf, nd.split_mid);
+            try append_signed_i64_alloc(alloc, var buf, nd.left_id);
+            try append_signed_i64_alloc(alloc, var buf, nd.right_id);
+        }
+        i = i + 1;
+    }
+    return;
+}
+
+struct DecodedSubProof {
+    ok: bool,
+    failed: bool,
+    boxes_checked: i64,
+    root_id: i64,
+    err: string::String,
+    nodes: array::Array<IvCertNode>,
+}
+
+fn bad_decoded_subproof(var r: mem::Region) -> DecodedSubProof {
+    return DecodedSubProof {
+        ok: false,
+        failed: true,
+        boxes_checked: 0,
+        root_id: -1,
+        err: string::from_bytes(var r, "corrupted worker sub-certificate buffer"),
+        nodes: array::new<IvCertNode>(var r),
+    };
+}
+
+fn decode_subproof_reg(var r: mem::Region, bytes: []u8) -> DecodedSubProof {
+    let total = mem::len(bytes);
+    if total < 1 {
+        return bad_decoded_subproof(var r);
+    }
+    let failed = bytes[0] != 0;
+    let br = read_signed_i64(bytes, 1);
+    if !br.ok {
+        return bad_decoded_subproof(var r);
+    }
+    let rr = read_signed_i64(bytes, br.next_pos);
+    if !rr.ok {
+        return bad_decoded_subproof(var r);
+    }
+    let er = read_signed_i64(bytes, rr.next_pos);
+    if !er.ok or er.val < 0 or er.next_pos + er.val > total {
+        return bad_decoded_subproof(var r);
+    }
+    let err_end = er.next_pos + er.val;
+    let err_str = string::from_bytes(var r, bytes[er.next_pos..err_end]);
+    let nr = read_signed_i64(bytes, err_end);
+    if !nr.ok or nr.val < 0 or nr.val > 1000000 {
+        return bad_decoded_subproof(var r);
+    }
+    let nn = nr.val;
+    var cur = nr.next_pos;
+    var nodes = array::with_capacity<IvCertNode>(var r, nn);
+    var i: i64 = 0;
+    while i < nn {
+        if cur >= total {
+            return bad_decoded_subproof(var r);
+        }
+        let kb = bytes[cur];
+        if kb > 2 {
+            return bad_decoded_subproof(var r);
+        }
+        cur = cur + 1;
+        let kind = if kb == 0 {
+            IvCertKind::VerifiedLeaf
+        } else if kb == 1 {
+            IvCertKind::PrunedLeaf
+        } else {
+            IvCertKind::Split
+        };
+        let bx = decode_box_reg(var r, bytes, cur);
+        if !bx.ok {
+            return bad_decoded_subproof(var r);
+        }
+        cur = bx.next_pos;
+        if kind == IvCertKind::Split {
+            let svr = read_signed_i64(bytes, cur);
+            if !svr.ok {
+                return bad_decoded_subproof(var r);
+            }
+            let mr = decode_rat_reg(var r, bytes, svr.next_pos);
+            if !mr.ok {
+                return bad_decoded_subproof(var r);
+            }
+            let lr = read_signed_i64(bytes, mr.next_pos);
+            if !lr.ok {
+                return bad_decoded_subproof(var r);
+            }
+            let rir = read_signed_i64(bytes, lr.next_pos);
+            if !rir.ok {
+                return bad_decoded_subproof(var r);
+            }
+            cur = rir.next_pos;
+            nodes.push(var r, IvCertNode {
+                kind: IvCertKind::Split,
+                box_ivs: move bx.val,
+                split_var: svr.val,
+                split_mid: move mr.val,
+                left_id: lr.val,
+                right_id: rir.val,
+            });
+        } else {
+            let zm = bigint::rat_zero(var r);
+            nodes.push(var r, IvCertNode {
+                kind: kind,
+                box_ivs: move bx.val,
+                split_var: -1,
+                split_mid: move zm,
+                left_id: -1,
+                right_id: -1,
+            });
+        }
+        i = i + 1;
+    }
+    if cur != total {
+        return bad_decoded_subproof(var r);
+    }
+    return DecodedSubProof {
+        ok: true,
+        failed: failed,
+        boxes_checked: br.val,
+        root_id: rr.val,
+        err: move err_str,
+        nodes: move nodes,
+    };
+}
+
+struct FrontierSlot {
+    parent_node_id: i64,
+    is_right_child: bool,
+    depth: i64,
+    box_ivs: array::Array<Interval>,
+}
+
+struct TheoremProbePlan {
+    resolved: bool,
+    failed: bool,
+    pre_boxes: i64,
+    root_id: i64,
+    root_box: array::Array<Interval>,
+    top_nodes: array::Array<IvCertNode>,
+    err: string::String,
+    frontier: array::Array<FrontierSlot>,
+    task_start: i64,
+    task_count: i64,
+}
+
+fn link_parent_child(var nodes: array::Array<IvCertNode>, parent_id: i64, is_right: bool, child_id: i64) -> void {
+    if nodes.at_mut(parent_id) |var pslot| {
+        if is_right {
+            pslot.right_id = child_id;
+        } else {
+            pslot.left_id = child_id;
+        }
+    }
+}
+
+fn probe_theorem_frontier(
+    var r: mem::Region,
+    spec: NumSpec,
+    fc: FloatConsts,
+    thm: NumTheorem,
+    eff_jobs: i64,
+) -> TheoremProbePlan {
+    var root_box = array::with_capacity<Interval>(var r, thm.vars.len());
+    var root_widths = array::with_capacity<bigint::BigRat>(var r, thm.vars.len());
+    var vi: i64 = 0;
+    while thm.vars.at(vi) |vd| {
+        let cp = iv_clone(var r, vd.domain);
+        let w = bigint::rat_sub(var r, vd.domain.hi, vd.domain.lo);
+        root_box.push(var r, move cp);
+        root_widths.push(var r, move w);
+        vi = vi + 1;
+    }
+
+    var st = ProverState {
+        boxes_checked: 0,
+        root_widths: move root_widths,
+        nodes: array::new<IvCertNode>(var r),
+        failed: false,
+        err: string::new(var r),
+    };
+    var p_tc = new_trig_cache();
+    var top_root_id: i64 = -1;
+
+    var wave = array::with_capacity<FrontierSlot>(var r, 2);
+    let init_box = clone_box(var r, root_box);
+    wave.push(var r, FrontierSlot {
+        parent_node_id: -1,
+        is_right_child: false,
+        depth: 0,
+        box_ivs: move init_box,
+    });
+
+    let target_frontier = 8 * eff_jobs;
+    let max_probe_depth: i64 = 5;
+    var cur_depth: i64 = 0;
+
+    while !st.failed and wave.len() > 0 and wave.len() < target_frontier and cur_depth < max_probe_depth {
+        var next_wave = array::with_capacity<FrontierSlot>(var r, wave.len() * 2);
+        var wi: i64 = 0;
+        while wave.at(wi) |item| {
+            if st.failed {
+                break;
+            }
+            let step = eval_single_box_step(var r, spec, fc, var p_tc, thm, var st, item.box_ivs, item.depth);
+            let step_outcome = step.outcome;
+            let sv = step.split_v;
+            let mid = move step.mid;
+            if step_outcome == 1 or step_outcome == 2 {
+                let lkind = if step_outcome == 1 { IvCertKind::PrunedLeaf } else { IvCertKind::VerifiedLeaf };
+                let lid = push_leaf_node(var r, var st, lkind, item.box_ivs);
+                if item.parent_node_id < 0 {
+                    top_root_id = lid;
+                } else {
+                    link_parent_child(var st.nodes, item.parent_node_id, item.is_right_child, lid);
+                }
+            } else if step_outcome == 4 {
+                let pair = split_box_at_var(var r, item.box_ivs, sv, mid);
+                let my_id = st.nodes.len();
+                let cb = clone_box(var r, item.box_ivs);
+                st.nodes.push(var r, IvCertNode {
+                    kind: IvCertKind::Split,
+                    box_ivs: move cb,
+                    split_var: sv,
+                    split_mid: move mid,
+                    left_id: -1,
+                    right_id: -1,
+                });
+                if item.parent_node_id < 0 {
+                    top_root_id = my_id;
+                } else {
+                    link_parent_child(var st.nodes, item.parent_node_id, item.is_right_child, my_id);
+                }
+                next_wave.push(var r, FrontierSlot {
+                    parent_node_id: my_id,
+                    is_right_child: false,
+                    depth: item.depth + 1,
+                    box_ivs: move pair.left_box,
+                });
+                next_wave.push(var r, FrontierSlot {
+                    parent_node_id: my_id,
+                    is_right_child: true,
+                    depth: item.depth + 1,
+                    box_ivs: move pair.right_box,
+                });
+            }
+            wi = wi + 1;
+        }
+        wave = move next_wave;
+        cur_depth = cur_depth + 1;
+    }
+
+    if !st.failed and wave.len() == 1 {
+        if wave.at(0) |only| {
+            let cid = prove_box_rec(var r, spec, fc, var p_tc, thm, var st, only.box_ivs, only.depth);
+            if !st.failed and cid >= 0 {
+                if only.parent_node_id < 0 {
+                    top_root_id = cid;
+                } else {
+                    link_parent_child(var st.nodes, only.parent_node_id, only.is_right_child, cid);
+                }
+            }
+        }
+        wave = array::new<FrontierSlot>(var r);
+    }
+
+    let is_resolved = st.failed or wave.len() == 0;
+    return TheoremProbePlan {
+        resolved: is_resolved,
+        failed: st.failed,
+        pre_boxes: st.boxes_checked,
+        root_id: top_root_id,
+        root_box: move root_box,
+        top_nodes: move st.nodes,
+        err: move st.err,
+        frontier: move wave,
+        task_start: 0,
+        task_count: 0,
+    };
+}
+
+struct ParallelSharedCtx {
+    src: []u8,
+    consts_blob: []u8,
+    boxes_blob: []u8,
+}
+
+struct WorkerThreadBuf {
+    thread_id: i64,
+    out_stream: array::Array<u8>,
+}
+
+struct SubProofTask {
+    thm_idx: i64,
+    box_off: i64,
+    box_len: i64,
+    depth: i64,
+    max_boxes_limit: i64,
+    res_thread_id: i64,
+    res_off: i64,
+    res_len: i64,
+}
+
+error ParallelWorkError = thread::Error or mem::Error;
+
+fn clone_thm_with_budget(var r: mem::Region, thm: NumTheorem, max_boxes_limit: i64) -> NumTheorem {
+    var vars_cp = array::with_capacity<NumVarDomain>(var r, thm.vars.len());
+    var i: i64 = 0;
+    while thm.vars.at(i) |vd| {
+        let nm = string::from_bytes(var r, vd.name.as_bytes());
+        let dom = iv_clone(var r, vd.domain);
+        vars_cp.push(var r, NumVarDomain { name: move nm, domain: move dom });
+        i = i + 1;
+    }
+    return NumTheorem {
+        name: string::from_bytes(var r, thm.name.as_bytes()),
+        vars: move vars_cp,
+        req_expr: thm.req_expr,
+        ens_expr: thm.ens_expr,
+        max_boxes: max_boxes_limit,
+        max_depth: thm.max_depth,
+        widen_bits: thm.widen_bits,
+    };
+}
+
+fn run_one_subproof_into_stream(
+    alloc: Allocator,
+    ctx: ParallelSharedCtx,
+    tsk: SubProofTask,
+    var out_stream: array::Array<u8>,
+) -> mem::Error!void {
+    var tmp_err = false;
+    var tmp_boxes: i64 = 0;
+    var tmp_root: i64 = -1;
+    region worker_r(mem::page_backing()) {
+        var err_msg = string::new(var worker_r);
+        var out_nodes = array::new<IvCertNode>(var worker_r);
+        var parsed = parse_num_spec(var worker_r, ctx.src);
+        if !parsed.ok {
+            tmp_err = true;
+            err_msg = string::from_bytes(var worker_r, parsed.error_msg.as_bytes());
+        } else {
+            let verr = validate_num_spec(var worker_r, var parsed.spec);
+            if verr.len() > 0 {
+                tmp_err = true;
+                err_msg = move verr;
+            } else {
+                let fc = decode_fast_consts_reg(var worker_r, ctx.consts_blob) orelse build_float_consts(var worker_r);
+                let bslice = ctx.boxes_blob[tsk.box_off..tsk.box_off + tsk.box_len];
+                let dbox = decode_box_reg(var worker_r, bslice, 0);
+                if !dbox.ok {
+                    tmp_err = true;
+                    err_msg = string::from_bytes(var worker_r, "worker failed to decode frontier box");
+                } else if parsed.spec.theorems.at(tsk.thm_idx) |orig_thm| {
+                    let sub_thm = clone_thm_with_budget(var worker_r, orig_thm, tsk.max_boxes_limit);
+                    var root_widths = array::with_capacity<bigint::BigRat>(var worker_r, sub_thm.vars.len());
+                    var vi: i64 = 0;
+                    while sub_thm.vars.at(vi) |vd| {
+                        let w = bigint::rat_sub(var worker_r, vd.domain.hi, vd.domain.lo);
+                        root_widths.push(var worker_r, move w);
+                        vi = vi + 1;
+                    }
+                    var w_st = ProverState {
+                        boxes_checked: 0,
+                        root_widths: move root_widths,
+                        nodes: array::new<IvCertNode>(var worker_r),
+                        failed: false,
+                        err: string::new(var worker_r),
+                    };
+                    var w_tc = new_trig_cache();
+                    tmp_root = prove_box_rec(var worker_r, parsed.spec, fc, var w_tc, sub_thm, var w_st, dbox.val, tsk.depth);
+                    tmp_boxes = w_st.boxes_checked;
+                    tmp_err = w_st.failed or tmp_root < 0;
+                    err_msg = move w_st.err;
+                    out_nodes = move w_st.nodes;
+                } else {
+                    tmp_err = true;
+                    err_msg = string::from_bytes(var worker_r, "invalid theorem index in worker");
+                }
+            }
+        }
+        try encode_subproof_alloc(alloc, var out_stream, tmp_err, tmp_boxes, tmp_root, err_msg.as_bytes(), out_nodes);
+    }
+    return;
+}
+
+fn parallel_subproof_worker(
+    ctx: ParallelSharedCtx,
+    var state: WorkerThreadBuf,
+    var part: []SubProofTask,
+    _chunk_idx: i64,
+) -> ParallelWorkError!void {
+    let alloc = mem::page_allocator();
+    let n = mem::count<SubProofTask>(part);
+    var idx: i64 = 0;
+    while idx < n {
+        let tsk = part[idx];
+        let off = state.out_stream.len();
+        try run_one_subproof_into_stream(alloc, ctx, tsk, var state.out_stream);
+        let written = state.out_stream.len() - off;
+        part[idx] = SubProofTask {
+            thm_idx: tsk.thm_idx,
+            box_off: tsk.box_off,
+            box_len: tsk.box_len,
+            depth: tsk.depth,
+            max_boxes_limit: tsk.max_boxes_limit,
+            res_thread_id: state.thread_id,
+            res_off: off,
+            res_len: written,
+        };
+        idx = idx + 1;
+    }
+    return;
+}
+
+fn clone_cert_nodes(var r: mem::Region, nodes: array::Array<IvCertNode>) -> array::Array<IvCertNode> {
+    var out = array::with_capacity<IvCertNode>(var r, nodes.len());
+    var i: i64 = 0;
+    while nodes.at(i) |nd| {
+        let cb = clone_box(var r, nd.box_ivs);
+        let cm = bigint::rat_clone(var r, nd.split_mid);
+        out.push(var r, IvCertNode {
+            kind: nd.kind,
+            box_ivs: move cb,
+            split_var: nd.split_var,
+            split_mid: move cm,
+            left_id: nd.left_id,
+            right_id: nd.right_id,
+        });
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn finish_frontier_sequential(
+    var r: mem::Region,
+    spec: NumSpec,
+    fc: FloatConsts,
+    thm: NumTheorem,
+    var plan: TheoremProbePlan,
+) -> void {
+    var root_widths = array::with_capacity<bigint::BigRat>(var r, thm.vars.len());
+    var vi: i64 = 0;
+    while thm.vars.at(vi) |vd| {
+        let w = bigint::rat_sub(var r, vd.domain.hi, vd.domain.lo);
+        root_widths.push(var r, move w);
+        vi = vi + 1;
+    }
+    let nodes_cp = clone_cert_nodes(var r, plan.top_nodes);
+    var st = ProverState {
+        boxes_checked: plan.pre_boxes,
+        root_widths: move root_widths,
+        nodes: move nodes_cp,
+        failed: false,
+        err: string::new(var r),
+    };
+    var p_tc = new_trig_cache();
+    var fi: i64 = 0;
+    while plan.frontier.at(fi) |slot| {
+        let cid = prove_box_rec(var r, spec, fc, var p_tc, thm, var st, slot.box_ivs, slot.depth);
+        if st.failed or cid < 0 {
+            break;
+        }
+        if slot.parent_node_id < 0 {
+            plan.root_id = cid;
+        } else {
+            link_parent_child(var st.nodes, slot.parent_node_id, slot.is_right_child, cid);
+        }
+        fi = fi + 1;
+    }
+    plan.resolved = true;
+    plan.failed = st.failed;
+    plan.pre_boxes = st.boxes_checked;
+    plan.top_nodes = move st.nodes;
+    plan.err = move st.err;
+}
+
+fn deinit_worker_bufs(alloc: Allocator, var worker_states: array::Array<WorkerThreadBuf>) -> void {
+    while worker_states.len() > 0 {
+        let wst = worker_states.pop_or_panic();
+        wst.out_stream.deinit(alloc);
+    }
+}
+
+fn execute_parallel_tasks_pool(
+    io: Io,
+    var r: mem::Region,
+    src: []u8,
+    fc: FloatConsts,
+    eff_jobs: i64,
+    var plans: array::Array<TheoremProbePlan>,
+    theorems: array::Array<NumTheorem>,
+    var tasks_out: array::Array<SubProofTask>,
+    var states_out: array::Array<WorkerThreadBuf>,
+) -> ParallelWorkError!void {
+    let alloc = mem::page_allocator();
+    var consts_buf = array::new_alloc<u8>(alloc);
+    defer consts_buf.deinit(alloc);
+    try encode_fast_consts_alloc(var r, alloc, var consts_buf, fc);
+
+    var boxes_buf = array::new_alloc<u8>(alloc);
+    defer boxes_buf.deinit(alloc);
+
+    var ti: i64 = 0;
+    while ti < plans.len() {
+        var is_res = true;
+        var f_len: i64 = 0;
+        var pre_b: i64 = 0;
+        if plans.at(ti) |pl| {
+            is_res = pl.resolved;
+            f_len = pl.frontier.len();
+            pre_b = pl.pre_boxes;
+        }
+        if !is_res and f_len >= 2 {
+            var max_b: i64 = 4096;
+            if theorems.at(ti) |thm| {
+                max_b = thm.max_boxes;
+            }
+            let rem_b = if max_b > pre_b { max_b - pre_b } else { 1 };
+            let rem_after_others = if rem_b > f_len - 1 { rem_b - (f_len - 1) } else { 1 };
+            let burst_share = (rem_b * 2 + f_len - 1) / f_len;
+            let raw_cap = if burst_share < 32 { 32 } else { burst_share };
+            let per_task_cap = if raw_cap < rem_after_others { raw_cap } else { rem_after_others };
+            let t_start = tasks_out.len();
+            var fi: i64 = 0;
+            while fi < f_len {
+                let off = boxes_buf.len();
+                var dep: i64 = 0;
+                if plans.at(ti) |pl| {
+                    if pl.frontier.at(fi) |slot| {
+                        dep = slot.depth;
+                        try encode_box_alloc(alloc, var boxes_buf, slot.box_ivs);
+                    }
+                }
+                let blen = boxes_buf.len() - off;
+                try tasks_out.push_alloc(alloc, SubProofTask {
+                    thm_idx: ti,
+                    box_off: off,
+                    box_len: blen,
+                    depth: dep,
+                    max_boxes_limit: per_task_cap,
+                    res_thread_id: -1,
+                    res_off: 0,
+                    res_len: 0,
+                });
+                fi = fi + 1;
+            }
+            if plans.at_mut(ti) |var pl_mut| {
+                pl_mut.task_start = t_start;
+                pl_mut.task_count = f_len;
+            }
+        }
+        ti = ti + 1;
+    }
+
+    if tasks_out.len() == 0 {
+        return;
+    }
+
+    let tcount = thread::ThreadCount::try_from(eff_jobs) orelse thread::ThreadCount::MIN;
+    var pool = try thread::init(io, alloc, tcount);
+    defer pool.deinit(alloc);
+
+    var tid: i64 = 0;
+    while tid < pool.threads() {
+        try states_out.push_alloc(alloc, WorkerThreadBuf {
+            thread_id: tid,
+            out_stream: array::new_alloc<u8>(alloc),
+        });
+        tid = tid + 1;
+    }
+
+    let consts_view = consts_buf.as_slice();
+    let boxes_view = boxes_buf.as_slice();
+    let ctx = ParallelSharedCtx {
+        src: src,
+        consts_blob: consts_view,
+        boxes_blob: boxes_view,
+    };
+    let chunk_one = thread::PositiveCount::try_from(1) orelse thread::PositiveCount::MIN;
+    {
+        let cells = tasks_out.as_mut_slice();
+        try thread::each_with_shared<SubProofTask, ParallelSharedCtx, WorkerThreadBuf, ParallelWorkError>(
+            var pool,
+            var cells,
+            chunk_one,
+            ctx,
+            var states_out,
+            parallel_subproof_worker,
+        );
+    }
+    return;
+}
+
+/// Parses, typechecks, proves via multi-core parallel branch-and-bound (`1 <= jobs <= 4`), stitches certificates, and runs the trusted kernel verifier.
+pub fn check_num_source_parallel(io: Io, var r: mem::Region, src: []u8, jobs: i64) -> NumReport {
+    let eff_jobs = if jobs < 1 {
+        1
+    } else if jobs > 4 {
+        4
+    } else {
+        jobs
+    };
+    if eff_jobs <= 1 {
+        return check_num_source(var r, src);
+    }
+
+    var parsed = parse_num_spec(var r, src);
+    if !parsed.ok {
+        return NumReport {
+            ok: false,
+            results: array::new<NumResult>(var r),
+            cert_json: string::new(var r),
+            error_msg: move parsed.error_msg,
+        };
+    }
+    let verr = validate_num_spec(var r, var parsed.spec);
+    if verr.len() > 0 {
+        return NumReport {
+            ok: false,
+            results: array::new<NumResult>(var r),
+            cert_json: string::new(var r),
+            error_msg: move verr,
+        };
+    }
+
+    let fc = build_float_consts(var r);
+    let n_thms = parsed.spec.theorems.len();
+    var plans = array::with_capacity<TheoremProbePlan>(var r, n_thms);
+    var any_parallel = false;
+
+    var ti: i64 = 0;
+    while parsed.spec.theorems.at(ti) |thm| {
+        let plan = probe_theorem_frontier(var r, parsed.spec, fc, thm, eff_jobs);
+        if !plan.resolved and plan.frontier.len() >= 2 {
+            any_parallel = true;
+        }
+        plans.push(var r, move plan);
+        ti = ti + 1;
+    }
+
+    let alloc = mem::page_allocator();
+    var tasks = array::new_alloc<SubProofTask>(alloc);
+    defer tasks.deinit(alloc);
+    var worker_states = array::new_alloc<WorkerThreadBuf>(alloc);
+    defer worker_states.deinit(alloc);
+    defer deinit_worker_bufs(alloc, var worker_states);
+
+    var pool_ran = false;
+    if any_parallel {
+        if execute_parallel_tasks_pool(io, var r, src, fc, eff_jobs, var plans, parsed.spec.theorems, var tasks, var worker_states) {
+            pool_ran = true;
+        } else |_| {
+            pool_ran = false;
+        }
+    }
+
+    if any_parallel and !pool_ran {
+        deinit_worker_bufs(alloc, var worker_states);
+        var fb_ti: i64 = 0;
+        while fb_ti < n_thms {
+            var needs_seq = false;
+            if plans.at(fb_ti) |pl| {
+                needs_seq = !pl.resolved;
+            }
+            if needs_seq {
+                if parsed.spec.theorems.at(fb_ti) |thm| {
+                    if plans.at_mut(fb_ti) |var pl_mut| {
+                        finish_frontier_sequential(var r, parsed.spec, fc, thm, var pl_mut);
+                    }
+                }
+            }
+            fb_ti = fb_ti + 1;
+        }
+    }
+
+    var results = array::with_capacity<NumResult>(var r, n_thms);
+    var certs = array::with_capacity<IvTheoremCert>(var r, n_thms);
+    var all_ok = true;
+    var first_err = string::new(var r);
+
+    ti = 0;
+    while parsed.spec.theorems.at(ti) |thm| {
+        var has_plan = false;
+        var total_boxes: i64 = 0;
+        var thm_failed = false;
+        var thm_err = string::new(var r);
+        var stitched_nodes = array::new<IvCertNode>(var r);
+        var thm_root_id: i64 = -1;
+        var thm_root_box = array::new<Interval>(var r);
+        var retry_seq = false;
+
+        if plans.at(ti) |pl| {
+            has_plan = true;
+            total_boxes = pl.pre_boxes;
+            thm_failed = pl.failed;
+            thm_err = string::from_bytes(var r, pl.err.as_bytes());
+            stitched_nodes = clone_cert_nodes(var r, pl.top_nodes);
+            thm_root_id = pl.root_id;
+            thm_root_box = clone_box(var r, pl.root_box);
+
+            if !pl.resolved and pool_ran {
+                var cap_hits: i64 = 0;
+                var hard_failed = false;
+                var k: i64 = 0;
+                while k < pl.task_count {
+                    let tidx = pl.task_start + k;
+                    if tasks.at(tidx) |tsk| {
+                        var dec = bad_decoded_subproof(var r);
+                        if worker_states.at(tsk.res_thread_id) |wst| {
+                            let sbytes = wst.out_stream.as_slice();
+                            if tsk.res_off >= 0 and tsk.res_len >= 0 and tsk.res_off + tsk.res_len <= mem::len(sbytes) {
+                                dec = decode_subproof_reg(var r, sbytes[tsk.res_off..tsk.res_off + tsk.res_len]);
+                            }
+                        }
+                        let dec_ok = dec.ok;
+                        let dec_failed = dec.failed;
+                        let dec_root = dec.root_id;
+                        let dec_err = move dec.err;
+                        let dec_nodes = move dec.nodes;
+                        total_boxes = total_boxes + dec.boxes_checked;
+                        if !dec_ok or dec_failed or dec_root < 0 {
+                            let is_cap_hit = dec_ok and dec_failed and mem::starts_with(dec_err.as_bytes(), "subdivision budget exhausted");
+                            if is_cap_hit {
+                                cap_hits = cap_hits + 1;
+                                if !thm_failed {
+                                    thm_failed = true;
+                                    var bmsg = string::from_bytes(var r, "subdivision budget exhausted (max_boxes=");
+                                    fmt::append_i64(var r, var bmsg, thm.max_boxes);
+                                    bmsg.append_byte(var r, 41);
+                                    thm_err = move bmsg;
+                                }
+                            } else if !hard_failed {
+                                hard_failed = true;
+                                thm_failed = true;
+                                thm_err = move dec_err;
+                            }
+                        } else if !thm_failed {
+                            let offset = stitched_nodes.len();
+                            var parent_id: i64 = -1;
+                            var is_right = false;
+                            if pl.frontier.at(k) |fslot| {
+                                parent_id = fslot.parent_node_id;
+                                is_right = fslot.is_right_child;
+                            }
+                            let mapped_root = offset + dec_root;
+                            var ni: i64 = 0;
+                            while dec_nodes.at(ni) |sub_nd| {
+                                let cp_box = clone_box(var r, sub_nd.box_ivs);
+                                if sub_nd.kind == IvCertKind::Split {
+                                    let cp_mid = bigint::rat_clone(var r, sub_nd.split_mid);
+                                    stitched_nodes.push(var r, IvCertNode {
+                                        kind: IvCertKind::Split,
+                                        box_ivs: move cp_box,
+                                        split_var: sub_nd.split_var,
+                                        split_mid: move cp_mid,
+                                        left_id: sub_nd.left_id + offset,
+                                        right_id: sub_nd.right_id + offset,
+                                    });
+                                } else {
+                                    let zm = bigint::rat_zero(var r);
+                                    stitched_nodes.push(var r, IvCertNode {
+                                        kind: sub_nd.kind,
+                                        box_ivs: move cp_box,
+                                        split_var: -1,
+                                        split_mid: move zm,
+                                        left_id: -1,
+                                        right_id: -1,
+                                    });
+                                }
+                                ni = ni + 1;
+                            }
+                            if parent_id < 0 {
+                                thm_root_id = mapped_root;
+                            } else {
+                                link_parent_child(var stitched_nodes, parent_id, is_right, mapped_root);
+                            }
+                        }
+                    }
+                    k = k + 1;
+                }
+                if !hard_failed and cap_hits > 0 and total_boxes + cap_hits <= thm.max_boxes {
+                    retry_seq = true;
+                } else if !thm_failed and total_boxes > thm.max_boxes {
+                    thm_failed = true;
+                    var bmsg = string::from_bytes(var r, "subdivision budget exhausted (max_boxes=");
+                    fmt::append_i64(var r, var bmsg, thm.max_boxes);
+                    bmsg.append_byte(var r, 41);
+                    thm_err = move bmsg;
+                }
+            }
+        }
+
+        if retry_seq {
+            if plans.at_mut(ti) |var pl_mut| {
+                finish_frontier_sequential(var r, parsed.spec, fc, thm, var pl_mut);
+                total_boxes = pl_mut.pre_boxes;
+                thm_failed = pl_mut.failed;
+                thm_err = string::from_bytes(var r, pl_mut.err.as_bytes());
+                stitched_nodes = clone_cert_nodes(var r, pl_mut.top_nodes);
+                thm_root_id = pl_mut.root_id;
+            }
+        }
+
+        if has_plan {
+            if thm_failed or thm_root_id < 0 {
+                all_ok = false;
+                if first_err.len() == 0 {
+                    first_err.append_bytes(var r, thm.name.as_bytes());
+                    first_err.append_bytes(var r, ": ");
+                    first_err.append_bytes(var r, thm_err.as_bytes());
+                }
+                let rname = string::from_bytes(var r, thm.name.as_bytes());
+                results.push(var r, NumResult {
+                    name: move rname,
+                    passed: false,
+                    kernel_ok: false,
+                    boxes_checked: total_boxes,
+                    error_msg: move thm_err,
+                });
+            } else {
+                let cname = string::from_bytes(var r, thm.name.as_bytes());
+                let cert = IvTheoremCert {
+                    theorem_idx: ti,
+                    name: move cname,
+                    root_box: move thm_root_box,
+                    root_id: thm_root_id,
+                    nodes: move stitched_nodes,
+                };
+                var kerr = string::new(var r);
+                let kok = verify_interval_cert(var r, parsed.spec, fc, thm, cert, var kerr);
+                let rname = string::from_bytes(var r, thm.name.as_bytes());
+                if kok {
+                    let empty_err = string::new(var r);
+                    results.push(var r, NumResult {
+                        name: move rname,
+                        passed: true,
+                        kernel_ok: true,
+                        boxes_checked: total_boxes,
+                        error_msg: move empty_err,
+                    });
+                    certs.push(var r, move cert);
+                } else {
+                    all_ok = false;
+                    if first_err.len() == 0 {
+                        first_err.append_bytes(var r, thm.name.as_bytes());
+                        first_err.append_bytes(var r, ": ");
+                        first_err.append_bytes(var r, kerr.as_bytes());
+                    }
+                    results.push(var r, NumResult {
+                        name: move rname,
+                        passed: false,
+                        kernel_ok: false,
+                        boxes_checked: total_boxes,
+                        error_msg: move kerr,
+                    });
+                }
+            }
+        }
+        ti = ti + 1;
+    }
+
+    let cjson = export_num_certs_json(var r, parsed.spec, fc, certs);
+    return NumReport {
+        ok: all_ok,
+        results: move results,
+        cert_json: move cjson,
+        error_msg: move first_err,
+    };
+}
+
+/// Optimization query direction in a `discover` module.
+pub enum OptGoalKind {
+    Minimize,
+    Maximize,
+    Bounds,
+}
+
+/// Variable and closed exact rational domain `[lo, hi]` for an optimization query.
+pub struct OptVarDecl {
+    pub name: string::String,
+    pub domain: Interval,
+}
+
+/// Parsed and typechecked optimization or bound-discovery query.
+pub struct OptGoalSpec {
+    pub name: string::String,
+    pub kind: OptGoalKind,
+    pub vars: array::Array<OptVarDecl>,
+    pub has_req: bool,
+    pub req_src: string::String,
+    pub obj_src: string::String,
+    pub tol: bigint::BigRat,
+    pub max_boxes: i64,
+    pub max_depth: i64,
+    pub widen_bits: i64,
+    req_expr: i64,
+    obj_expr: i64,
+    thm_vars: array::Array<NumVarDomain>,
+}
+
+/// Evaluation context for a `discover` module backed by exact interval + AD + Taylor arithmetic.
+pub struct OptEvalCtx {
+    pub module_name: string::String,
+    pub defs_src: array::Array<string::String>,
+    pub goals: array::Array<OptGoalSpec>,
+    spec: NumSpec,
+    fc: FloatConsts,
+    tc: TrigCache,
+}
+
+/// Outcome of parsing and validating a `discover` specification.
+pub struct ParseOptOut {
+    pub ok: bool,
+    pub ctx: OptEvalCtx,
+    pub error_msg: string::String,
+}
+
+fn empty_opt_ctx(var r: mem::Region) -> OptEvalCtx {
+    return OptEvalCtx {
+        module_name: string::new(var r),
+        defs_src: array::new<string::String>(var r),
+        goals: array::new<OptGoalSpec>(var r),
+        spec: empty_num_spec(var r),
+        fc: build_float_consts(var r),
+        tc: new_trig_cache(),
+    };
+}
+
+fn is_discover_only_kw(s: []u8) -> bool {
+    return mem::equal_bytes(s, "discover") or mem::equal_bytes(s, "minimize") or
+        mem::equal_bytes(s, "maximize") or mem::equal_bytes(s, "bounds") or
+        mem::equal_bytes(s, "objective") or mem::equal_bytes(s, "tol");
+}
+
+fn is_goal_clause_kw(p: NumParser) -> bool {
+    return is_kw(p, "requires") or is_kw(p, "objective") or is_kw(p, "tol") or
+        is_kw(p, "max_boxes") or is_kw(p, "max_depth") or is_kw(p, "precision") or
+        is_kw(p, "widen_bits");
+}
+
+fn prev_tok_end(p: NumParser) -> i64 {
+    if p.pos > 0 {
+        if p.tokens.get(p.pos - 1) |t| {
+            return t.end;
+        }
+    }
+    return 0;
+}
+
+fn parse_opt_goal_decl(
+    var r: mem::Region,
+    var p: NumParser,
+    var spec: NumSpec,
+    kind: OptGoalKind,
+    var goals: array::Array<OptGoalSpec>,
+) -> void {
+    let gname = parse_ident(var r, var p, "expected goal name");
+    if !p.failed and is_discover_only_kw(gname.as_bytes()) {
+        fail_parse(var r, var p, "goal name cannot be a reserved discover keyword");
+        return;
+    }
+    let _ = expect_kind(var r, var p, TokKind::LParen, "expected '(' after goal name");
+    var vars = array::new<OptVarDecl>(var r);
+    var thm_vars = array::new<NumVarDomain>(var r);
+    if !p.failed and !eat_kind(var p, TokKind::RParen) {
+        while !p.failed {
+            let vname = parse_ident(var r, var p, "expected variable name in domain");
+            if !p.failed and is_discover_only_kw(vname.as_bytes()) {
+                fail_parse(var r, var p, "variable name cannot be a reserved discover keyword");
+                return;
+            }
+            let _ = expect_kw(var r, var p, "in", "expected 'in' after variable name");
+            let _ = expect_kind(var r, var p, TokKind::LBracket, "expected '[' for variable domain");
+            let lo_e = parse_expr(var r, var p, var spec);
+            let _ = expect_kind(var r, var p, TokKind::Comma, "expected ',' between domain bounds");
+            let hi_e = parse_expr(var r, var p, var spec);
+            let _ = expect_kind(var r, var p, TokKind::RBracket, "expected ']' after domain bounds");
+            if p.failed {
+                return;
+            }
+            var dup = false;
+            var vi: i64 = 0;
+            while vars.at(vi) |ev| {
+                if mem::equal_bytes(ev.name.as_bytes(), vname.as_bytes()) {
+                    dup = true;
+                }
+                vi = vi + 1;
+            }
+            if dup {
+                fail_parse(var r, var p, "duplicate variable name in goal domain");
+                return;
+            }
+            if eval_const_rat(var r, spec, lo_e) |lo_q| {
+                if eval_const_rat(var r, spec, hi_e) |hi_q| {
+                    if bigint::rat_cmp(var r, lo_q, hi_q) > 0 {
+                        fail_parse(var r, var p, "goal variable domain requires lo <= hi");
+                        return;
+                    }
+                    let dom1 = Interval {
+                        lo: bigint::rat_clone(var r, lo_q),
+                        hi: bigint::rat_clone(var r, hi_q),
+                    };
+                    let dom2 = Interval { lo: move lo_q, hi: move hi_q };
+                    let nm2 = string::from_bytes(var r, vname.as_bytes());
+                    vars.push(var r, OptVarDecl { name: move vname, domain: move dom1 });
+                    thm_vars.push(var r, NumVarDomain { name: move nm2, domain: move dom2 });
+                } else {
+                    fail_parse(var r, var p, "discover domain bounds must be exact rationals");
+                    return;
+                }
+            } else {
+                fail_parse(var r, var p, "discover domain bounds must be exact rationals");
+                return;
+            }
+            if eat_kind(var p, TokKind::Comma) {
+                continue;
+            }
+            let _ = expect_kind(var r, var p, TokKind::RParen, "expected ',' or ')' in domain list");
+            break;
+        }
+    }
+
+    if !p.failed and vars.len() == 0 {
+        fail_parse(var r, var p, "optimization goal requires at least one domain variable");
+        return;
+    }
+
+    let braced = eat_kind(var p, TokKind::LBrace);
+    var has_req = false;
+    var req_e: i64 = 0;
+    var req_src = string::new(var r);
+    var has_obj = false;
+    var obj_e: i64 = 0;
+    var obj_src = string::new(var r);
+    let default_num = bigint::big_from_i64(var r, 1);
+    let default_den = bigint::big_from_i64(var r, 100000);
+    var tol = bigint::rat_make(var r, default_num, default_den);
+    var max_boxes: i64 = 4096;
+    var max_depth: i64 = 36;
+    var widen_bits: i64 = 128;
+
+    while !p.failed {
+        if eat_kind(var p, TokKind::Semi) or eat_kind(var p, TokKind::Comma) {
+            continue;
+        }
+        if braced and eat_kind(var p, TokKind::RBrace) {
+            break;
+        }
+        if !braced and !is_goal_clause_kw(p) {
+            break;
+        }
+        if eat_kw(var p, "requires") {
+            let start_b = cur_tok(p).start;
+            let ce = parse_expr(var r, var p, var spec);
+            let end_b = prev_tok_end(p);
+            if p.failed or end_b <= start_b {
+                fail_parse(var r, var p, "expected boolean expression after 'requires'");
+                return;
+            }
+            if !has_req {
+                req_e = ce;
+                has_req = true;
+                req_src.append_byte(var r, 40);
+                req_src.append_bytes(var r, p.src[start_b..end_b]);
+                req_src.append_byte(var r, 41);
+            } else {
+                req_e = push_expr(var r, var spec, NumOp::And, 0, req_e, ce, -1, "");
+                req_src.append_bytes(var r, " and (");
+                req_src.append_bytes(var r, p.src[start_b..end_b]);
+                req_src.append_byte(var r, 41);
+            }
+        } else if eat_kw(var p, "objective") {
+            if has_obj {
+                fail_parse(var r, var p, "duplicate 'objective' clause in goal");
+                return;
+            }
+            let _ = eat_kind(var p, TokKind::Assign);
+            let start_b = cur_tok(p).start;
+            obj_e = parse_expr(var r, var p, var spec);
+            let end_b = prev_tok_end(p);
+            if p.failed or end_b <= start_b {
+                fail_parse(var r, var p, "expected Real expression after 'objective'");
+                return;
+            }
+            obj_src.append_bytes(var r, p.src[start_b..end_b]);
+            has_obj = true;
+        } else if eat_kw(var p, "tol") {
+            let _ = eat_kind(var p, TokKind::Assign);
+            let te = parse_add(var r, var p, var spec);
+            if p.failed {
+                return;
+            }
+            if eval_const_rat(var r, spec, te) |tq| {
+                if tq.num.neg or bigint::rat_is_zero(tq) {
+                    fail_parse(var r, var p, "tol must be a strictly positive rational constant");
+                    return;
+                }
+                tol = move tq;
+            } else {
+                fail_parse(var r, var p, "tol must be an exact rational constant (e.g. 1 / 100000)");
+                return;
+            }
+        } else if eat_kw(var p, "max_boxes") {
+            let _ = eat_kind(var p, TokKind::Assign);
+            let mb = parse_signed_int(var r, var p, "expected integer value after 'max_boxes'");
+            if p.failed {
+                return;
+            }
+            if mb < 1 or mb > 200000 {
+                fail_parse(var r, var p, "max_boxes must be between 1 and 200000");
+                return;
+            }
+            max_boxes = mb;
+        } else if eat_kw(var p, "max_depth") {
+            let _ = eat_kind(var p, TokKind::Assign);
+            let md = parse_signed_int(var r, var p, "expected integer value after 'max_depth'");
+            if p.failed {
+                return;
+            }
+            if md < 1 or md > 64 {
+                fail_parse(var r, var p, "max_depth must be between 1 and 64");
+                return;
+            }
+            max_depth = md;
+        } else if eat_kw(var p, "precision") or eat_kw(var p, "widen_bits") {
+            let _ = eat_kind(var p, TokKind::Assign);
+            let wb = parse_signed_int(var r, var p, "expected integer value after 'precision'");
+            if p.failed {
+                return;
+            }
+            if wb < 32 or wb > 2048 {
+                fail_parse(var r, var p, "precision must be between 32 and 2048");
+                return;
+            }
+            widen_bits = wb;
+        } else {
+            fail_parse(var r, var p, "unexpected token in optimization goal");
+            return;
+        }
+    }
+
+    if p.failed {
+        return;
+    }
+    if !has_obj {
+        fail_parse(var r, var p, "optimization goal requires an 'objective' clause");
+        return;
+    }
+    if !has_req {
+        req_e = push_expr(var r, var spec, NumOp::BoolLit, 1, -1, -1, -1, "");
+    }
+    goals.push(var r, OptGoalSpec {
+        name: move gname,
+        kind: kind,
+        vars: move vars,
+        has_req: has_req,
+        req_src: move req_src,
+        obj_src: move obj_src,
+        tol: move tol,
+        max_boxes: max_boxes,
+        max_depth: max_depth,
+        widen_bits: widen_bits,
+        req_expr: req_e,
+        obj_expr: obj_e,
+        thm_vars: move thm_vars,
+    });
+}
+
+fn fail_opt_out(var r: mem::Region, move err: string::String) -> ParseOptOut {
+    let ect = empty_opt_ctx(var r);
+    return ParseOptOut { ok: false, ctx: move ect, error_msg: move err };
+}
+
+fn fail_opt_out_msg(var r: mem::Region, msg: []u8) -> ParseOptOut {
+    let ect = empty_opt_ctx(var r);
+    let em = string::from_bytes(var r, msg);
+    return ParseOptOut { ok: false, ctx: move ect, error_msg: move em };
+}
+
+/// Parses and validates a `discover` module specification into an `OptEvalCtx`.
+pub fn parse_discover_spec(var r: mem::Region, src: []u8) -> ParseOptOut {
+    var spec = empty_num_spec(var r);
+    var tokens = array::new<Token>(var r);
+    var lex_err = string::new(var r);
+    if !tokenize_num(var r, src, var tokens, var lex_err) {
+        return fail_opt_out(var r, move lex_err);
+    }
+    var p = NumParser {
+        src: src,
+        tokens: move tokens,
+        pos: 0,
+        failed: false,
+        err: string::new(var r),
+    };
+    let _ = expect_kw(var r, var p, "discover", "expected 'discover <ModuleName>' header");
+    let mname = parse_ident(var r, var p, "expected module name after 'discover'");
+    if !p.failed and is_discover_only_kw(mname.as_bytes()) {
+        fail_parse(var r, var p, "module name cannot be a reserved discover keyword");
+    }
+    let mod_cp = string::from_bytes(var r, mname.as_bytes());
+    spec.module_name = move mname;
+    let _ = eat_kind(var p, TokKind::Semi);
+
+    let fc = build_float_consts(var r);
+    var defs_src = array::new<string::String>(var r);
+    var goals = array::new<OptGoalSpec>(var r);
+
+    while !p.failed and cur_tok(p).kind != TokKind::Eof {
+        if eat_kind(var p, TokKind::Semi) {
+            continue;
+        }
+        let item_start = cur_tok(p).start;
+        if eat_kw(var p, "def") {
+            parse_def_decl(var r, var p, var spec);
+            if !p.failed {
+                let item_end = prev_tok_end(p);
+                let dsrc = string::from_bytes(var r, src[item_start..item_end]);
+                defs_src.push(var r, move dsrc);
+            }
+        } else if eat_kw(var p, "minimize") {
+            parse_opt_goal_decl(var r, var p, var spec, OptGoalKind::Minimize, var goals);
+        } else if eat_kw(var p, "maximize") {
+            parse_opt_goal_decl(var r, var p, var spec, OptGoalKind::Maximize, var goals);
+        } else if eat_kw(var p, "bounds") {
+            parse_opt_goal_decl(var r, var p, var spec, OptGoalKind::Bounds, var goals);
+        } else {
+            fail_parse(var r, var p, "expected 'def', 'minimize', 'maximize', or 'bounds' declaration");
+        }
+    }
+
+    if p.failed {
+        return fail_opt_out(var r, move p.err);
+    }
+    if goals.len() == 0 {
+        return fail_opt_out_msg(var r, "discover module contains no minimize/maximize/bounds goals");
+    }
+
+    let verr = validate_num_spec(var r, var spec);
+    if verr.len() > 0 {
+        return fail_opt_out(var r, move verr);
+    }
+
+    var gi: i64 = 0;
+    while gi < goals.len() {
+        var gj = gi + 1;
+        while gj < goals.len() {
+            if goals.at(gi) |ga| {
+                if goals.at(gj) |gb| {
+                    if mem::equal_bytes(ga.name.as_bytes(), gb.name.as_bytes()) {
+                        var derr = string::from_bytes(var r, "duplicate discovery goal name: ");
+                        derr.append_bytes(var r, ga.name.as_bytes());
+                        return fail_opt_out(var r, move derr);
+                    }
+                }
+            }
+            gj = gj + 1;
+        }
+
+        var tenv = array::new<TypeEnvEntry>(var r);
+        var req_id: i64 = 0;
+        var obj_id: i64 = 0;
+        var gnm = string::new(var r);
+        if goals.at(gi) |g| {
+            req_id = g.req_expr;
+            obj_id = g.obj_expr;
+            gnm.append_bytes(var r, g.name.as_bytes());
+            var vi: i64 = 0;
+            while g.vars.at(vi) |vd| {
+                let vnm = string::from_bytes(var r, vd.name.as_bytes());
+                tenv.push(var r, TypeEnvEntry { name: move vnm, ty: NumValType::Real });
+                vi = vi + 1;
+            }
+        }
+        let rr = check_expr_type(var r, var spec, req_id, tenv);
+        if !rr.ok {
+            return fail_opt_out(var r, move rr.err);
+        }
+        if rr.ty != NumValType::Bool {
+            return fail_opt_out_msg(var r, "goal requires clause must have Bool type");
+        }
+        let or_res = check_expr_type(var r, var spec, obj_id, tenv);
+        if !or_res.ok {
+            return fail_opt_out(var r, move or_res.err);
+        }
+        if or_res.ty != NumValType::Real {
+            var oerr = string::from_bytes(var r, "objective in goal ");
+            oerr.append_bytes(var r, gnm.as_bytes());
+            oerr.append_bytes(var r, " must have Real type");
+            return fail_opt_out(var r, move oerr);
+        }
+        gi = gi + 1;
+    }
+
+    let ctx = OptEvalCtx {
+        module_name: move mod_cp,
+        defs_src: move defs_src,
+        goals: move goals,
+        spec: move spec,
+        fc: move fc,
+        tc: new_trig_cache(),
+    };
+    return ParseOptOut { ok: true, ctx: move ctx, error_msg: string::new(var r) };
+}
+
+/// Evaluates an optimization goal's optional `requires` predicate over `box_ivs`.
+pub fn eval_opt_requires(
+    var r: mem::Region,
+    var ctx: OptEvalCtx,
+    goal_idx: i64,
+    box_ivs: array::Array<Interval>,
+) -> BoolRes {
+    if ctx.goals.at(goal_idx) |g| {
+        if !g.has_req {
+            return bool_ok(var r, Kleene::True);
+        }
+        var env = make_box_val_env(var r, g.thm_vars, box_ivs);
+        let br = eval_bool_expr(var r, ctx.spec, ctx.fc, var ctx.tc, g.req_expr, var env, g.thm_vars, box_ivs, true, g.widen_bits);
+        if br.val == Kleene::Unknown {
+            var cur = clone_box(var r, box_ivs);
+            if narrow_box_rec(var r, ctx.spec, ctx.fc, var ctx.tc, g.thm_vars, g.req_expr, var cur, g.widen_bits) {
+                return bool_ok(var r, Kleene::False);
+            }
+        }
+        return move br;
+    }
+    return bool_dom_err(var r, true, "invalid optimization goal index");
+}
+
+/// Evaluates an optimization goal's objective over `box_ivs` using exact interval + AD centered-form + monotonicity + 2nd-order Taylor enclosure.
+pub fn eval_opt_box(
+    var r: mem::Region,
+    var ctx: OptEvalCtx,
+    goal_idx: i64,
+    box_ivs: array::Array<Interval>,
+) -> IvRes {
+    if ctx.goals.at(goal_idx) |g| {
+        var eval_box = clone_box(var r, box_ivs);
+        if g.has_req {
+            let _ = narrow_box_rec(var r, ctx.spec, ctx.fc, var ctx.tc, g.thm_vars, g.req_expr, var eval_box, g.widen_bits);
+        }
+        var env = make_box_val_env(var r, g.thm_vars, eval_box);
+        let raw = eval_real_expr(var r, ctx.spec, ctx.fc, var ctx.tc, g.obj_expr, var env, g.thm_vars, eval_box, true, g.widen_bits);
+        if !raw.ok {
+            return move raw;
+        }
+        if is_zero_crossing_abs(ctx.spec, g.obj_expr, raw.iv) {
+            return move raw;
+        }
+        let tight = tighten_smooth_diff(var r, ctx.spec, ctx.fc, var ctx.tc, g.obj_expr, -1, g.thm_vars, eval_box, raw.iv, g.widen_bits, false, NumOp::Le);
+        return iv_ok(var r, move tight);
+    }
+    return iv_err(var r, true, "invalid optimization goal index");
+}
+
+/// Evaluates an optimization goal's objective at a degenerate point box `pt_ivs`.
+pub fn eval_opt_point(
+    var r: mem::Region,
+    var ctx: OptEvalCtx,
+    goal_idx: i64,
+    pt_ivs: array::Array<Interval>,
+) -> IvRes {
+    if ctx.goals.at(goal_idx) |g| {
+        var env = make_box_val_env(var r, g.thm_vars, pt_ivs);
+        return eval_real_expr(var r, ctx.spec, ctx.fc, var ctx.tc, g.obj_expr, var env, g.thm_vars, pt_ivs, false, g.widen_bits);
+    }
+    return iv_err(var r, true, "invalid optimization goal index");
+}
+
+/// Uses AD gradient sign information on `box_ivs` to propose an endpoint-pinned candidate witness point when smooth monotonicity holds along at least one axis.
+pub fn suggest_opt_candidate_point(
+    var r: mem::Region,
+    var ctx: OptEvalCtx,
+    goal_idx: i64,
+    box_ivs: array::Array<Interval>,
+    want_max: bool,
+) -> ?array::Array<Interval> {
+    if ctx.goals.at(goal_idx) |g| {
+        let nvars = g.thm_vars.len();
+        if nvars == 0 or box_ivs.len() != nvars or !expr_can_be_smooth(ctx.spec, g.obj_expr) {
+            return null;
+        }
+        var ad_env = make_box_ad_env_opts(var r, g.thm_vars, box_ivs, false);
+        let ad = eval_ad(var r, ctx.spec, ctx.fc, var ctx.tc, g.obj_expr, var ad_env, nvars, g.widen_bits);
+        if !ad.smooth {
+            return null;
+        }
+        let z = bigint::rat_zero(var r);
+        var any_pinned = false;
+        var out = array::with_capacity<Interval>(var r, nvars);
+        var j: i64 = 0;
+        while j < nvars {
+            if box_ivs.at(j) |biv| {
+                if ad.grad.at(j) |gj| {
+                    let non_pt = !bigint::rat_eq(biv.lo, biv.hi);
+                    if non_pt and bigint::rat_cmp(var r, gj.lo, z) >= 0 {
+                        any_pinned = true;
+                        let chosen = if want_max { iv_point(var r, biv.hi) } else { iv_point(var r, biv.lo) };
+                        out.push(var r, move chosen);
+                    } else if non_pt and bigint::rat_cmp(var r, gj.hi, z) <= 0 {
+                        any_pinned = true;
+                        let chosen = if want_max { iv_point(var r, biv.lo) } else { iv_point(var r, biv.hi) };
+                        out.push(var r, move chosen);
+                    } else {
+                        let mid = bigint::rat_midpoint(var r, biv.lo, biv.hi);
+                        let mpt = iv_point(var r, mid);
+                        out.push(var r, move mpt);
+                    }
+                }
+            }
+            j = j + 1;
+        }
+        if any_pinned {
+            return move out;
+        }
+    }
+    return null;
+}
+
+/// Formats a point box `{ x = ..., y = ... }` for an optimization goal.
+pub fn format_opt_witness(var r: mem::Region, vars: array::Array<OptVarDecl>, pt_ivs: array::Array<Interval>) -> string::String {
+    var out = string::from_bytes(var r, "{ ");
+    var i: i64 = 0;
+    while vars.at(i) |vd| {
+        if i > 0 {
+            out.append_bytes(var r, ", ");
+        }
+        out.append_bytes(var r, vd.name.as_bytes());
+        out.append_bytes(var r, " = ");
+        if pt_ivs.at(i) |iv| {
+            bigint::append_rat_str(var r, var out, iv.lo);
+        }
+        i = i + 1;
+    }
+    out.append_bytes(var r, " }");
+    return move out;
+}
+
+/// Formats an interval box `{ x in [lo, hi], ... }` for an optimization goal.
+pub fn format_opt_box(var r: mem::Region, vars: array::Array<OptVarDecl>, box_ivs: array::Array<Interval>) -> string::String {
+    var out = string::from_bytes(var r, "{ ");
+    var i: i64 = 0;
+    while vars.at(i) |vd| {
+        if i > 0 {
+            out.append_bytes(var r, ", ");
+        }
+        out.append_bytes(var r, vd.name.as_bytes());
+        out.append_bytes(var r, " in [");
+        if box_ivs.at(i) |iv| {
+            bigint::append_rat_str(var r, var out, iv.lo);
+            out.append_bytes(var r, ", ");
+            bigint::append_rat_str(var r, var out, iv.hi);
+        }
+        out.append_byte(var r, 93);
+        i = i + 1;
+    }
+    out.append_bytes(var r, " }");
+    return move out;
 }

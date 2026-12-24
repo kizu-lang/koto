@@ -1,0 +1,40 @@
+discover GlobalBounds
+
+def exp_linear_gap(x: Real) -> Real {
+    exp(x) - 2 * x
+}
+
+def multi_modal_osc(x: Real) -> Real {
+    x^2 + sin(3 * x)
+}
+
+def banana_valley(x: Real, y: Real) -> Real {
+    (1 - x)^2 + 2 * (y - x^2)^2 + 1 / 4
+}
+
+def sin_taylor3_f32(x: Real) -> Real {
+    let rx = round_f32(x) in
+    let x2 = f32_mul(rx, rx) in
+    let x3 = f32_mul(rx, x2) in
+    f32_sub(rx, f32_div(x3, 6))
+}
+
+minimize exp_minus_2x(x in [-2, 3])
+    objective exp_linear_gap(x)
+    tol 1 / 100000
+    max_boxes 2048
+
+minimize nonconvex_osc(x in [-2, 2])
+    objective multi_modal_osc(x)
+    tol 1 / 100000
+    max_boxes 2048
+
+minimize rosenbrock_2d(x in [-1, 2], y in [-1, 2])
+    objective banana_valley(x, y)
+    tol 1 / 100000
+    max_boxes 2048
+
+maximize f32_sin_taylor3_err(x in [0, 1])
+    objective abs(sin_taylor3_f32(x) - sin(x))
+    tol 1 / 100000
+    max_boxes 2048

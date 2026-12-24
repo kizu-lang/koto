@@ -8,11 +8,13 @@ Zero-dependency, pure-Kizu unified formal proof assistant, numerical analysis ve
    - Locally-nameless De Bruijn **Calculus of Inductive Constructions (CIC)** trusted kernel (`src/cic/cic.kizu`): universe hierarchy (`Prop` impredicative, `Type u` predicative), parameterized & indexed dependent inductive families (`Vec A n`, `Eq`, `Acc` well-founded recursion), strict positivity, subsingleton large-elimination gate (`Prop -> Type`), WHNF (β/δ/ζ/ι reduction + higher-order recursors), η-equality, proof irrelevance.
    - Lean 4-style ergonomics: implicit arguments `{x : A}` + `@name` explicit override + higher-order-pattern metavariable unification (zero metavariables ever cross into the kernel), `structure` / `class` / `instance` / `[inst : C T]` typeclass synthesis with auto-generated dependent projections, `match` expression sugar elaborating to `I.rec`, rational literal syntax (`#3`, `#-1/2`, `#0.005`), and kernel-verified tactics (`intro`/`intros`, `exact`, `apply`, `rfl`, `rewrite`/`rw [h1, <- h2]`, `simp [lem1, ...]`, `induction`, `cases`, `have`, `assumption`, `constructor`/`split`, `left`/`right`, `exists`).
    - **Sound CIC ↔ Numeric Reflection (`numeric` tactic)**: proves real-analysis / IEEE-754 bounds directly inside CIC theorems via verified interval certificates (`numeric_theorem`), cross-checked by both `verify_cic.py` and `verify_num.py` with zero unverified axioms.
+   - **Module `import` & Verified Standard Math Library (`lib/std/`)**: `import std.prelude` (`std.logic`, `std.nat`, `std.data`, `std.algebra`, `std.real` — 155 kernel-checked declarations including `Monoid`/`Group`/`Semiring` + verified real-analysis lemmas) with diamond deduplication and cycle checks.
    - Independent stdlib-only Python cross-verifier: `tools/verify_cic.py`.
 
-2. **Verified Numerical & IEEE-754 Prover (`numeric` — BigInt + Interval Arithmetic + Transcendentals)**
+2. **Verified Numerical, IEEE-754 & Automated Bound Discovery Engine (`numeric` / `discover`)**
    - Pure-Kizu arbitrary-precision `BigInt` & `BigRat` (`src/bigint/bigint.kizu`, base-$10^9$ limbs, exact Knuth division, limb-shifted fixed-point arithmetic, verified `isqrt`, zero `i64` overflow).
-   - Verified exact rational interval enclosures for polynomial/rational/sqrt/IEEE-754 (`f32`/`f64`) AND **transcendental functions & constants** (`exp`, `sin`, `cos`, `ln`, `atan`, `pi`, `e`) with proven Lagrange/alternating remainder bounds, forward-mode AD centered-form (MVF), monotonicity endpoint reduction, and univariate 2nd-order Taylor form — proving exact zero-epsilon inequalities (`exp(x) >= 1 + x`, `sin(x) <= x`, `ln(1+x) <= x`, `atan(x) <= x`) in 1 box (~8 MB peak RSS).
+   - Verified exact rational interval enclosures for polynomial/rational/sqrt/IEEE-754 (`f32`/`f64`) AND **transcendental functions & constants** (`exp`, `sin`, `cos`, `ln`, `atan`, `pi`, `e`) with proven Lagrange/alternating remainder bounds, forward-mode AD centered-form (MVF), monotonicity endpoint reduction, and univariate 2nd-order Taylor form — proving exact zero-epsilon inequalities (`exp(x) >= 1 + x`, `sin(x) <= x`, `ln(1+x) <= x`, `atan(x) <= x`) in 1 box.
+   - **Multi-Core Parallel Proving (`--jobs 1..4`)** via `std::thread::Pool` with deterministic certificate tree stitching + **Certified Global Optimization & Bound Discovery (`koto discover`)**: automatically discovers tight global min/max bounds (`minimize`/`maximize`/`bounds`) + witness points via best-first interval branch-and-bound and synthesizes an independently verifiable `koto-num-cert-v1` proof certificate.
    - Independent zero-float stdlib-only Python cross-verifier: `tools/verify_num.py`.
 
 3. **State-Machine Model Checker, Inductive Prover & MBT (`spec` — Quint / TLC replacement)**
@@ -24,24 +26,19 @@ Zero-dependency, pure-Kizu unified formal proof assistant, numerical analysis ve
 kizu check . && kizu lint . && kizu test .
 kizu build --target native --opt -o ./koto .
 
-# 1. CIC dependent-type math proofs (Phase 1 & Phase 2 implicits/typeclasses/numeric reflection)
-./koto check examples/math_cic.koto --cert cic1_cert.json
-python3 tools/verify_cic.py cic1_cert.json
+# 1. CIC dependent-type math proofs & verified standard library
+./koto check examples/math_stdlib_demo.koto --cert stdlib_cert.json
+python3 tools/verify_cic.py stdlib_cert.json
 ./koto check examples/math_phase2.koto --cert cic2_cert.json
 python3 tools/verify_cic.py cic2_cert.json
 
-# 2. Verified IEEE-754, nonlinear, and transcendental numerical proofs
-./koto check examples/num_f32_bounds.koto --cert num_f32_cert.json
-python3 tools/verify_num.py num_f32_cert.json
-./koto check examples/num_transcendental.koto --cert num_trans_cert.json
+# 2. Parallel verified IEEE-754, transcendental proofs & automated bound discovery
+./koto check examples/num_transcendental.koto --jobs 4 --cert num_trans_cert.json
 python3 tools/verify_num.py num_trans_cert.json
+./koto discover examples/num_discovery.koto --jobs 4 --cert disc_cert.json
+python3 tools/verify_num.py disc_cert.json
 
 # 3. Protocol, concurrency, memory safety & MBT specifications
 ./koto check examples/kizu_provenance_safety.koto --cert prov_cert.json --html prov_report.html
 python3 tools/verify_cert.py prov_cert.json
-./koto check examples/core_safety.koto
-./koto check examples/ownership_mbt.koto
-./koto check examples/h2_connection.koto
-./koto check examples/channel_mpmc.koto
-./koto check examples/ledger.koto
 ```

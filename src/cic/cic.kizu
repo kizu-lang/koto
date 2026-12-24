@@ -3371,11 +3371,6 @@ fn cic_goal_to_num_source(
         var_his.push(var r, move hi_val);
     }
 
-    if var_fvs.len() == 0 {
-        set_env_err(var r, var env, "numeric reflection: theorem must quantify at least one bounded Real variable");
-        return false;
-    }
-
     var req_strs = array::new<string::String>(var r);
     while true {
         cur = whnf(var r, var env, var ctx, cur, true, 0);
@@ -3403,23 +3398,27 @@ fn cic_goal_to_num_source(
     }
 
     out_src.append_bytes(var r, "numeric CicNumeric\n\ntheorem reflected(");
-    var vi: i64 = 0;
-    while vi < var_fvs.len() {
-        if vi > 0 {
+    if var_fvs.len() == 0 {
+        out_src.append_bytes(var r, "__const in [0, 0]");
+    } else {
+        var vi: i64 = 0;
+        while vi < var_fvs.len() {
+            if vi > 0 {
+                out_src.append_bytes(var r, ", ");
+            }
+            out_src.append_byte(var r, 118);
+            fmt::append_i64(var r, var out_src, vi);
+            out_src.append_bytes(var r, " in [");
+            if var_los.at(vi) |lo_q| {
+                append_num_rat_expr(var r, var out_src, lo_q);
+            }
             out_src.append_bytes(var r, ", ");
+            if var_his.at(vi) |hi_q| {
+                append_num_rat_expr(var r, var out_src, hi_q);
+            }
+            out_src.append_byte(var r, 93);
+            vi = vi + 1;
         }
-        out_src.append_byte(var r, 118);
-        fmt::append_i64(var r, var out_src, vi);
-        out_src.append_bytes(var r, " in [");
-        if var_los.at(vi) |lo_q| {
-            append_num_rat_expr(var r, var out_src, lo_q);
-        }
-        out_src.append_bytes(var r, ", ");
-        if var_his.at(vi) |hi_q| {
-            append_num_rat_expr(var r, var out_src, hi_q);
-        }
-        out_src.append_byte(var r, 93);
-        vi = vi + 1;
     }
     out_src.append_bytes(var r, ")\n");
     var ri: i64 = 0;

@@ -1,0 +1,140 @@
+module StdAlgebra
+
+import std.data
+
+class Semigroup (G : Type) : Type {
+    mul : G -> G -> G,
+    mul_assoc : (x y z : G) -> Eq (mul (mul x y) z) (mul x (mul y z))
+}
+
+class Monoid (G : Type) : Type {
+    mul : G -> G -> G,
+    one : G,
+    mul_assoc : (x y z : G) -> Eq (mul (mul x y) z) (mul x (mul y z)),
+    one_mul : (x : G) -> Eq (mul one x) x,
+    mul_one : (x : G) -> Eq (mul x one) x
+}
+
+class CommMonoid (G : Type) : Type {
+    toMonoid : Monoid G,
+    mul_comm : (x y : G) -> Eq (Monoid.mul x y) (Monoid.mul y x)
+}
+
+class Group (G : Type) : Type {
+    toMonoid : Monoid G,
+    inv : G -> G,
+    mul_left_inv : (x : G) -> Eq (Monoid.mul (inv x) x) Monoid.one,
+    mul_right_inv : (x : G) -> Eq (Monoid.mul x (inv x)) Monoid.one
+}
+
+class Semiring (R : Type) : Type {
+    zero : R,
+    one : R,
+    add : R -> R -> R,
+    mul : R -> R -> R,
+    add_assoc : (x y z : R) -> Eq (add (add x y) z) (add x (add y z)),
+    zero_add : (x : R) -> Eq (add zero x) x,
+    add_zero : (x : R) -> Eq (add x zero) x,
+    add_comm : (x y : R) -> Eq (add x y) (add y x),
+    mul_assoc : (x y z : R) -> Eq (mul (mul x y) z) (mul x (mul y z)),
+    one_mul : (x : R) -> Eq (mul one x) x,
+    mul_one : (x : R) -> Eq (mul x one) x,
+    zero_mul : (x : R) -> Eq (mul zero x) zero,
+    mul_zero : (x : R) -> Eq (mul x zero) zero,
+    left_distrib : (x y z : R) -> Eq (mul x (add y z)) (add (mul x y) (mul x z)),
+    right_distrib : (x y z : R) -> Eq (mul (add x y) z) (add (mul x z) (mul y z))
+}
+
+instance group_to_monoid {G : Type} [g : Group G] : Monoid G := Group.toMonoid
+
+instance comm_monoid_to_monoid {G : Type} [c : CommMonoid G] : Monoid G := CommMonoid.toMonoid
+
+def nat_mul_monoid : Monoid Nat := Monoid {
+    mul := mul,
+    one := Nat.succ Nat.zero,
+    mul_assoc := mul_assoc,
+    one_mul := mul_one_left,
+    mul_one := mul_one_right
+}
+
+instance nat_add_monoid : Monoid Nat := Monoid {
+    mul := add,
+    one := Nat.zero,
+    mul_assoc := add_assoc,
+    one_mul := add_zero_left,
+    mul_one := add_zero_right
+}
+
+instance nat_add_comm_monoid : CommMonoid Nat := CommMonoid {
+    toMonoid := nat_add_monoid,
+    mul_comm := add_comm
+}
+
+instance nat_semiring : Semiring Nat := Semiring {
+    zero := Nat.zero,
+    one := Nat.succ Nat.zero,
+    add := add,
+    mul := mul,
+    add_assoc := add_assoc,
+    zero_add := add_zero_left,
+    add_zero := add_zero_right,
+    add_comm := add_comm,
+    mul_assoc := mul_assoc,
+    one_mul := mul_one_left,
+    mul_one := mul_one_right,
+    zero_mul := mul_zero_left,
+    mul_zero := mul_zero_right,
+    left_distrib := mul_add_left,
+    right_distrib := mul_add_right
+}
+
+instance prod_monoid {A B : Type} [Monoid A] [Monoid B] : Monoid (Prod A B) {
+    mul := fun (p q : Prod A B) => Prod { fst := Monoid.mul (fst p) (fst q), snd := Monoid.mul (snd p) (snd q) },
+    one := Prod { fst := Monoid.one, snd := Monoid.one },
+    mul_assoc := fun (x y z : Prod A B) => prod_eq (Monoid.mul_assoc (fst x) (fst y) (fst z)) (Monoid.mul_assoc (snd x) (snd y) (snd z)),
+    one_mul := fun (x : Prod A B) => eq_trans (prod_eq (Monoid.one_mul (fst x)) (Monoid.one_mul (snd x))) (prod_eta x),
+    mul_one := fun (x : Prod A B) => eq_trans (prod_eq (Monoid.mul_one (fst x)) (Monoid.mul_one (snd x))) (prod_eta x)
+}
+
+theorem group_inv_unique {G : Type} [Group G] (a b c : G)
+    (hab : Eq (Monoid.mul a b) Monoid.one)
+    (hca : Eq (Monoid.mul c a) Monoid.one)
+    : Eq b c
+{
+    rw [<- Monoid.one_mul b, <- hca, Monoid.mul_assoc, hab, Monoid.mul_one];
+    rfl
+}
+
+theorem group_inv_mul_cancel {G : Type} [Group G] (a b : G)
+    : Eq (Monoid.mul (Group.inv a) (Monoid.mul a b)) b
+{
+    simp [<- Monoid.mul_assoc, Group.mul_left_inv, Monoid.one_mul]
+}
+
+theorem group_mul_inv_cancel {G : Type} [Group G] (a b : G)
+    : Eq (Monoid.mul a (Monoid.mul (Group.inv a) b)) b
+{
+    simp [<- Monoid.mul_assoc, Group.mul_right_inv, Monoid.one_mul]
+}
+
+theorem group_inv_inv {G : Type} [Group G] (a : G)
+    : Eq (Group.inv (Group.inv a)) a
+{
+    exact group_inv_unique (Group.inv a) (Group.inv (Group.inv a)) a (Group.mul_right_inv (Group.inv a)) (Group.mul_right_inv a)
+}
+
+theorem group_mul_left_cancel {G : Type} [Group G] (a b c : G)
+    (h : Eq (Monoid.mul a b) (Monoid.mul a c))
+    : Eq b c
+{
+    rw [<- group_inv_mul_cancel a b, h, group_inv_mul_cancel a c];
+    rfl
+}
+
+theorem group_mul_right_cancel {G : Type} [Group G] (a b c : G)
+    (h : Eq (Monoid.mul b a) (Monoid.mul c a))
+    : Eq b c
+{
+    rw [<- Monoid.mul_one b, <- Group.mul_right_inv a, <- Monoid.mul_assoc, h, Monoid.mul_assoc, Group.mul_right_inv a, Monoid.mul_one];
+    rfl
+}
