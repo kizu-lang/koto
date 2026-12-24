@@ -1,0 +1,262 @@
+module MathPhase2
+
+inductive Nat : Type {
+    zero : Nat,
+    succ : Nat -> Nat
+}
+
+inductive Eq {A : Type} (x : A) : A -> Prop {
+    refl : Eq x x
+}
+
+inductive True : Prop {
+    intro : True
+}
+
+inductive And (P Q : Prop) : Prop {
+    intro : P -> Q -> And P Q
+}
+
+inductive Or (P Q : Prop) : Prop {
+    inl : P -> Or P Q,
+    inr : Q -> Or P Q
+}
+
+inductive Exists {A : Type} (P : A -> Prop) : Prop {
+    intro : (w : A) -> P w -> Exists P
+}
+
+inductive Vec (A : Type) : Nat -> Type {
+    vnil : Vec A Nat.zero,
+    vcons : {n : Nat} -> A -> Vec A n -> Vec A (Nat.succ n)
+}
+
+structure Prod (A B : Type) : Type {
+    fst : A,
+    snd : B
+}
+
+def fst {A B : Type} (p : Prod A B) : A := Prod.fst A B p
+
+def snd {A B : Type} (p : Prod A B) : B := Prod.snd A B p
+
+def add (m n : Nat) : Nat :=
+    match m {
+        | zero => n,
+        | succ k => Nat.succ (add k n)
+    }
+
+def vappend {A : Type} {m n : Nat} (xs : Vec A m) (ys : Vec A n) : Vec A (add m n) :=
+    match xs {
+        | vnil => ys,
+        | vcons k x tl => Vec.vcons A x (vappend tl ys)
+    }
+
+def vhead {A : Type} {n : Nat} (v : Vec A (Nat.succ n)) : A :=
+    Vec.rec A (fun (k : Nat) (w : Vec A k) =>
+        match k {
+            | zero => Nat,
+            | succ _ => A
+        })
+        Nat.zero
+        (fun (k : Nat) (x : A) (xs : Vec A k) (ih : match k { | zero => Nat, | succ _ => A }) => x)
+        (Nat.succ n) v
+
+theorem eq_symm {A : Type} {x y : A} (h : Eq x y) : Eq y x {
+    rw [h];
+    rfl
+}
+
+theorem eq_trans {A : Type} {x y z : A} (h1 : Eq x y) (h2 : Eq y z) : Eq x z {
+    rw [h1];
+    exact h2
+}
+
+theorem vhead_vcons {A : Type} {n : Nat} (x : A) (xs : Vec A n) : Eq (vhead (Vec.vcons A x xs)) x {
+    rfl
+}
+
+theorem add_zero_right (n : Nat) : Eq (add n Nat.zero) n {
+    induction n;
+    { rfl }
+    { intros k ih; rw [ih]; rfl }
+}
+
+theorem add_zero_left (n : Nat) : Eq (add Nat.zero n) n {
+    rfl
+}
+
+theorem add_assoc (a b c : Nat) : Eq (add (add a b) c) (add a (add b c)) {
+    induction a;
+    { rfl }
+    { intros k ih; rw [ih]; rfl }
+}
+
+class Monoid (G : Type) : Type {
+    mul : G -> G -> G,
+    one : G,
+    mul_assoc : (x y z : G) -> Eq (mul (mul x y) z) (mul x (mul y z)),
+    one_mul : (x : G) -> Eq (mul one x) x,
+    mul_one : (x : G) -> Eq (mul x one) x
+}
+
+class Group (G : Type) : Type {
+    toMonoid : Monoid G,
+    inv : G -> G,
+    mul_left_inv : (x : G) -> Eq (Monoid.mul (inv x) x) Monoid.one,
+    mul_right_inv : (x : G) -> Eq (Monoid.mul x (inv x)) Monoid.one
+}
+
+instance group_to_monoid {G : Type} [g : Group G] : Monoid G := Group.toMonoid
+
+instance nat_add_monoid : Monoid Nat := Monoid {
+    mul := add,
+    one := Nat.zero,
+    mul_assoc := add_assoc,
+    one_mul := add_zero_left,
+    mul_one := add_zero_right
+}
+
+theorem prod_eta {A B : Type} (p : Prod A B) : Eq (Prod { fst := fst p, snd := snd p }) p {
+    cases p;
+    intros a b;
+    rfl
+}
+
+theorem prod_eq {A B : Type} {a1 a2 : A} {b1 b2 : B} (ha : Eq a1 a2) (hb : Eq b1 b2)
+    : Eq (Prod { fst := a1, snd := b1 }) (Prod { fst := a2, snd := b2 })
+{
+    rw [ha, hb];
+    rfl
+}
+
+instance prod_monoid {A B : Type} [Monoid A] [Monoid B] : Monoid (Prod A B) {
+    mul := fun (p q : Prod A B) => Prod { fst := Monoid.mul (fst p) (fst q), snd := Monoid.mul (snd p) (snd q) },
+    one := Prod { fst := Monoid.one, snd := Monoid.one },
+    mul_assoc := fun (x y z : Prod A B) => prod_eq (Monoid.mul_assoc (fst x) (fst y) (fst z)) (Monoid.mul_assoc (snd x) (snd y) (snd z)),
+    one_mul := fun (x : Prod A B) => eq_trans (prod_eq (Monoid.one_mul (fst x)) (Monoid.one_mul (snd x))) (prod_eta x),
+    mul_one := fun (x : Prod A B) => eq_trans (prod_eq (Monoid.mul_one (fst x)) (Monoid.mul_one (snd x))) (prod_eta x)
+}
+
+theorem prod_nat_monoid_check (x : Prod Nat Nat)
+    : Eq (Monoid.mul Monoid.one x) x
+{
+    exact Monoid.one_mul x
+}
+
+theorem group_inv_unique {G : Type} [Group G] (a b c : G)
+    (hab : Eq (Monoid.mul a b) Monoid.one)
+    (hca : Eq (Monoid.mul c a) Monoid.one)
+    : Eq b c
+{
+    rw [<- Monoid.one_mul b, <- hca, Monoid.mul_assoc, hab, Monoid.mul_one];
+    rfl
+}
+
+theorem group_inv_mul_cancel {G : Type} [Group G] (a b : G)
+    : Eq (Monoid.mul (Group.inv a) (Monoid.mul a b)) b
+{
+    simp [<- Monoid.mul_assoc, Group.mul_left_inv, Monoid.one_mul]
+}
+
+class Action (G : Type) (X : Type) [Monoid G] : Type {
+    act : G -> X -> X,
+    one_act : (x : X) -> Eq (act Monoid.one x) x
+}
+
+instance nat_self_action : Action Nat Nat {
+    act := add,
+    one_act := add_zero_left
+}
+
+theorem nat_action_one_check (x : Nat) : Eq (Action.act Nat.zero x) x {
+    exact Action.one_act x
+}
+
+theorem logic_tactics_demo (P Q : Prop) (hp : P) : And (Or P Q) (Exists (fun (n : Nat) => Eq (add n Nat.zero) n)) {
+    split;
+    { left; exact hp }
+    { exists Nat.zero; rfl }
+}
+
+theorem or_right_demo (P Q : Prop) (hq : Q) : Or P Q {
+    right;
+    assumption
+}
+
+inductive Pos : Type {
+    xH : Pos,
+    xO : Pos -> Pos,
+    xI : Pos -> Pos
+}
+
+inductive Z : Type {
+    Z0 : Z,
+    Zpos : Pos -> Z,
+    Zneg : Pos -> Z
+}
+
+axiom Real : Type
+axiom Rrat : Z -> Pos -> Real
+axiom Rle : Real -> Real -> Prop
+axiom Rlt : Real -> Real -> Prop
+axiom Radd : Real -> Real -> Real
+axiom Rsub : Real -> Real -> Real
+axiom Rmul : Real -> Real -> Real
+axiom Rdiv : Real -> Real -> Real
+axiom Rneg : Real -> Real
+axiom Rabs : Real -> Real
+axiom Rsqrt : Real -> Real
+axiom Rexp : Real -> Real
+axiom Rsin : Real -> Real
+axiom Rf32_round : Real -> Real
+axiom Rf32_add : Real -> Real -> Real
+axiom Rf32_sub : Real -> Real -> Real
+axiom Rf32_mul : Real -> Real -> Real
+axiom Rf32_div : Real -> Real -> Real
+axiom Rf32_sqrt : Real -> Real
+
+theorem quadratic_lower_bound (x : Real) (hlo : Rle #-2 x) (hhi : Rle x #2)
+    : Rle #3/4 (Radd (Radd (Rmul x x) x) #1)
+{
+    numeric(max_boxes = 1024, max_depth = 14)
+}
+
+theorem inv_sqrt_bounds (x : Real) (hlo : Rle #1 x) (hhi : Rle x #4)
+    : And (Rle #1/2 (Rdiv #1 (Rsqrt x))) (Rle (Rdiv #1 (Rsqrt x)) #1)
+{
+    numeric(max_boxes = 256, max_depth = 10)
+}
+
+theorem f32_rounding_error (x : Real) (hlo : Rle #1 x) (hhi : Rle x #1)
+    : Rle (Rabs (Rsub (Rf32_add (Rf32_div x #3) (Rf32_div x #7)) #10/21)) #0.000001
+{
+    numeric(max_boxes = 16, max_depth = 4)
+}
+
+theorem certified_poly_witness (x : Real) (hlo : Rle #-2 x) (hhi : Rle x #2)
+    : Exists (fun (y : Real) => And (Rle #3/4 y) (Eq y (Radd (Radd (Rmul x x) x) #1)))
+{
+    exists (Radd (Radd (Rmul x x) x) #1);
+    constructor;
+    { apply quadratic_lower_bound; exact hlo; exact hhi }
+    { rfl }
+}
+
+theorem exp_ge_linear_exact : (x : Real) -> Rle #-2 x -> Rle x #2 -> Rle (Radd #1 x) (Rexp x) {
+    numeric
+}
+
+theorem sin_le_x_exact : (x : Real) -> Rle #0 x -> Rle x #3 -> Rle (Rsin x) x {
+    numeric
+}
+
+theorem transcendental_bounds_compose (x : Real)
+    (hlo_exp : Rle #-2 x) (hhi_exp : Rle x #2)
+    (hlo_sin : Rle #0 x) (hhi_sin : Rle x #3)
+    : And (Rle (Radd #1 x) (Rexp x)) (Rle (Rsin x) x)
+{
+    constructor;
+    { apply exp_ge_linear_exact; exact hlo_exp; exact hhi_exp }
+    { apply sin_le_x_exact; exact hlo_sin; exact hhi_sin }
+}

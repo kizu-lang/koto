@@ -1,0 +1,1041 @@
+import koto::ast;
+import koto::eval;
+import koto::prover;
+import koto::theorem;
+import std::array;
+import std::fmt;
+import std::mem;
+import std::string;
+
+fn hex_nibble(v: u8) -> u8 {
+    if v < 10 {
+        return 48 + v;
+    }
+    return 87 + v;
+}
+
+fn append_json_escaped(var r: mem::Region, var out: string::String, text: []u8) -> void {
+    out.append_byte(var r, 34);
+    var i: i64 = 0;
+    let n = mem::len(text);
+    while i < n {
+        let ch = text[i];
+        if ch == 34 {
+            out.append_bytes(var r, "\\\"");
+        } else if ch == 92 {
+            out.append_bytes(var r, "\\\\");
+        } else if ch == 10 {
+            out.append_bytes(var r, "\\n");
+        } else if ch == 13 {
+            out.append_bytes(var r, "\\r");
+        } else if ch == 9 {
+            out.append_bytes(var r, "\\t");
+        } else if ch == 60 {
+            out.append_bytes(var r, "\\u003c");
+        } else if ch == 62 {
+            out.append_bytes(var r, "\\u003e");
+        } else if ch < 32 {
+            out.append_bytes(var r, "\\u00");
+            out.append_byte(var r, hex_nibble(ch / 16));
+            out.append_byte(var r, hex_nibble(ch % 16));
+        } else {
+            out.append_byte(var r, ch);
+        }
+        i = i + 1;
+    }
+    out.append_byte(var r, 34);
+}
+
+fn append_state_inline(
+    var r: mem::Region,
+    var out: string::String,
+    spec: ast::Spec,
+    heap: eval::ValHeap,
+    vals: array::Array<i64>,
+) -> void {
+    out.append_bytes(var r, "{ ");
+    var i: i64 = 0;
+    while spec.vars.at(i) |vd| {
+        if i > 0 {
+            out.append_bytes(var r, ", ");
+        }
+        out.append_bytes(var r, vd.name.as_bytes());
+        out.append_bytes(var r, ": ");
+        let fv = eval::format_var_value_with_heap(var r, spec, heap, i, vals);
+        out.append_bytes(var r, fv.as_bytes());
+        i = i + 1;
+    }
+    out.append_bytes(var r, " }");
+}
+
+fn append_cti_state_inline(
+    var r: mem::Region,
+    var out: string::String,
+    spec: ast::Spec,
+    vals: array::Array<i64>,
+) -> void {
+    out.append_bytes(var r, "{ ");
+    var i: i64 = 0;
+    while spec.vars.at(i) |vd| {
+        if i > 0 {
+            out.append_bytes(var r, ", ");
+        }
+        out.append_bytes(var r, vd.name.as_bytes());
+        out.append_bytes(var r, ": ");
+        let fv = eval::format_var_value(var r, spec, i, vals);
+        out.append_bytes(var r, fv.as_bytes());
+        i = i + 1;
+    }
+    out.append_bytes(var r, " }");
+}
+
+fn append_vals_json(
+    var r: mem::Region,
+    var out: string::String,
+    spec: ast::Spec,
+    heap: eval::ValHeap,
+    vals: array::Array<i64>,
+) -> void {
+    out.append_byte(var r, 123);
+    var i: i64 = 0;
+    while spec.vars.at(i) |vd| {
+        if i > 0 { out.append_byte(var r, 44); }
+        append_json_escaped(var r, var out, vd.name.as_bytes());
+        out.append_byte(var r, 58);
+        let fv = eval::format_var_value_with_heap(var r, spec, heap, i, vals);
+        append_json_escaped(var r, var out, fv.as_bytes());
+        i = i + 1;
+    }
+    out.append_byte(var r, 125);
+}
+
+fn append_cti_vals_json(
+    var r: mem::Region,
+    var out: string::String,
+    spec: ast::Spec,
+    vals: array::Array<i64>,
+) -> void {
+    out.append_byte(var r, 123);
+    var i: i64 = 0;
+    while spec.vars.at(i) |vd| {
+        if i > 0 { out.append_byte(var r, 44); }
+        append_json_escaped(var r, var out, vd.name.as_bytes());
+        out.append_byte(var r, 58);
+        let fv = eval::format_var_value(var r, spec, i, vals);
+        append_json_escaped(var r, var out, fv.as_bytes());
+        i = i + 1;
+    }
+    out.append_byte(var r, 125);
+}
+
+fn append_trace_json(
+    var r: mem::Region,
+    var out: string::String,
+    spec: ast::Spec,
+    heap: eval::ValHeap,
+    trace: array::Array<eval::TraceStep>,
+) -> void {
+    out.append_byte(var r, 91);
+    var i: i64 = 0;
+    while trace.at(i) |step| {
+        if i > 0 { out.append_byte(var r, 44); }
+        out.append_bytes(var r, "{\"action\":");
+        append_json_escaped(var r, var out, step.action_label.as_bytes());
+        out.append_bytes(var r, ",\"state\":");
+        append_vals_json(var r, var out, spec, heap, step.vals);
+        out.append_byte(var r, 125);
+        i = i + 1;
+    }
+    out.append_byte(var r, 93);
+}
+
+/// Formats a concise terminal report for explore, reach, liveness, prove, theorems, and mutants.
+pub fn format_terminal(
+    var r: mem::Region,
+    spec: ast::Spec,
+    exp: eval::ExploreReport,
+    prv: prover::ProveReport,
+    thm: theorem::TheoremReport,
+    explore_ms: i64,
+    prove_ms: i64,
+    thm_ms: i64,
+) -> string::String {
+    var out = string::new(var r);
+    out.append_bytes(var r, "spec ");
+    out.append_bytes(var r, spec.name.as_bytes());
+    out.append_bytes(var r, " (");
+    fmt::append_i64(var r, var out, exp.nodes.len());
+    out.append_bytes(var r, " states");
+    if exp.truncated {
+        out.append_bytes(var r, " [TRUNCATED]");
+    }
+    out.append_bytes(var r, ", ");
+    fmt::append_i64(var r, var out, exp.edges.len());
+    out.append_bytes(var r, " edges, explore ");
+    fmt::append_i64(var r, var out, explore_ms);
+    out.append_bytes(var r, "ms, prove ");
+    fmt::append_i64(var r, var out, prove_ms);
+    out.append_bytes(var r, "ms, theorems ");
+    fmt::append_i64(var r, var out, thm_ms);
+    out.append_bytes(var r, "ms)\n");
+
+    if exp.eval_error {
+        out.append_bytes(var r, "  error     eval  FAIL (");
+        out.append_bytes(var r, exp.eval_error_msg.as_bytes());
+        out.append_bytes(var r, ")\n");
+    }
+    if spec.vars.len() > 0 and exp.nodes.len() == 0 {
+        out.append_bytes(var r, "  error     init  FAIL (0 initial states)\n");
+    }
+
+    var i: i64 = 0;
+    while exp.inv_results.at(i) |ir| {
+        out.append_bytes(var r, "  explore   ");
+        out.append_bytes(var r, ir.name.as_bytes());
+        if ir.passed {
+            out.append_bytes(var r, if exp.truncated { "  PASS (bounded/truncated)\n" } else { "  PASS\n" });
+        } else {
+            out.append_bytes(var r, "  FAIL\n");
+            var ti: i64 = 0;
+            while ir.trace.at(ti) |ts| {
+                out.append_bytes(var r, "    [");
+                fmt::append_i64(var r, var out, ti);
+                out.append_bytes(var r, "] ");
+                out.append_bytes(var r, ts.action_label.as_bytes());
+                out.append_bytes(var r, " -> ");
+                append_state_inline(var r, var out, spec, exp.heap, ts.vals);
+                out.append_byte(var r, 10);
+                ti = ti + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while exp.reach_results.at(i) |rr| {
+        out.append_bytes(var r, "  reach     ");
+        out.append_bytes(var r, rr.name.as_bytes());
+        if rr.reached {
+            out.append_bytes(var r, "  PASS (depth ");
+            fmt::append_i64(var r, var out, rr.depth);
+            out.append_bytes(var r, ")\n");
+        } else {
+            out.append_bytes(var r, "  FAIL (unreachable)\n");
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while exp.liveness_results.at(i) |lr| {
+        out.append_bytes(var r, "  liveness  ");
+        out.append_bytes(var r, lr.name.as_bytes());
+        if lr.passed {
+            out.append_bytes(var r, "  PASS\n");
+        } else if lr.incomplete {
+            out.append_bytes(var r, "  INCOMPLETE (state space truncated)\n");
+        } else {
+            if lr.is_deadlock {
+                out.append_bytes(var r, "  FAIL (deadlock)\n");
+            } else {
+                out.append_bytes(var r, "  FAIL (lasso loop at step ");
+                fmt::append_i64(var r, var out, lr.loop_start);
+                out.append_bytes(var r, ")\n");
+            }
+            var ti: i64 = 0;
+            while lr.trace.at(ti) |ts| {
+                out.append_bytes(var r, if ti == lr.loop_start { "   *[" } else { "    [" });
+                fmt::append_i64(var r, var out, ti);
+                out.append_bytes(var r, "] ");
+                out.append_bytes(var r, ts.action_label.as_bytes());
+                out.append_bytes(var r, " -> ");
+                append_state_inline(var r, var out, spec, exp.heap, ts.vals);
+                out.append_byte(var r, 10);
+                ti = ti + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while prv.summaries.at(i) |sm| {
+        out.append_bytes(var r, "  prove     ");
+        out.append_bytes(var r, sm.name.as_bytes());
+        match sm.status {
+            Proved => {
+                out.append_bytes(var r, "  PASS (inductive, ");
+                fmt::append_i64(var r, var out, sm.certs_verified);
+                out.append_bytes(var r, " certs verified)\n");
+            },
+            Failed => {
+                out.append_bytes(var r, "  FAIL (CTI in ");
+                out.append_bytes(var r, sm.failed_action.as_bytes());
+                out.append_bytes(var r, ")\n");
+            },
+            Unknown => {
+                out.append_bytes(var r, "  UNKNOWN (in ");
+                out.append_bytes(var r, sm.failed_action.as_bytes());
+                out.append_bytes(var r, ")\n");
+            },
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while prv.cells.at(i) |cell| {
+        if cell.has_cti {
+            out.append_bytes(var r, "    CTI ");
+            out.append_bytes(var r, cell.action_name.as_bytes());
+            out.append_bytes(var r, " / ");
+            out.append_bytes(var r, cell.inv_name.as_bytes());
+            out.append_bytes(var r, ":\n      pre:  ");
+            append_cti_state_inline(var r, var out, spec, cell.cti.pre_vals);
+            if cell.cti.param_names.len() > 0 {
+                out.append_bytes(var r, "  params(");
+                var pi: i64 = 0;
+                while cell.cti.param_names.at(pi) |pn| {
+                    if pi > 0 { out.append_bytes(var r, ", "); }
+                    out.append_bytes(var r, pn.as_bytes());
+                    out.append_byte(var r, 61);
+                    if cell.cti.param_vals.get(pi) |pv| {
+                        fmt::append_i64(var r, var out, pv);
+                    }
+                    pi = pi + 1;
+                }
+                out.append_byte(var r, 41);
+            }
+            out.append_bytes(var r, "\n      post: ");
+            append_cti_state_inline(var r, var out, spec, cell.cti.post_vals);
+            out.append_byte(var r, 10);
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while thm.results.at(i) |tr| {
+        out.append_bytes(var r, "  theorem   ");
+        out.append_bytes(var r, tr.name.as_bytes());
+        if tr.passed and tr.kernel_ok {
+            out.append_bytes(var r, "  PASS (kernel ok, ");
+            fmt::append_i64(var r, var out, tr.cert_nodes);
+            out.append_bytes(var r, " cert nodes, ");
+            fmt::append_i64(var r, var out, tr.farkas_certs);
+            out.append_bytes(var r, " Farkas)\n");
+        } else {
+            out.append_bytes(var r, "  FAIL (");
+            out.append_bytes(var r, tr.error_msg.as_bytes());
+            out.append_bytes(var r, ")\n");
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while exp.mutant_results.at(i) |mr| {
+        out.append_bytes(var r, "  mutant    ");
+        out.append_bytes(var r, mr.name.as_bytes());
+        if mr.passed {
+            out.append_bytes(var r, "  PASS (killed by ");
+            out.append_bytes(var r, mr.killed_by.as_bytes());
+            if mr.loop_start >= 0 {
+                out.append_bytes(var r, " via lasso at step ");
+                fmt::append_i64(var r, var out, mr.loop_start);
+            } else {
+                out.append_bytes(var r, " at depth ");
+                fmt::append_i64(var r, var out, mr.depth);
+            }
+            out.append_bytes(var r, ")\n");
+        } else {
+            out.append_bytes(var r, "  FAIL (survived; expected ");
+            out.append_bytes(var r, mr.expect_fail.as_bytes());
+            out.append_bytes(var r, " to fail)\n");
+        }
+        i = i + 1;
+    }
+
+    return move out;
+}
+
+/// Formats the explored state graph as a Mermaid flowchart.
+pub fn format_mermaid(var r: mem::Region, spec: ast::Spec, exp: eval::ExploreReport) -> string::String {
+    var out = string::new(var r);
+    out.append_bytes(var r, "flowchart LR\n");
+    var i: i64 = 0;
+    while exp.nodes.at(i) |nd| {
+        if i < 60 {
+            out.append_bytes(var r, "  S");
+            fmt::append_i64(var r, var out, nd.id);
+            out.append_bytes(var r, "[\"");
+            append_state_inline(var r, var out, spec, exp.heap, nd.vals);
+            out.append_bytes(var r, "\"]\n");
+        }
+        i = i + 1;
+    }
+    i = 0;
+    var emitted: i64 = 0;
+    while exp.edges.at(i) |ed| {
+        if ed.from_id < 60 and ed.to_id < 60 and emitted < 120 {
+            out.append_bytes(var r, "  S");
+            fmt::append_i64(var r, var out, ed.from_id);
+            out.append_bytes(var r, " -->|\"");
+            out.append_bytes(var r, ed.label.as_bytes());
+            out.append_bytes(var r, "\"| S");
+            fmt::append_i64(var r, var out, ed.to_id);
+            out.append_byte(var r, 10);
+            emitted = emitted + 1;
+        }
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn build_report_json(
+    var r: mem::Region,
+    spec: ast::Spec,
+    exp: eval::ExploreReport,
+    prv: prover::ProveReport,
+    thm: theorem::TheoremReport,
+    explore_ms: i64,
+    prove_ms: i64,
+    thm_ms: i64,
+) -> string::String {
+    var out = string::new(var r);
+    out.append_bytes(var r, "{\"spec\":");
+    append_json_escaped(var r, var out, spec.name.as_bytes());
+    out.append_bytes(var r, ",\"exploreMs\":");
+    fmt::append_i64(var r, var out, explore_ms);
+    out.append_bytes(var r, ",\"proveMs\":");
+    fmt::append_i64(var r, var out, prove_ms);
+    out.append_bytes(var r, ",\"thmMs\":");
+    fmt::append_i64(var r, var out, thm_ms);
+    out.append_bytes(var r, ",\"truncated\":");
+    out.append_bytes(var r, if exp.truncated { "true" } else { "false" });
+    out.append_bytes(var r, ",\"evalError\":");
+    out.append_bytes(var r, if exp.eval_error { "true" } else { "false" });
+    out.append_bytes(var r, ",\"evalErrorMsg\":");
+    append_json_escaped(var r, var out, exp.eval_error_msg.as_bytes());
+    out.append_bytes(var r, ",\"hasVars\":");
+    out.append_bytes(var r, if spec.vars.len() > 0 { "true" } else { "false" });
+
+    out.append_bytes(var r, ",\"vars\":[");
+    var i: i64 = 0;
+    while spec.vars.at(i) |vd| {
+        if i > 0 { out.append_byte(var r, 44); }
+        append_json_escaped(var r, var out, vd.name.as_bytes());
+        i = i + 1;
+    }
+    out.append_bytes(var r, "],\"consts\":{");
+    i = 0;
+    while spec.consts.at(i) |cd| {
+        if i > 0 { out.append_byte(var r, 44); }
+        append_json_escaped(var r, var out, cd.name.as_bytes());
+        out.append_byte(var r, 58);
+        var cv: i64 = 0;
+        if exp.const_vals.get(i) |v| { cv = v; }
+        fmt::append_i64(var r, var out, cv);
+        i = i + 1;
+    }
+
+    out.append_bytes(var r, "},\"nodes\":[");
+    i = 0;
+    while exp.nodes.at(i) |nd| {
+        if i < 400 {
+            if i > 0 { out.append_byte(var r, 44); }
+            out.append_bytes(var r, "{\"id\":");
+            fmt::append_i64(var r, var out, nd.id);
+            out.append_bytes(var r, ",\"depth\":");
+            fmt::append_i64(var r, var out, nd.depth);
+            out.append_bytes(var r, ",\"init\":");
+            out.append_bytes(var r, if nd.is_init { "true" } else { "false" });
+            out.append_bytes(var r, ",\"state\":");
+            append_vals_json(var r, var out, spec, exp.heap, nd.vals);
+            out.append_byte(var r, 125);
+        }
+        i = i + 1;
+    }
+
+    out.append_bytes(var r, "],\"totalNodes\":");
+    fmt::append_i64(var r, var out, exp.nodes.len());
+    out.append_bytes(var r, ",\"totalEdges\":");
+    fmt::append_i64(var r, var out, exp.edges.len());
+    out.append_bytes(var r, ",\"edges\":[");
+    i = 0;
+    var emitted_edges: i64 = 0;
+    while exp.edges.at(i) |ed| {
+        if ed.from_id < 400 and ed.to_id < 400 and emitted_edges < 1500 {
+            if emitted_edges > 0 { out.append_byte(var r, 44); }
+            out.append_bytes(var r, "{\"from\":");
+            fmt::append_i64(var r, var out, ed.from_id);
+            out.append_bytes(var r, ",\"to\":");
+            fmt::append_i64(var r, var out, ed.to_id);
+            out.append_bytes(var r, ",\"label\":");
+            append_json_escaped(var r, var out, ed.label.as_bytes());
+            out.append_byte(var r, 125);
+            emitted_edges = emitted_edges + 1;
+        }
+        i = i + 1;
+    }
+
+    out.append_bytes(var r, "],\"invariants\":[");
+    i = 0;
+    while exp.inv_results.at(i) |ir| {
+        if i > 0 { out.append_byte(var r, 44); }
+        out.append_bytes(var r, "{\"name\":");
+        append_json_escaped(var r, var out, ir.name.as_bytes());
+        out.append_bytes(var r, ",\"passed\":");
+        out.append_bytes(var r, if ir.passed { "true" } else { "false" });
+        out.append_bytes(var r, ",\"trace\":");
+        append_trace_json(var r, var out, spec, exp.heap, ir.trace);
+        out.append_byte(var r, 125);
+        i = i + 1;
+    }
+
+    out.append_bytes(var r, "],\"reaches\":[");
+    i = 0;
+    while exp.reach_results.at(i) |rr| {
+        if i > 0 { out.append_byte(var r, 44); }
+        out.append_bytes(var r, "{\"name\":");
+        append_json_escaped(var r, var out, rr.name.as_bytes());
+        out.append_bytes(var r, ",\"reached\":");
+        out.append_bytes(var r, if rr.reached { "true" } else { "false" });
+        out.append_bytes(var r, ",\"depth\":");
+        fmt::append_i64(var r, var out, rr.depth);
+        out.append_bytes(var r, ",\"trace\":");
+        append_trace_json(var r, var out, spec, exp.heap, rr.trace);
+        out.append_byte(var r, 125);
+        i = i + 1;
+    }
+
+    out.append_bytes(var r, "],\"liveness\":[");
+    i = 0;
+    while exp.liveness_results.at(i) |lr| {
+        if i > 0 { out.append_byte(var r, 44); }
+        out.append_bytes(var r, "{\"name\":");
+        append_json_escaped(var r, var out, lr.name.as_bytes());
+        out.append_bytes(var r, ",\"passed\":");
+        out.append_bytes(var r, if lr.passed { "true" } else { "false" });
+        out.append_bytes(var r, ",\"incomplete\":");
+        out.append_bytes(var r, if lr.incomplete { "true" } else { "false" });
+        out.append_bytes(var r, ",\"deadlock\":");
+        out.append_bytes(var r, if lr.is_deadlock { "true" } else { "false" });
+        out.append_bytes(var r, ",\"loopStart\":");
+        fmt::append_i64(var r, var out, lr.loop_start);
+        out.append_bytes(var r, ",\"trace\":");
+        append_trace_json(var r, var out, spec, exp.heap, lr.trace);
+        out.append_byte(var r, 125);
+        i = i + 1;
+    }
+
+    out.append_bytes(var r, "],\"proofSummaries\":[");
+    i = 0;
+    while prv.summaries.at(i) |sm| {
+        if i > 0 { out.append_byte(var r, 44); }
+        out.append_bytes(var r, "{\"name\":");
+        append_json_escaped(var r, var out, sm.name.as_bytes());
+        out.append_bytes(var r, ",\"status\":");
+        let st_str = match sm.status {
+            Proved => "proved",
+            Failed => "failed",
+            Unknown => "unknown",
+        };
+        append_json_escaped(var r, var out, st_str);
+        out.append_bytes(var r, ",\"certs\":");
+        fmt::append_i64(var r, var out, sm.certs_verified);
+        out.append_byte(var r, 125);
+        i = i + 1;
+    }
+
+    out.append_bytes(var r, "],\"proofCells\":[");
+    i = 0;
+    while prv.cells.at(i) |cell| {
+        if i > 0 { out.append_byte(var r, 44); }
+        out.append_bytes(var r, "{\"action\":");
+        append_json_escaped(var r, var out, cell.action_name.as_bytes());
+        out.append_bytes(var r, ",\"inv\":");
+        append_json_escaped(var r, var out, cell.inv_name.as_bytes());
+        out.append_bytes(var r, ",\"status\":");
+        let st_str = match cell.status {
+            Proved => "proved",
+            Failed => "failed",
+            Unknown => "unknown",
+        };
+        append_json_escaped(var r, var out, st_str);
+        out.append_bytes(var r, ",\"branches\":");
+        fmt::append_i64(var r, var out, cell.branches_checked);
+        out.append_bytes(var r, ",\"certs\":");
+        fmt::append_i64(var r, var out, cell.certs_verified);
+        out.append_bytes(var r, ",\"reason\":");
+        append_json_escaped(var r, var out, cell.reason.as_bytes());
+        if cell.has_cti {
+            out.append_bytes(var r, ",\"cti\":{\"pre\":");
+            append_cti_vals_json(var r, var out, spec, cell.cti.pre_vals);
+            out.append_bytes(var r, ",\"post\":");
+            append_cti_vals_json(var r, var out, spec, cell.cti.post_vals);
+            out.append_bytes(var r, ",\"consts\":{");
+            var ci: i64 = 0;
+            while spec.consts.at(ci) |cd| {
+                if ci > 0 { out.append_byte(var r, 44); }
+                append_json_escaped(var r, var out, cd.name.as_bytes());
+                out.append_byte(var r, 58);
+                var cv: i64 = 0;
+                if cell.cti.const_vals.get(ci) |v| { cv = v; }
+                fmt::append_i64(var r, var out, cv);
+                ci = ci + 1;
+            }
+            out.append_bytes(var r, "},\"params\":{");
+            var pi: i64 = 0;
+            while cell.cti.param_names.at(pi) |pn| {
+                if pi > 0 { out.append_byte(var r, 44); }
+                append_json_escaped(var r, var out, pn.as_bytes());
+                out.append_byte(var r, 58);
+                var pv: i64 = 0;
+                if cell.cti.param_vals.get(pi) |v| { pv = v; }
+                fmt::append_i64(var r, var out, pv);
+                pi = pi + 1;
+            }
+            out.append_bytes(var r, "}}");
+        }
+        out.append_byte(var r, 125);
+        i = i + 1;
+    }
+
+    out.append_bytes(var r, "],\"theorems\":[");
+    i = 0;
+    while thm.results.at(i) |tr| {
+        if i > 0 { out.append_byte(var r, 44); }
+        out.append_bytes(var r, "{\"name\":");
+        append_json_escaped(var r, var out, tr.name.as_bytes());
+        out.append_bytes(var r, ",\"passed\":");
+        out.append_bytes(var r, if tr.passed { "true" } else { "false" });
+        out.append_bytes(var r, ",\"kernelOk\":");
+        out.append_bytes(var r, if tr.kernel_ok { "true" } else { "false" });
+        out.append_bytes(var r, ",\"certNodes\":");
+        fmt::append_i64(var r, var out, tr.cert_nodes);
+        out.append_bytes(var r, ",\"farkasCerts\":");
+        fmt::append_i64(var r, var out, tr.farkas_certs);
+        out.append_bytes(var r, ",\"error\":");
+        append_json_escaped(var r, var out, tr.error_msg.as_bytes());
+        out.append_byte(var r, 125);
+        i = i + 1;
+    }
+
+    out.append_bytes(var r, "],\"mutants\":[");
+    i = 0;
+    while exp.mutant_results.at(i) |mr| {
+        if i > 0 { out.append_byte(var r, 44); }
+        out.append_bytes(var r, "{\"name\":");
+        append_json_escaped(var r, var out, mr.name.as_bytes());
+        out.append_bytes(var r, ",\"expectFail\":");
+        append_json_escaped(var r, var out, mr.expect_fail.as_bytes());
+        out.append_bytes(var r, ",\"passed\":");
+        out.append_bytes(var r, if mr.passed { "true" } else { "false" });
+        out.append_bytes(var r, ",\"killedBy\":");
+        append_json_escaped(var r, var out, mr.killed_by.as_bytes());
+        out.append_bytes(var r, ",\"depth\":");
+        fmt::append_i64(var r, var out, mr.depth);
+        out.append_bytes(var r, ",\"loopStart\":");
+        fmt::append_i64(var r, var out, mr.loop_start);
+        out.append_bytes(var r, ",\"trace\":");
+        append_trace_json(var r, var out, spec, mr.heap, mr.trace);
+        out.append_byte(var r, 125);
+        i = i + 1;
+    }
+    out.append_bytes(var r, "]}");
+    return move out;
+}
+
+/// Generates a zero-dependency self-contained interactive HTML verification report.
+pub fn format_html(
+    var r: mem::Region,
+    spec: ast::Spec,
+    exp: eval::ExploreReport,
+    prv: prover::ProveReport,
+    thm: theorem::TheoremReport,
+    explore_ms: i64,
+    prove_ms: i64,
+    thm_ms: i64,
+) -> string::String {
+    let data = build_report_json(var r, spec, exp, prv, thm, explore_ms, prove_ms, thm_ms);
+    var out = string::new(var r);
+    out.append_bytes(var r,
+        \\<!DOCTYPE html>
+        \\<html lang="en">
+        \\<head>
+        \\<meta charset="utf-8">
+        \\<meta name="viewport" content="width=device-width,initial-scale=1">
+        \\<title>kspec Visual Verification Report</title>
+        \\<style>
+        \\:root{--bg:#0f1419;--panel:#161d26;--panel2:#1d2633;--line:#2a3545;--text:#e6edf3;--muted:#8b949e;--ok:#2ea043;--okbg:#12291c;--bad:#f85149;--badbg:#331518;--info:#58a6ff;--infobg:#13243b;--warn:#d29922;--warnbg:#312511;--purp:#bc8cff;--purpbg:#271d3a;}
+        \\*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+        \\header{padding:16px 20px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}
+        \\header h1{margin:0;font-size:18px;font-weight:600;letter-spacing:.2px}
+        \\.sub{color:var(--muted);font-size:12px}
+        \\main{max-width:1280px;margin:0 auto;padding:16px 16px 36px;display:grid;gap:16px}
+        \\.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
+        \\.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-width:0}
+        \\.card .k{font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
+        \\.card .v{font-size:20px;font-weight:700;margin-top:4px}
+        \\.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;min-width:0;overflow:hidden}
+        \\.panel h2{margin:0 0 12px;font-size:15px;font-weight:600;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
+        \\.table-wrap{overflow-x:auto;max-width:100%}
+        \\.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid transparent}
+        \\.pill.ok{background:var(--okbg);color:#56d364;border-color:#238636}
+        \\.pill.bad{background:var(--badbg);color:#ff7b72;border-color:#da3633}
+        \\.pill.warn{background:var(--warnbg);color:#f2cc60;border-color:#9e6a03}
+        \\.pill.info{background:var(--infobg);color:var(--info);border-color:#1f6feb}
+        \\.pill.loop{background:var(--purpbg);color:var(--purp);border-color:#8957e5}
+        \\table{width:100%;border-collapse:collapse;font-size:12.5px}
+        \\th,td{padding:7px 9px;border:1px solid var(--line);text-align:left}
+        \\th{background:var(--panel2);color:var(--muted);font-weight:600}
+        \\td.cell-btn{cursor:pointer;text-align:center;transition:filter .12s}
+        \\td.cell-btn:hover{filter:brightness(1.2)}
+        \\.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+        \\select,button{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:5px 9px;font:12.5px inherit;cursor:pointer}
+        \\button:hover{border-color:var(--info)}
+        \\.step-box{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px}
+        \\.step-box.active{border-color:var(--info)}
+        \\.kv{display:flex;justify-content:space-between;gap:12px;padding:4px 8px;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+        \\.kv.changed{background:var(--warnbg);color:#f2cc60;font-weight:600}
+        \\.graph-wrap{background:#0b1015;border:1px solid var(--line);border-radius:10px;overflow:auto;min-height:220px}
+        \\.proj-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;color:var(--muted)}
+        \\.proj-bar label{display:inline-flex;align-items:center;gap:5px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:4px 8px;color:var(--text);cursor:pointer}
+        \\.cti-wrap{display:grid;grid-template-columns:1fr auto 1fr;gap:12px;align-items:center;margin-top:12px}
+        \\.cti-card{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px;min-width:0}
+        \\.cti-card.ok{border-color:#238636}.cti-card.bad{border-color:#da3633}
+        \\.arrow-box{text-align:center;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--info);padding:8px 12px;background:var(--infobg);border:1px solid #1f6feb;border-radius:8px}
+        \\.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+        \\.act-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+        \\</style>
+        \\</head>
+        \\<body>
+        \\<header>
+        \\  <div><h1 id="title">kspec Report</h1><div class="sub" id="subtitle"></div></div>
+        \\  <div id="overall-badge"></div>
+        \\</header>
+        \\<main>
+        \\  <section class="cards" id="cards"></section>
+        \\  <section class="panel" id="sec-theorems">
+        \\    <h2><span>Kernel-Verified Structural Theorems (LCF Kernel)</span><span class="sub">Every proof term independently checked</span></h2>
+        \\    <div class="table-wrap" id="theorem-view"></div>
+        \\  </section>
+        \\  <section class="panel" id="sec-trace">
+        \\    <h2><span>Playable Trace, Lasso &amp; Variable Diff</span><span class="sub">Use Left / Right arrows or slider</span></h2>
+        \\    <div class="controls">
+        \\      <select id="trace-select"></select>
+        \\      <button id="btn-prev">Prev</button>
+        \\      <input id="step-slider" type="range" min="0" max="0" value="0">
+        \\      <button id="btn-next">Next</button>
+        \\      <span class="mono sub" id="step-counter"></span>
+        \\    </div>
+        \\    <div id="trace-view"></div>
+        \\  </section>
+        \\  <section class="panel" id="sec-stepper">
+        \\    <h2><span>Interactive State Stepper</span><span class="sub" id="stepper-meta">Click enabled actions to explore the spec manually</span></h2>
+        \\    <div id="stepper-view"></div>
+        \\  </section>
+        \\  <section class="panel" id="sec-graph">
+        \\    <h2><span>State Graph with Variable Projection</span><span class="sub" id="graph-meta"></span></h2>
+        \\    <div class="controls proj-bar" id="proj-bar"></div>
+        \\    <div class="graph-wrap" id="graph-wrap"></div>
+        \\  </section>
+        \\  <section class="panel" id="sec-proofs">
+        \\    <h2><span>Unbounded Inductive Proof Matrix (Action x Invariant)</span><span class="sub">Click any cell to inspect certificates or CTI</span></h2>
+        \\    <div class="table-wrap" id="proof-matrix"></div>
+        \\    <div id="proof-detail"></div>
+        \\  </section>
+        \\  <section class="panel" id="sec-mutants">
+        \\    <h2><span>Mutant Coverage Matrix</span><span class="sub">Verifies invariants &amp; liveness catch injected bugs</span></h2>
+        \\    <div class="table-wrap" id="mutant-view"></div>
+        \\  </section>
+        \\</main>
+        \\<script>
+        \\const DATA = 
+    );
+    out.append_bytes(var r, data.as_bytes());
+    out.append_bytes(var r,
+        \\;
+        \\const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+        \\document.getElementById('title').textContent = `kspec: ${DATA.spec}`;
+        \\const constStr = Object.entries(DATA.consts).map(([k,v])=>`${k}=${v}`).join(', ');
+        \\document.getElementById('subtitle').textContent = `explore ${DATA.exploreMs}ms | prove ${DATA.proveMs}ms | theorems ${DATA.thmMs}ms` + (constStr ? ` | ${constStr}` : '') + (DATA.truncated ? ' | STATE SPACE TRUNCATED' : '');
+        \\const initMissing = DATA.hasVars && DATA.totalNodes === 0;
+        \\const allExploreOk = !DATA.evalError && !initMissing && DATA.invariants.every(x=>x.passed) && DATA.reaches.every(x=>x.reached) && DATA.liveness.every(x=>x.passed && !x.incomplete);
+        \\const allProveOk = DATA.proofSummaries.every(x=>x.status==='proved');
+        \\const allThmOk = DATA.theorems.every(x=>x.passed && x.kernelOk);
+        \\const allMutOk = DATA.mutants.every(x=>x.passed);
+        \\const allOk = allExploreOk && allProveOk && allThmOk && allMutOk;
+        \\const badgeCls = !allOk ? 'bad' : (DATA.truncated ? 'warn' : 'ok');
+        \\const badgeTxt = !allOk ? 'ISSUES FOUND' : (DATA.truncated ? 'BOUNDED PASS (TRUNCATED)' : 'ALL CHECKS PASSED');
+        \\document.getElementById('overall-badge').innerHTML = `<span class="pill ${badgeCls}">${badgeTxt}</span>`;
+        \\const totalCerts = DATA.proofSummaries.reduce((a,b)=>a+b.certs,0) + DATA.theorems.reduce((a,b)=>a+b.certNodes,0);
+        \\const cards = [
+        \\  ['States', `${DATA.totalNodes}${DATA.truncated?'+':''}`],
+        \\  ['Safety', `${DATA.invariants.filter(x=>x.passed).length}/${DATA.invariants.length}`],
+        \\  ['Liveness', `${DATA.liveness.filter(x=>x.passed && !x.incomplete).length}/${DATA.liveness.length}`],
+        \\  ['Inductive', `${DATA.proofSummaries.filter(x=>x.status==='proved').length}/${DATA.proofSummaries.length}`],
+        \\  ['Theorems', `${DATA.theorems.filter(x=>x.passed && x.kernelOk).length}/${DATA.theorems.length}`],
+        \\  ['Certs', `${totalCerts}`],
+        \\  ['Mutants', `${DATA.mutants.filter(x=>x.passed).length}/${DATA.mutants.length}`],
+        \\];
+        \\document.getElementById('cards').innerHTML = cards.map(([k,v])=>`<div class="card"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join('');
+        \\
+        \\function renderTheorems(){
+        \\  const sec = document.getElementById('sec-theorems');
+        \\  const box = document.getElementById('theorem-view');
+        \\  if(!DATA.theorems.length){ sec.style.display='none'; return; }
+        \\  let h = '<table><thead><tr><th>Theorem</th><th>Kernel</th><th>Cert Nodes</th><th>Farkas</th><th>Status</th></tr></thead><tbody>';
+        \\  for(const t of DATA.theorems){
+        \\    const ok = t.passed && t.kernelOk;
+        \\    h += `<tr><td class="mono"><strong>${esc(t.name)}</strong></td><td><span class="pill ${t.kernelOk?'ok':'bad'}">${t.kernelOk?'VERIFIED':'FAILED'}</span></td><td class="mono">${t.certNodes}</td><td class="mono">${t.farkasCerts}</td><td><span class="pill ${ok?'ok':'bad'}">${ok?'PROVED':'FAILED'}</span>${t.error?' <span class="sub">'+esc(t.error)+'</span>':''}</td></tr>`;
+        \\  }
+        \\  h += '</tbody></table>';
+        \\  box.innerHTML = h;
+        \\}
+        \\renderTheorems();
+        \\
+        \\const traces = [];
+        \\DATA.invariants.filter(x=>!x.passed && x.trace.length).forEach(x=>traces.push({kind:'FAIL invariant',name:x.name,trace:x.trace,bad:true,loopStart:-1}));
+        \\DATA.liveness.filter(x=>!x.passed && x.trace.length).forEach(x=>traces.push({kind:'FAIL liveness',name:x.name,trace:x.trace,bad:true,loopStart:x.loopStart}));
+        \\DATA.reaches.filter(x=>x.reached && x.trace.length).forEach(x=>traces.push({kind:'REACH witness',name:x.name,trace:x.trace,bad:false,loopStart:-1}));
+        \\DATA.mutants.filter(x=>x.trace && x.trace.length).forEach(x=>traces.push({kind:'MUTANT kill',name:`${x.name} -> ${x.killedBy}`,trace:x.trace,bad:true,loopStart:x.loopStart??-1}));
+        \\let curTrace = 0, curStep = 0;
+        \\const sel = document.getElementById('trace-select');
+        \\const slider = document.getElementById('step-slider');
+        \\const traceView = document.getElementById('trace-view');
+        \\traceView.addEventListener('click', e => {
+        \\  const btn = e.target.closest('button[data-step]');
+        \\  if(btn){ curStep = Number(btn.dataset.step); renderTrace(); }
+        \\});
+        \\function renderTrace(){
+        \\  if(!traces.length){ document.getElementById('sec-trace').style.display='none'; return; }
+        \\  const t = traces[curTrace];
+        \\  slider.max = Math.max(0, t.trace.length - 1);
+        \\  slider.value = curStep;
+        \\  document.getElementById('step-counter').textContent = `step ${curStep} / ${t.trace.length - 1}` + (t.loopStart >= 0 ? ` (loop from #${t.loopStart})` : '');
+        \\  const prev = curStep > 0 ? t.trace[curStep - 1].state : null;
+        \\  const curr = t.trace[curStep];
+        \\  const rows = DATA.vars.map(v=>{
+        \\    const val = curr.state[v];
+        \\    const chg = prev && prev[v] !== val;
+        \\    return `<div class="kv ${chg?'changed':''}"><span>${esc(v)}</span><span>${chg?esc(prev[v])+' -> ':''}${esc(val)}</span></div>`;
+        \\  }).join('');
+        \\  const timeline = t.trace.map((st,idx)=>{
+        \\    const inLoop = t.loopStart >= 0 && idx >= t.loopStart;
+        \\    const stStyle = idx===curStep ? 'border-color:var(--info);background:var(--infobg)' : (inLoop ? 'border-color:#8957e5' : '');
+        \\    return `<button data-step="${idx}" style="${stStyle}">${inLoop?'[L] ':''}#${idx} ${esc(st.action)}</button>`;
+        \\  }).join(' ');
+        \\  const loopPill = t.loopStart >= 0 && curStep >= t.loopStart ? ` <span class="pill loop">LASSO LOOP</span>` : '';
+        \\  traceView.innerHTML = `<div style="margin-bottom:10px;display:flex;flex-wrap:wrap;gap:6px">${timeline}</div><div class="step-box active"><div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:8px"><strong class="mono">${esc(curr.action)}</strong><span><span class="pill ${t.bad && curStep===t.trace.length-1?'bad':'info'}">${esc(t.kind)}: ${esc(t.name)}</span>${loopPill}</span></div>${rows}</div>`;
+        \\}
+        \\traces.forEach((t,i)=>{ const o = document.createElement('option'); o.value=i; o.textContent=`[${t.kind}] ${t.name} (${t.trace.length} steps)`; sel.appendChild(o); });
+        \\sel.onchange = () => { curTrace = Number(sel.value); curStep = traces[curTrace].trace.length - 1; renderTrace(); };
+        \\slider.oninput = () => { curStep = Number(slider.value); renderTrace(); };
+        \\document.getElementById('btn-prev').onclick = () => { if(curStep>0){ curStep--; renderTrace(); } };
+        \\document.getElementById('btn-next').onclick = () => { if(traces.length && curStep < traces[curTrace].trace.length-1){ curStep++; renderTrace(); } };
+        \\window.addEventListener('keydown', e => {
+        \\  const tag = e.target && e.target.tagName;
+        \\  if(tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+        \\  if(e.key==='ArrowLeft'){ document.getElementById('btn-prev').click(); }
+        \\  if(e.key==='ArrowRight'){ document.getElementById('btn-next').click(); }
+        \\});
+        \\if(traces.length){ curStep = traces[0].trace.length - 1; }
+        \\renderTrace();
+        \\
+        \\const outEdges = new Map();
+        \\DATA.edges.forEach((e, idx)=>{ if(!outEdges.has(e.from)) outEdges.set(e.from, []); outEdges.get(e.from).push({to: e.to, label: e.label, idx}); });
+        \\let stepHistory = DATA.nodes.length ? [{nodeId: DATA.nodes[0].id, action: 'init'}] : [];
+        \\const stepperBox = document.getElementById('stepper-view');
+        \\const graphTruncated = DATA.truncated || DATA.nodes.length < DATA.totalNodes || DATA.edges.length < DATA.totalEdges;
+        \\if(graphTruncated){
+        \\  document.getElementById('stepper-meta').textContent = `Showing ${DATA.nodes.length}/${DATA.totalNodes} states & ${DATA.edges.length}/${DATA.totalEdges} edges (truncated preview)`;
+        \\}
+        \\stepperBox.addEventListener('click', e => {
+        \\  const btn = e.target.closest('button[data-nav]');
+        \\  if(!btn) return;
+        \\  const nav = btn.dataset.nav;
+        \\  if(nav === 'reset'){ if(DATA.nodes.length){ stepHistory = [{nodeId: DATA.nodes[0].id, action:'init'}]; renderStepper(); } }
+        \\  else if(nav === 'back'){ if(stepHistory.length > 1){ stepHistory.pop(); renderStepper(); } }
+        \\  else if(nav === 'edge'){
+        \\    const ed = DATA.edges[Number(btn.dataset.edge)];
+        \\    if(ed){ stepHistory.push({nodeId: ed.to, action: ed.label}); renderStepper(); }
+        \\  }
+        \\});
+        \\function renderStepper(){
+        \\  if(!stepHistory.length){ document.getElementById('sec-stepper').style.display='none'; return; }
+        \\  const cur = stepHistory[stepHistory.length - 1];
+        \\  const prevNode = stepHistory.length > 1 ? DATA.nodes[stepHistory[stepHistory.length - 2].nodeId] : null;
+        \\  const nd = DATA.nodes[cur.nodeId];
+        \\  const rows = DATA.vars.map(v=>{
+        \\    const chg = prevNode && prevNode.state[v] !== nd.state[v];
+        \\    return `<div class="kv ${chg?'changed':''}"><span>${esc(v)}</span><span>${esc(nd.state[v])}</span></div>`;
+        \\  }).join('');
+        \\  const nexts = (outEdges.get(cur.nodeId) || []).slice(0, 18);
+        \\  const btns = nexts.map(e=>`<button class="mono" data-nav="edge" data-edge="${e.idx}">${esc(e.label)}</button>`).join('');
+        \\  const histStr = stepHistory.map(h=>h.action).join(' -> ');
+        \\  const emptyMsg = graphTruncated ? 'No transitions in preview slice (graph truncated)' : 'No outgoing transitions recorded';
+        \\  stepperBox.innerHTML = `<div class="controls"><button data-nav="reset">Reset</button><button data-nav="back">Undo</button><span class="mono sub">${esc(histStr)}</span></div><div class="step-box">${rows}<div class="act-list">${btns || '<span class="sub">'+emptyMsg+'</span>'}</div></div>`;
+        \\}
+        \\renderStepper();
+        \\
+        \\const projVars = new Set(DATA.vars.length > 2 ? [DATA.vars[0]] : DATA.vars);
+        \\const projBar = document.getElementById('proj-bar');
+        \\projBar.addEventListener('change', e => {
+        \\  const inp = e.target.closest('input[data-var-idx]');
+        \\  if(!inp) return;
+        \\  const v = DATA.vars[Number(inp.dataset.varIdx)];
+        \\  if(v === undefined) return;
+        \\  if(inp.checked) projVars.add(v); else if(projVars.size > 1) projVars.delete(v);
+        \\  renderProjBar(); renderGraph();
+        \\});
+        \\function renderProjBar(){
+        \\  projBar.innerHTML = '<span>Project by:</span>' + DATA.vars.map((v, idx)=>`<label><input type="checkbox" data-var-idx="${idx}" ${projVars.has(v)?'checked':''}> ${esc(v)}</label>`).join('');
+        \\}
+        \\function renderGraph(){
+        \\  if(!DATA.nodes.length){ document.getElementById('sec-graph').style.display='none'; return; }
+        \\  const keys = Array.from(projVars);
+        \\  const pmap = new Map();
+        \\  const pnodes = [];
+        \\  const nodeToP = new Map();
+        \\  for(const nd of DATA.nodes){
+        \\    const label = keys.map(k=>`${k}=${nd.state[k]}`).join(', ');
+        \\    if(!pmap.has(label)){
+        \\      const pid = pnodes.length;
+        \\      pmap.set(label, pid);
+        \\      pnodes.push({id:pid, label, count:0, init:false, depth:nd.depth});
+        \\    }
+        \\    const pn = pnodes[pmap.get(label)];
+        \\    pn.count++;
+        \\    if(nd.init) pn.init = true;
+        \\    if(nd.depth < pn.depth) pn.depth = nd.depth;
+        \\    nodeToP.set(nd.id, pn.id);
+        \\  }
+        \\  const pedgeMap = new Map();
+        \\  for(const e of DATA.edges){
+        \\    const f = nodeToP.get(e.from), t = nodeToP.get(e.to);
+        \\    if(f===undefined || t===undefined) continue;
+        \\    const act = e.label.split('(')[0];
+        \\    const k = `${f}->${t}`;
+        \\    if(!pedgeMap.has(k)) pedgeMap.set(k, {from:f, to:t, labels:new Set()});
+        \\    pedgeMap.get(k).labels.add(act);
+        \\  }
+        \\  const pedges = Array.from(pedgeMap.values());
+        \\  const maxShow = Math.min(pnodes.length, 32);
+        \\  const capNote = pnodes.length > maxShow ? ` (showing ${maxShow} of ${pnodes.length})` : '';
+        \\  document.getElementById('graph-meta').textContent = `${pnodes.length} projected nodes${capNote} (from ${DATA.nodes.length}/${DATA.totalNodes} states), ${pedges.length} grouped edges`;
+        \\  const byDepth = new Map();
+        \\  for(let i=0;i<maxShow;i++){
+        \\    const d = pnodes[i].depth;
+        \\    if(!byDepth.has(d)) byDepth.set(d, []);
+        \\    byDepth.get(d).push(pnodes[i]);
+        \\  }
+        \\  const depths = Array.from(byDepth.keys()).sort((a,b)=>a-b);
+        \\  const pos = new Map();
+        \\  let maxRows = 1;
+        \\  depths.forEach((d,ci)=>{
+        \\    const col = byDepth.get(d);
+        \\    maxRows = Math.max(maxRows, col.length);
+        \\    col.forEach((pn,ri)=>pos.set(pn.id,{x:100+ci*220, y:76+ri*108}));
+        \\  });
+        \\  const W = Math.max(660, depths.length*220 + 60);
+        \\  const H = Math.max(250, maxRows*108 + 56);
+        \\  let svg = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg"><defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#58a6ff"/></marker></defs>`;
+        \\  for(const e of pedges){
+        \\    const p1 = pos.get(e.from), p2 = pos.get(e.to);
+        \\    if(!p1 || !p2) continue;
+        \\    const arrL = Array.from(e.labels);
+        \\    const lbl = arrL.length > 1 ? `${arrL[0]} +${arrL.length-1}` : arrL[0];
+        \\    if(e.from===e.to){
+        \\      svg += `<path d="M ${p1.x+32} ${p1.y-24} C ${p1.x+56} ${p1.y-60}, ${p1.x-56} ${p1.y-60}, ${p1.x-32} ${p1.y-24}" fill="none" stroke="#48596e" stroke-width="1.3" marker-end="url(#arr)"/>`;
+        \\      svg += `<text x="${p1.x}" y="${p1.y-50}" text-anchor="middle" fill="#8b949e" font-size="9.5">${esc(lbl)}</text>`;
+        \\    } else {
+        \\      const dx = p2.x - p1.x, dy = p2.y - p1.y;
+        \\      const sx = dx > 0 ? p1.x + 78 : (dx < 0 ? p1.x - 78 : p1.x + (dy > 0 ? 18 : -18));
+        \\      const sy = dx === 0 ? (dy > 0 ? p1.y + 24 : p1.y - 24) : p1.y;
+        \\      const ex = dx > 0 ? p2.x - 78 : (dx < 0 ? p2.x + 78 : p2.x + (dy > 0 ? 18 : -18));
+        \\      const ey = dx === 0 ? (dy > 0 ? p2.y - 24 : p2.y + 24) : p2.y;
+        \\      const mx = (sx+ex)/2 + (dx===0 ? (dy>0?32:-32) : 0);
+        \\      const my = (sy+ey)/2 - (dx!==0 ? (dx<0?28:12) : 0);
+        \\      svg += `<path d="M ${sx} ${sy} Q ${mx} ${my} ${ex} ${ey}" fill="none" stroke="#58a6ff" stroke-opacity="0.65" stroke-width="1.5" marker-end="url(#arr)"/>`;
+        \\      svg += `<text x="${mx}" y="${my-3}" text-anchor="middle" fill="#9ecbff" font-size="9.5">${esc(lbl)}</text>`;
+        \\    }
+        \\  }
+        \\  for(let i=0;i<maxShow;i++){
+        \\    const pn = pnodes[i], p = pos.get(pn.id);
+        \\    const fill = pn.init ? '#13243b' : '#1d2633';
+        \\    const stroke = pn.init ? '#58a6ff' : '#3a4a5e';
+        \\    svg += `<g><rect x="${p.x-78}" y="${p.y-24}" width="156" height="48" rx="9" fill="${fill}" stroke="${stroke}" stroke-width="1.5"/>`;
+        \\    svg += `<text x="${p.x}" y="${p.y-3}" text-anchor="middle" fill="#e6edf3" font-size="11" font-family="ui-monospace,monospace">${esc(pn.label.slice(0,22))}</text>`;
+        \\    svg += `<text x="${p.x}" y="${p.y+14}" text-anchor="middle" fill="#8b949e" font-size="10">${pn.count} state${pn.count>1?'s':''}${pn.init?' (init)':''}</text></g>`;
+        \\  }
+        \\  svg += '</svg>';
+        \\  document.getElementById('graph-wrap').innerHTML = svg;
+        \\}
+        \\renderProjBar(); renderGraph();
+        \\
+        \\const proofBox = document.getElementById('proof-matrix');
+        \\proofBox.addEventListener('click', e => {
+        \\  const td = e.target.closest('td[data-cell]');
+        \\  if(td){ showCell(Number(td.dataset.cell)); }
+        \\});
+        \\function renderProofMatrix(){
+        \\  if(!DATA.proofCells.length){ document.getElementById('sec-proofs').style.display='none'; return; }
+        \\  const actions = Array.from(new Set(DATA.proofCells.map(c=>c.action)));
+        \\  const invs = Array.from(new Set(DATA.proofCells.map(c=>c.inv)));
+        \\  const cmap = new Map();
+        \\  DATA.proofCells.forEach((c,idx)=>cmap.set(`${c.action}::${c.inv}`, idx));
+        \\  let h = '<table><thead><tr><th>Action / Inv</th>' + invs.map(v=>`<th class="mono">${esc(v)}</th>`).join('') + '</tr></thead><tbody>';
+        \\  for(const act of actions){
+        \\    h += `<tr><td class="mono"><strong>${esc(act)}</strong></td>`;
+        \\    for(const inv of invs){
+        \\      const idx = cmap.get(`${act}::${inv}`);
+        \\      if(idx===undefined){ h += '<td style="text-align:center;color:var(--muted)">-</td>'; continue; }
+        \\      const c = DATA.proofCells[idx];
+        \\      const cls = c.status==='proved'?'ok':'bad';
+        \\      const txt = c.status==='proved'?`PASS (${c.certs})`:c.status.toUpperCase();
+        \\      h += `<td class="cell-btn" data-cell="${idx}"><span class="pill ${cls}">${txt}</span></td>`;
+        \\    }
+        \\    h += '</tr>';
+        \\  }
+        \\  h += '</tbody></table>';
+        \\  proofBox.innerHTML = h;
+        \\  const firstFail = DATA.proofCells.findIndex(c=>c.status!=='proved');
+        \\  showCell(firstFail >= 0 ? firstFail : 0);
+        \\}
+        \\function showCell(idx){
+        \\  const c = DATA.proofCells[idx];
+        \\  const det = document.getElementById('proof-detail');
+        \\  if(!c){ det.innerHTML=''; return; }
+        \\  if(c.status==='proved'){
+        \\    det.innerHTML = `<div class="cti-card ok" style="margin-top:12px"><strong>${esc(c.action)} / ${esc(c.inv)}</strong>: ${esc(c.reason)} — checked ${c.branches} symbolic branch(es), independently verified ${c.certs} Farkas / propositional UNSAT certificate(s).</div>`;
+        \\  } else if(c.cti){
+        \\    const preRows = DATA.vars.map(v=>`<div class="kv"><span>${esc(v)}</span><span>${esc(c.cti.pre[v])}</span></div>`).join('');
+        \\    const postRows = DATA.vars.map(v=>{
+        \\      const chg = c.cti.pre[v] !== c.cti.post[v];
+        \\      return `<div class="kv ${chg?'changed':''}"><span>${esc(v)}</span><span>${esc(c.cti.post[v])}</span></div>`;
+        \\    }).join('');
+        \\    const pstr = Object.entries(c.cti.params).map(([k,v])=>`${k}=${v}`).join(', ');
+        \\    const cstr = Object.entries(c.cti.consts).map(([k,v])=>`${k}=${v}`).join(', ');
+        \\    det.innerHTML = `<div class="cti-wrap"><div class="cti-card ok"><div style="margin-bottom:6px"><strong>Pre-state (Hypotheses hold)</strong>${cstr?` <span class="sub">(${esc(cstr)})</span>`:''}</div>${preRows}</div><div class="arrow-box">${esc(c.action)}${pstr?`(${esc(pstr)})`:''}</div><div class="cti-card bad"><div style="margin-bottom:6px"><strong>Post-state (${esc(c.inv)} violated)</strong></div>${postRows}</div></div>`;
+        \\  } else {
+        \\    det.innerHTML = `<div class="cti-card bad" style="margin-top:12px">${esc(c.action)} / ${esc(c.inv)}: ${esc(c.status)} (${esc(c.reason)})</div>`;
+        \\  }
+        \\}
+        \\renderProofMatrix();
+        \\
+        \\function renderMutants(){
+        \\  const box = document.getElementById('mutant-view');
+        \\  if(!DATA.mutants.length){ document.getElementById('sec-mutants').style.display='none'; return; }
+        \\  let h = '<table><thead><tr><th>Mutant</th><th>Expected Fail</th><th>Killed By</th><th>Depth / Lasso</th><th>Status</th></tr></thead><tbody>';
+        \\  for(const m of DATA.mutants){
+        \\    const loc = m.loopStart >= 0 ? `lasso @${m.loopStart}` : (m.depth >= 0 ? `depth ${m.depth}` : '-');
+        \\    h += `<tr><td class="mono">${esc(m.name)}</td><td class="mono">${esc(m.expectFail)}</td><td class="mono">${esc(m.killedBy||'-')}</td><td class="mono">${esc(loc)}</td><td><span class="pill ${m.passed?'ok':'bad'}">${m.passed?'KILLED':'SURVIVED'}</span></td></tr>`;
+        \\  }
+        \\  h += '</tbody></table>';
+        \\  box.innerHTML = h;
+        \\}
+        \\renderMutants();
+        \\</script>
+        \\</body>
+        \\</html>
+        \\
+    );
+    return move out;
+}

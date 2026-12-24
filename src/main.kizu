@@ -1,0 +1,668 @@
+import koto::ast;
+import koto::check;
+import koto::cic;
+import koto::eval;
+import koto::kernel;
+import koto::loader;
+import koto::machine;
+import koto::num;
+import koto::parser;
+import koto::prover;
+import koto::report;
+import koto::sim;
+import koto::theorem;
+import std::array;
+import std::fmt;
+import std::fs;
+import std::io;
+import std::mem;
+import std::process;
+import std::string;
+import std::time;
+
+fn all_passed(
+    spec: ast::Spec,
+    exp: eval::ExploreReport,
+    prv: prover::ProveReport,
+    thm: theorem::TheoremReport,
+    allow_truncated: bool,
+) -> bool {
+    if exp.eval_error {
+        return false;
+    }
+    if spec.vars.len() > 0 and exp.nodes.len() == 0 {
+        return false;
+    }
+    if exp.truncated and !allow_truncated {
+        return false;
+    }
+    var i: i64 = 0;
+    while exp.inv_results.at(i) |ir| {
+        if !ir.passed { return false; }
+        i = i + 1;
+    }
+    i = 0;
+    while exp.reach_results.at(i) |rr| {
+        if !rr.reached { return false; }
+        i = i + 1;
+    }
+    i = 0;
+    while exp.liveness_results.at(i) |lr| {
+        if !lr.passed or lr.incomplete { return false; }
+        i = i + 1;
+    }
+    i = 0;
+    while exp.mutant_results.at(i) |mr| {
+        if !mr.passed { return false; }
+        i = i + 1;
+    }
+    i = 0;
+    while prv.summaries.at(i) |sm| {
+        if sm.status != prover::ProofStatus::Proved { return false; }
+        i = i + 1;
+    }
+    i = 0;
+    while thm.results.at(i) |tr| {
+        if !tr.passed or !tr.kernel_ok { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn empty_explore(var r: mem::Region) -> eval::ExploreReport {
+    return eval::ExploreReport {
+        const_vals: array::new<i64>(var r),
+        nodes: array::new<eval::StateNode>(var r),
+        edges: array::new<eval::StateEdge>(var r),
+        truncated: false,
+        eval_error: false,
+        eval_error_msg: string::new(var r),
+        inv_results: array::new<eval::InvExploreResult>(var r),
+        reach_results: array::new<eval::ReachResult>(var r),
+        liveness_results: array::new<eval::LivenessResult>(var r),
+        mutant_results: array::new<eval::MutantResult>(var r),
+        heap: eval::new_val_heap(var r),
+    };
+}
+
+fn parse_strict_i64(bytes: []u8) -> ?i64 {
+    let n = mem::len(bytes);
+    if n == 0 or n > 18 {
+        return null;
+    }
+    var val: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        let ch = bytes[i];
+        if ch < 48 or ch > 57 {
+            return null;
+        }
+        val = val * 10 + cast<i64>(ch - 48);
+        i = i + 1;
+    }
+    return val;
+}
+
+fn append_state_brief(
+    var r: mem::Region,
+    var out: string::String,
+    spec: ast::Spec,
+    heap: eval::ValHeap,
+    vals: array::Array<i64>,
+) -> void {
+    out.append_bytes(var r, "{ ");
+    var i: i64 = 0;
+    while spec.vars.at(i) |vd| {
+        if i > 0 { out.append_bytes(var r, ", "); }
+        out.append_bytes(var r, vd.name.as_bytes());
+        out.append_bytes(var r, ": ");
+        let fv = eval::format_var_value_with_heap(var r, spec, heap, i, vals);
+        out.append_bytes(var r, fv.as_bytes());
+        i = i + 1;
+    }
+    out.append_bytes(var r, " }");
+}
+
+fn print_usage(handle: Io) -> io::Error!void {
+    try io::write_stdout_line(handle, "Usage:");
+    try io::write_stdout_line(handle, "  koto check <file.koto> [--html <out.html>] [--cert <out.json>] [--mermaid] [--allow-truncated]");
+    try io::write_stdout_line(handle, "  koto sim   <file.koto> [--seed N] [--count N] [--steps N]");
+    try io::write_stdout_line(handle, "  koto trace <file.koto> [--seed N] [--count N] [--steps N] [-o <out.json>]");
+    try io::write_stdout_line(handle, "  koto smt2  <file.koto> [-o <out.smt2>]");
+    try io::write_stdout_line(handle, "  koto export-cert <file.koto> [-o <out.json>]");
+    try io::write_stdout_line(handle, "  koto import-machine <name> <table.json> [-o <out.koto>]");
+    return;
+}
+
+fn main() -> io::Error!process::ExitStatus {
+    let handle = io::blocking();
+    region r(mem::page_backing()) {
+        let argv = process::args(var r);
+        if argv.len() < 1 {
+            try print_usage(handle);
+            return process::ExitStatus::Specific(2);
+        }
+
+        var cmd = string::new(var r);
+        if argv.at(0) |a| { cmd.append_bytes(var r, a.as_bytes()); }
+        let cmd_bytes = cmd.as_bytes();
+        if mem::equal_bytes(cmd_bytes, "--help") or mem::equal_bytes(cmd_bytes, "-h") {
+            try print_usage(handle);
+            return process::ExitStatus::Specific(0);
+        }
+
+        if mem::equal_bytes(cmd_bytes, "import-machine") {
+            if argv.len() < 3 {
+                try print_usage(handle);
+                return process::ExitStatus::Specific(2);
+            }
+            var mname = string::new(var r);
+            if argv.at(1) |a| { mname.append_bytes(var r, a.as_bytes()); }
+            var jpath = string::new(var r);
+            if argv.at(2) |a| { jpath.append_bytes(var r, a.as_bytes()); }
+            var out_path = string::new(var r);
+            var idx: i64 = 3;
+            while argv.at(idx) |arg| {
+                if mem::equal_bytes(arg.as_bytes(), "-o") {
+                    idx = idx + 1;
+                    if argv.at(idx) |op| {
+                        out_path.clear();
+                        out_path.append_bytes(var r, op.as_bytes());
+                    } else {
+                        try io::write_stderr_line(handle, "error: missing argument for -o");
+                        return process::ExitStatus::Specific(2);
+                    }
+                } else {
+                    try io::write_stderr(handle, "error: unknown option ");
+                    try io::write_stderr_line(handle, arg.as_bytes());
+                    return process::ExitStatus::Specific(2);
+                }
+                idx = idx + 1;
+            }
+            if fs::read_file(handle, var r, jpath.as_bytes(), mem::Limit::Bytes(4 * 1024 * 1024)) |raw| {
+                if machine::table_json_to_kspec(var r, mname.as_bytes(), raw.as_bytes()) |ks| {
+                    if out_path.len() > 0 {
+                        if fs::write_file(handle, out_path.as_bytes(), ks.as_bytes()) {
+                            return process::ExitStatus::Specific(0);
+                        } else |_| {
+                            try io::write_stderr_line(handle, "error: failed to write output file");
+                            return process::ExitStatus::Specific(2);
+                        }
+                    } else {
+                        try io::write_stdout(handle, ks.as_bytes());
+                        return process::ExitStatus::Specific(0);
+                    }
+                } else {
+                    try io::write_stderr_line(handle, "error: invalid std::machine JSON table");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else |_| {
+                try io::write_stderr_line(handle, "error: cannot read machine JSON file");
+                return process::ExitStatus::Specific(2);
+            }
+        }
+
+        let is_check = mem::equal_bytes(cmd_bytes, "check");
+        let is_trace = mem::equal_bytes(cmd_bytes, "trace");
+        let is_sim = mem::equal_bytes(cmd_bytes, "sim");
+        let is_smt2 = mem::equal_bytes(cmd_bytes, "smt2");
+        let is_cert = mem::equal_bytes(cmd_bytes, "export-cert");
+        var start_idx: i64 = 0;
+        if is_check or is_trace or is_sim or is_smt2 or is_cert {
+            start_idx = 1;
+        } else if !mem::ends_with(cmd_bytes, ".koto") and !mem::ends_with(cmd_bytes, ".kspec") {
+            try io::write_stderr(handle, "error: unknown subcommand ");
+            try io::write_stderr_line(handle, cmd_bytes);
+            try print_usage(handle);
+            return process::ExitStatus::Specific(2);
+        }
+
+        var spec_path = string::new(var r);
+        var html_path = string::new(var r);
+        var cert_path = string::new(var r);
+        var out_path = string::new(var r);
+        var emit_mermaid = false;
+        var allow_truncated = false;
+        var seed: i64 = 1;
+        var count: i64 = 100;
+        var steps: i64 = 25;
+
+        var i = start_idx;
+        while argv.at(i) |arg| {
+            let s = arg.as_bytes();
+            if mem::equal_bytes(s, "--html") {
+                i = i + 1;
+                if argv.at(i) |hp| {
+                    html_path.clear();
+                    html_path.append_bytes(var r, hp.as_bytes());
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --html");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--cert") {
+                i = i + 1;
+                if argv.at(i) |cp| {
+                    cert_path.clear();
+                    cert_path.append_bytes(var r, cp.as_bytes());
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --cert");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "-o") {
+                i = i + 1;
+                if argv.at(i) |op| {
+                    out_path.clear();
+                    out_path.append_bytes(var r, op.as_bytes());
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for -o");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--seed") {
+                i = i + 1;
+                if argv.at(i) |sv| {
+                    if parse_strict_i64(sv.as_bytes()) |v| {
+                        seed = v;
+                    } else {
+                        try io::write_stderr_line(handle, "error: invalid integer for --seed");
+                        return process::ExitStatus::Specific(2);
+                    }
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --seed");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--count") {
+                i = i + 1;
+                if argv.at(i) |cv| {
+                    if parse_strict_i64(cv.as_bytes()) |v| {
+                        count = v;
+                    } else {
+                        try io::write_stderr_line(handle, "error: invalid integer for --count");
+                        return process::ExitStatus::Specific(2);
+                    }
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --count");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--steps") {
+                i = i + 1;
+                if argv.at(i) |sv| {
+                    if parse_strict_i64(sv.as_bytes()) |v| {
+                        steps = v;
+                    } else {
+                        try io::write_stderr_line(handle, "error: invalid integer for --steps");
+                        return process::ExitStatus::Specific(2);
+                    }
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --steps");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--mermaid") {
+                emit_mermaid = true;
+            } else if mem::equal_bytes(s, "--allow-truncated") {
+                allow_truncated = true;
+            } else if mem::len(s) > 0 and s[0] == 45 {
+                try io::write_stderr(handle, "error: unknown flag ");
+                try io::write_stderr_line(handle, s);
+                return process::ExitStatus::Specific(2);
+            } else {
+                if spec_path.len() > 0 {
+                    try io::write_stderr(handle, "error: unexpected positional argument ");
+                    try io::write_stderr_line(handle, s);
+                    return process::ExitStatus::Specific(2);
+                }
+                spec_path.append_bytes(var r, s);
+            }
+            i = i + 1;
+        }
+
+        let spec_bytes = spec_path.as_bytes();
+        if mem::len(spec_bytes) == 0 {
+            try print_usage(handle);
+            return process::ExitStatus::Specific(2);
+        }
+
+        let loaded = loader::load_with_includes_result(handle, var r, spec_bytes);
+        if !loaded.ok {
+            try io::write_stderr(handle, "error: ");
+            try io::write_stderr_line(handle, loaded.error_msg.as_bytes());
+            return process::ExitStatus::Specific(2);
+        }
+
+        let src_bytes = loaded.content.as_bytes();
+        if cic::is_cic_source(src_bytes) {
+            let t0 = time::monotonic_millis(handle);
+            let crep = cic::check_cic_source(var r, src_bytes);
+            let elapsed = time::monotonic_millis(handle) - t0;
+            if is_cert {
+                if !crep.ok {
+                    try io::write_stderr(handle, "cic error: ");
+                    try io::write_stderr_line(handle, crep.error_msg.as_bytes());
+                    return process::ExitStatus::Specific(1);
+                }
+                if out_path.len() > 0 {
+                    if fs::write_file(handle, out_path.as_bytes(), crep.cert_json.as_bytes()) {
+                        return process::ExitStatus::Specific(0);
+                    } else |_| {
+                        try io::write_stderr_line(handle, "error: failed to write cert JSON");
+                        return process::ExitStatus::Specific(2);
+                    }
+                }
+                try io::write_stdout(handle, crep.cert_json.as_bytes());
+                return process::ExitStatus::Specific(0);
+            }
+            var summary = string::new(var r);
+            summary.append_bytes(var r, "cic (");
+            fmt::append_i64(var r, var summary, crep.decls_checked);
+            summary.append_bytes(var r, " decls, ");
+            fmt::append_i64(var r, var summary, elapsed);
+            summary.append_bytes(var r, "ms)\n");
+            var ri: i64 = 0;
+            while crep.results.at(ri) |cr| {
+                summary.append_bytes(var r, "  cic       ");
+                summary.append_bytes(var r, cr.name.as_bytes());
+                if cr.passed and cr.kernel_ok {
+                    summary.append_bytes(var r, "  PASS (kernel ok, ");
+                    fmt::append_i64(var r, var summary, cr.terms_checked);
+                    summary.append_bytes(var r, " terms)\n");
+                } else {
+                    summary.append_bytes(var r, "  FAIL (");
+                    summary.append_bytes(var r, cr.error_msg.as_bytes());
+                    summary.append_bytes(var r, ")\n");
+                }
+                ri = ri + 1;
+            }
+            if !crep.ok and crep.error_msg.len() > 0 {
+                summary.append_bytes(var r, "  error     ");
+                summary.append_bytes(var r, crep.error_msg.as_bytes());
+                summary.append_byte(var r, 10);
+            }
+            try io::write_stdout(handle, summary.as_bytes());
+            if cert_path.len() > 0 and crep.ok {
+                if fs::write_file(handle, cert_path.as_bytes(), crep.cert_json.as_bytes()) {
+                    try io::write_stdout(handle, "  certs     wrote ");
+                    try io::write_stdout_line(handle, cert_path.as_bytes());
+                } else |_| {
+                    try io::write_stderr_line(handle, "error: failed to write cert JSON");
+                    return process::ExitStatus::Specific(2);
+                }
+            }
+            if crep.ok { return process::ExitStatus::Specific(0); }
+            return process::ExitStatus::Specific(1);
+        }
+
+        if num::is_num_source(src_bytes) {
+            let t0 = time::monotonic_millis(handle);
+            let nrep = num::check_num_source(var r, src_bytes);
+            let elapsed = time::monotonic_millis(handle) - t0;
+            if is_cert {
+                if !nrep.ok {
+                    try io::write_stderr(handle, "numeric error: ");
+                    try io::write_stderr_line(handle, nrep.error_msg.as_bytes());
+                    return process::ExitStatus::Specific(1);
+                }
+                if out_path.len() > 0 {
+                    if fs::write_file(handle, out_path.as_bytes(), nrep.cert_json.as_bytes()) {
+                        return process::ExitStatus::Specific(0);
+                    } else |_| {
+                        try io::write_stderr_line(handle, "error: failed to write cert JSON");
+                        return process::ExitStatus::Specific(2);
+                    }
+                }
+                try io::write_stdout(handle, nrep.cert_json.as_bytes());
+                return process::ExitStatus::Specific(0);
+            }
+            var summary = string::new(var r);
+            summary.append_bytes(var r, "numeric (");
+            fmt::append_i64(var r, var summary, nrep.results.len());
+            summary.append_bytes(var r, " theorems, ");
+            fmt::append_i64(var r, var summary, elapsed);
+            summary.append_bytes(var r, "ms)\n");
+            var ri: i64 = 0;
+            while nrep.results.at(ri) |nr| {
+                summary.append_bytes(var r, "  interval  ");
+                summary.append_bytes(var r, nr.name.as_bytes());
+                if nr.passed and nr.kernel_ok {
+                    summary.append_bytes(var r, "  PASS (kernel ok, ");
+                    fmt::append_i64(var r, var summary, nr.boxes_checked);
+                    summary.append_bytes(var r, " boxes)\n");
+                } else {
+                    summary.append_bytes(var r, "  FAIL (");
+                    summary.append_bytes(var r, nr.error_msg.as_bytes());
+                    summary.append_bytes(var r, ")\n");
+                }
+                ri = ri + 1;
+            }
+            if !nrep.ok and nrep.error_msg.len() > 0 {
+                summary.append_bytes(var r, "  error     ");
+                summary.append_bytes(var r, nrep.error_msg.as_bytes());
+                summary.append_byte(var r, 10);
+            }
+            try io::write_stdout(handle, summary.as_bytes());
+            if cert_path.len() > 0 and nrep.ok {
+                if fs::write_file(handle, cert_path.as_bytes(), nrep.cert_json.as_bytes()) {
+                    try io::write_stdout(handle, "  certs     wrote ");
+                    try io::write_stdout_line(handle, cert_path.as_bytes());
+                } else |_| {
+                    try io::write_stderr_line(handle, "error: failed to write cert JSON");
+                    return process::ExitStatus::Specific(2);
+                }
+            }
+            if nrep.ok { return process::ExitStatus::Specific(0); }
+            return process::ExitStatus::Specific(1);
+        }
+
+        var parsed = parser::parse(var r, src_bytes);
+        if !parsed.ok {
+            try io::write_stderr(handle, "parse error: ");
+            try io::write_stderr_line(handle, parsed.error_msg.as_bytes());
+            return process::ExitStatus::Specific(2);
+        }
+
+        let checked = check::check_spec(var r, var parsed.spec);
+        if !checked.ok {
+            var ei: i64 = 0;
+            while checked.errors.at(ei) |err| {
+                try io::write_stderr(handle, "type error: ");
+                try io::write_stderr_line(handle, err.as_bytes());
+                ei = ei + 1;
+            }
+            return process::ExitStatus::Specific(2);
+        }
+
+        if is_sim {
+            let t0 = time::monotonic_millis(handle);
+            let cov = sim::run_guided_sim(var r, parsed.spec, cast<u64>(seed), count, steps);
+            let elapsed = time::monotonic_millis(handle) - t0;
+            var summary = string::new(var r);
+            summary.append_bytes(var r, "sim ");
+            summary.append_bytes(var r, parsed.spec.name.as_bytes());
+            summary.append_bytes(var r, " (");
+            fmt::append_i64(var r, var summary, cov.total_traces);
+            summary.append_bytes(var r, " traces, ");
+            fmt::append_i64(var r, var summary, cov.total_steps);
+            summary.append_bytes(var r, " steps, ");
+            fmt::append_i64(var r, var summary, cov.distinct_states);
+            summary.append_bytes(var r, " distinct states, ");
+            fmt::append_i64(var r, var summary, elapsed);
+            summary.append_bytes(var r, "ms)\n");
+            var ai: i64 = 0;
+            while parsed.spec.actions.at(ai) |act| {
+                var hits: i64 = 0;
+                if cov.action_hits.get(ai) |h| { hits = h; }
+                summary.append_bytes(var r, "  action    ");
+                summary.append_bytes(var r, act.name.as_bytes());
+                summary.append_bytes(var r, "  hits=");
+                fmt::append_i64(var r, var summary, hits);
+                summary.append_byte(var r, 10);
+                ai = ai + 1;
+            }
+            var ri: i64 = 0;
+            while parsed.spec.reaches.at(ri) |rc| {
+                var hits: i64 = 0;
+                if cov.reach_hits.get(ri) |h| { hits = h; }
+                summary.append_bytes(var r, "  reach     ");
+                summary.append_bytes(var r, rc.name.as_bytes());
+                summary.append_bytes(var r, "  hits=");
+                fmt::append_i64(var r, var summary, hits);
+                summary.append_byte(var r, 10);
+                ri = ri + 1;
+            }
+            summary.append_bytes(var r, "  violations ");
+            fmt::append_i64(var r, var summary, cov.inv_violations);
+            summary.append_byte(var r, 10);
+            if cov.inv_violations > 0 {
+                summary.append_bytes(var r, "  first_violation  ");
+                summary.append_bytes(var r, cov.first_violation_inv.as_bytes());
+                summary.append_byte(var r, 10);
+                var ti: i64 = 0;
+                while cov.first_violation_trace.at(ti) |ts| {
+                    summary.append_bytes(var r, "    [");
+                    fmt::append_i64(var r, var summary, ti);
+                    summary.append_bytes(var r, "] ");
+                    summary.append_bytes(var r, ts.action_label.as_bytes());
+                    summary.append_bytes(var r, " -> ");
+                    append_state_brief(var r, var summary, parsed.spec, cov.heap, ts.vals);
+                    summary.append_byte(var r, 10);
+                    ti = ti + 1;
+                }
+            }
+            try io::write_stdout(handle, summary.as_bytes());
+            if count > 0 and cov.total_traces == 0 {
+                try io::write_stderr_line(handle, "error: simulation produced 0 traces (no initial states)");
+                return process::ExitStatus::Specific(1);
+            }
+            if cov.inv_violations == 0 {
+                return process::ExitStatus::Specific(0);
+            }
+            return process::ExitStatus::Specific(1);
+        }
+
+        if is_trace {
+            let suite = sim::generate_traces(var r, parsed.spec, cast<u64>(seed), count, steps);
+            let json_out = sim::suite_to_json(var r, parsed.spec, suite);
+            if out_path.len() > 0 {
+                if fs::write_file(handle, out_path.as_bytes(), json_out.as_bytes()) {
+                    return process::ExitStatus::Specific(0);
+                } else |_| {
+                    try io::write_stderr_line(handle, "error: failed to write trace file");
+                    return process::ExitStatus::Specific(2);
+                }
+            }
+            try io::write_stdout(handle, json_out.as_bytes());
+            return process::ExitStatus::Specific(0);
+        }
+
+        if is_smt2 {
+            let smt = prover::export_smt2(var r, parsed.spec);
+            if !smt.ok {
+                try io::write_stderr(handle, "error: smt2 export failed: ");
+                try io::write_stderr_line(handle, smt.error_msg.as_bytes());
+                return process::ExitStatus::Specific(2);
+            }
+            if out_path.len() > 0 {
+                if fs::write_file(handle, out_path.as_bytes(), smt.content.as_bytes()) {
+                    return process::ExitStatus::Specific(0);
+                } else |_| {
+                    try io::write_stderr_line(handle, "error: failed to write smt2 file");
+                    return process::ExitStatus::Specific(2);
+                }
+            }
+            try io::write_stdout(handle, smt.content.as_bytes());
+            return process::ExitStatus::Specific(0);
+        }
+
+        if is_cert {
+            let thm = theorem::prove_theorems(var r, parsed.spec);
+            var failed_count: i64 = 0;
+            var ti: i64 = 0;
+            while thm.results.at(ti) |tr| {
+                if !tr.passed or !tr.kernel_ok {
+                    failed_count = failed_count + 1;
+                    try io::write_stderr(handle, "theorem failed: ");
+                    try io::write_stderr(handle, tr.name.as_bytes());
+                    try io::write_stderr(handle, " (");
+                    try io::write_stderr(handle, tr.error_msg.as_bytes());
+                    try io::write_stderr_line(handle, ")");
+                }
+                ti = ti + 1;
+            }
+            if failed_count > 0 {
+                return process::ExitStatus::Specific(1);
+            }
+            let cert_json = kernel::export_certs_json(var r, parsed.spec, thm.certs);
+            if out_path.len() > 0 {
+                if fs::write_file(handle, out_path.as_bytes(), cert_json.as_bytes()) {
+                    return process::ExitStatus::Specific(0);
+                } else |_| {
+                    try io::write_stderr_line(handle, "error: failed to write cert JSON");
+                    return process::ExitStatus::Specific(2);
+                }
+            }
+            try io::write_stdout(handle, cert_json.as_bytes());
+            return process::ExitStatus::Specific(0);
+        }
+
+        let t0 = time::monotonic_millis(handle);
+        let exp = if parsed.spec.vars.len() > 0 {
+            eval::explore(var r, parsed.spec)
+        } else {
+            empty_explore(var r)
+        };
+        let t1 = time::monotonic_millis(handle);
+        let prv = prover::prove_inductive(var r, parsed.spec);
+        let t2 = time::monotonic_millis(handle);
+        let thm = theorem::prove_theorems(var r, parsed.spec);
+        let t3 = time::monotonic_millis(handle);
+
+        let explore_ms = t1 - t0;
+        let prove_ms = t2 - t1;
+        let thm_ms = t3 - t2;
+
+        if emit_mermaid {
+            let mm = report::format_mermaid(var r, parsed.spec, exp);
+            try io::write_stdout(handle, mm.as_bytes());
+        } else {
+            let term = report::format_terminal(var r, parsed.spec, exp, prv, thm, explore_ms, prove_ms, thm_ms);
+            try io::write_stdout(handle, term.as_bytes());
+        }
+
+        if cert_path.len() > 0 {
+            var all_thm_ok = true;
+            var ti: i64 = 0;
+            while thm.results.at(ti) |tr| {
+                if !tr.passed or !tr.kernel_ok {
+                    all_thm_ok = false;
+                }
+                ti = ti + 1;
+            }
+            if all_thm_ok {
+                let cert_json = kernel::export_certs_json(var r, parsed.spec, thm.certs);
+                if fs::write_file(handle, cert_path.as_bytes(), cert_json.as_bytes()) {
+                    try io::write_stdout(handle, "  certs     wrote ");
+                    try io::write_stdout_line(handle, cert_path.as_bytes());
+                } else |_| {
+                    try io::write_stderr_line(handle, "error: failed to write cert JSON");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else {
+                try io::write_stderr_line(handle, "error: refusing to write cert bundle because one or more theorems failed");
+            }
+        }
+
+        if html_path.len() > 0 {
+            let html = report::format_html(var r, parsed.spec, exp, prv, thm, explore_ms, prove_ms, thm_ms);
+            if fs::write_file(handle, html_path.as_bytes(), html.as_bytes()) {
+                try io::write_stdout(handle, "  report    wrote ");
+                try io::write_stdout_line(handle, html_path.as_bytes());
+            } else |_| {
+                try io::write_stderr_line(handle, "error: failed to write HTML report");
+                return process::ExitStatus::Specific(2);
+            }
+        }
+
+        if all_passed(parsed.spec, exp, prv, thm, allow_truncated) {
+            return process::ExitStatus::Specific(0);
+        }
+        return process::ExitStatus::Specific(1);
+    }
+}

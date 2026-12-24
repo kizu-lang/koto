@@ -1,0 +1,3387 @@
+import koto::ast;
+import std::array;
+import std::fmt;
+import std::map;
+import std::mem;
+import std::string;
+
+/// Interned algebraic data constructor value stored in a ValHeap.
+pub struct DataVal {
+    pub data_idx: i64,
+    pub ctor_idx: i64,
+    pub fields: array::Array<i64>,
+}
+
+/// One sorted key-value pair inside an interned finite integer map.
+pub struct MapEntry {
+    pub key: i64,
+    pub val: i64,
+}
+
+/// Interned finite integer map with a default value and sorted non-default entries.
+pub struct MapVal {
+    pub default_val: i64,
+    pub entries: array::Array<MapEntry>,
+}
+
+/// Interned finite integer set with sorted distinct elements.
+pub struct SetVal {
+    pub elems: array::Array<i64>,
+}
+
+/// Runtime category of an interned composite value in ValHeap.
+pub enum HeapKind {
+    Data,
+    MapInt,
+    SetInt,
+}
+
+/// Canonical hash-consed runtime value heap for ADTs, integer maps, and integer sets.
+pub struct ValHeap {
+    pub kinds: array::Array<HeapKind>,
+    pub sub_idx: array::Array<i64>,
+    pub datas: array::Array<DataVal>,
+    pub maps: array::Array<MapVal>,
+    pub sets: array::Array<SetVal>,
+    pub keys: array::Array<string::String>,
+    pub index: map::Map<[]u8, i64>,
+}
+
+/// Creates an empty hash-consed runtime value heap in region r.
+pub fn new_val_heap(var r: mem::Region) -> ValHeap {
+    return ValHeap {
+        kinds: array::new<HeapKind>(var r),
+        sub_idx: array::new<i64>(var r),
+        datas: array::new<DataVal>(var r),
+        maps: array::new<MapVal>(var r),
+        sets: array::new<SetVal>(var r),
+        keys: array::new<string::String>(var r),
+        index: map::new<[]u8, i64>(var r),
+    };
+}
+
+/// One concrete state node discovered during BFS exploration.
+pub struct StateNode {
+    pub id: i64,
+    pub vals: array::Array<i64>,
+    pub parent_id: i64,
+    pub action_label: string::String,
+    pub depth: i64,
+    pub is_init: bool,
+}
+
+/// Directed transition edge between two explored state nodes.
+pub struct StateEdge {
+    pub from_id: i64,
+    pub to_id: i64,
+    pub label: string::String,
+}
+
+/// One step in a counterexample, witness, or lasso trace.
+pub struct TraceStep {
+    pub action_label: string::String,
+    pub vals: array::Array<i64>,
+}
+
+/// Exploration check result for a single invariant.
+pub struct InvExploreResult {
+    pub name: string::String,
+    pub passed: bool,
+    pub trace: array::Array<TraceStep>,
+    pub violated_action: string::String,
+    pub violated_post: array::Array<i64>,
+}
+
+/// Exploration check result for a single reachability witness.
+pub struct ReachResult {
+    pub name: string::String,
+    pub reached: bool,
+    pub depth: i64,
+    pub trace: array::Array<TraceStep>,
+}
+
+/// Temporal liveness check result with optional lasso counterexample.
+pub struct LivenessResult {
+    pub name: string::String,
+    pub passed: bool,
+    pub incomplete: bool,
+    pub is_deadlock: bool,
+    pub loop_start: i64,
+    pub trace: array::Array<TraceStep>,
+    pub reason: string::String,
+}
+
+/// Mutant check result verifying that the expected invariant or liveness fails.
+pub struct MutantResult {
+    pub name: string::String,
+    pub expect_fail: string::String,
+    pub passed: bool,
+    pub killed_by: string::String,
+    pub states_explored: i64,
+    pub depth: i64,
+    pub loop_start: i64,
+    pub trace: array::Array<TraceStep>,
+    pub heap: ValHeap,
+}
+
+/// Full explicit-state BFS exploration, liveness, and mutant report.
+pub struct ExploreReport {
+    pub heap: ValHeap,
+    pub const_vals: array::Array<i64>,
+    pub nodes: array::Array<StateNode>,
+    pub edges: array::Array<StateEdge>,
+    pub truncated: bool,
+    pub eval_error: bool,
+    pub eval_error_msg: string::String,
+    pub inv_results: array::Array<InvExploreResult>,
+    pub reach_results: array::Array<ReachResult>,
+    pub liveness_results: array::Array<LivenessResult>,
+    pub mutant_results: array::Array<MutantResult>,
+}
+
+struct LocalVal {
+    name: string::String,
+    val: i64,
+}
+
+fn i64_max_val() -> i64 {
+    return 9223372036854775807;
+}
+
+fn i64_min_val() -> i64 {
+    return -9223372036854775807 - 1;
+}
+
+fn euclid_mod(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0;
+    }
+    if b == i64_min_val() {
+        if a >= 0 {
+            return a;
+        }
+        if a == i64_min_val() {
+            return 0;
+        }
+        return (a + i64_max_val()) + 1;
+    }
+    let m = if b < 0 { -b } else { b };
+    let rem = a % m;
+    return if rem < 0 { rem + m } else { rem };
+}
+
+fn safe_div(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0;
+    }
+    if a == i64_min_val() and b == -1 {
+        return i64_min_val();
+    }
+    return a / b;
+}
+
+fn heap_intern_data(
+    var r: mem::Region,
+    var heap: ValHeap,
+    data_idx: i64,
+    ctor_idx: i64,
+    move fields: array::Array<i64>,
+) -> i64 {
+    var key_str = string::from_bytes(var r, "D");
+    fmt::append_i64(var r, var key_str, data_idx);
+    key_str.append_byte(var r, 58);
+    fmt::append_i64(var r, var key_str, ctor_idx);
+    key_str.append_byte(var r, 40);
+    var i: i64 = 0;
+    while fields.get(i) |fv| {
+        if i > 0 {
+            key_str.append_byte(var r, 44);
+        }
+        fmt::append_i64(var r, var key_str, fv);
+        i = i + 1;
+    }
+    key_str.append_byte(var r, 41);
+
+    if heap.index.get(key_str.as_bytes()) |existing| {
+        return existing;
+    }
+    let id = heap.kinds.len();
+    let dsub = heap.datas.len();
+    heap.index.put(var r, key_str.as_bytes(), id);
+    heap.keys.push(var r, move key_str);
+    heap.kinds.push(var r, HeapKind::Data);
+    heap.sub_idx.push(var r, dsub);
+    let dv = DataVal {
+        data_idx: data_idx,
+        ctor_idx: ctor_idx,
+        fields: move fields,
+    };
+    heap.datas.push(var r, move dv);
+    return id;
+}
+
+fn heap_intern_map(
+    var r: mem::Region,
+    var heap: ValHeap,
+    default_val: i64,
+    move entries: array::Array<MapEntry>,
+) -> i64 {
+    var key_str = string::from_bytes(var r, "M");
+    fmt::append_i64(var r, var key_str, default_val);
+    key_str.append_byte(var r, 123);
+    var i: i64 = 0;
+    while entries.get(i) |ent| {
+        if i > 0 {
+            key_str.append_byte(var r, 44);
+        }
+        fmt::append_i64(var r, var key_str, ent.key);
+        key_str.append_byte(var r, 58);
+        fmt::append_i64(var r, var key_str, ent.val);
+        i = i + 1;
+    }
+    key_str.append_byte(var r, 125);
+
+    if heap.index.get(key_str.as_bytes()) |existing| {
+        return existing;
+    }
+    let id = heap.kinds.len();
+    let msub = heap.maps.len();
+    heap.index.put(var r, key_str.as_bytes(), id);
+    heap.keys.push(var r, move key_str);
+    heap.kinds.push(var r, HeapKind::MapInt);
+    heap.sub_idx.push(var r, msub);
+    let mv = MapVal {
+        default_val: default_val,
+        entries: move entries,
+    };
+    heap.maps.push(var r, move mv);
+    return id;
+}
+
+fn heap_intern_set(
+    var r: mem::Region,
+    var heap: ValHeap,
+    move elems: array::Array<i64>,
+) -> i64 {
+    var key_str = string::from_bytes(var r, "S{");
+    var i: i64 = 0;
+    while elems.get(i) |ev| {
+        if i > 0 {
+            key_str.append_byte(var r, 44);
+        }
+        fmt::append_i64(var r, var key_str, ev);
+        i = i + 1;
+    }
+    key_str.append_byte(var r, 125);
+
+    if heap.index.get(key_str.as_bytes()) |existing| {
+        return existing;
+    }
+    let id = heap.kinds.len();
+    let ssub = heap.sets.len();
+    heap.index.put(var r, key_str.as_bytes(), id);
+    heap.keys.push(var r, move key_str);
+    heap.kinds.push(var r, HeapKind::SetInt);
+    heap.sub_idx.push(var r, ssub);
+    let sv = SetVal {
+        elems: move elems,
+    };
+    heap.sets.push(var r, move sv);
+    return id;
+}
+
+fn heap_map_empty(var r: mem::Region, var heap: ValHeap, default_val: i64) -> i64 {
+    let empty_entries = array::new<MapEntry>(var r);
+    return heap_intern_map(var r, var heap, default_val, move empty_entries);
+}
+
+fn heap_map_get(heap: ValHeap, mid: i64, key: i64) -> i64 {
+    if mid < 0 or mid >= heap.kinds.len() {
+        return 0;
+    }
+    var hk = HeapKind::Data;
+    if heap.kinds.get(mid) |k| { hk = k; }
+    if hk != HeapKind::MapInt {
+        return 0;
+    }
+    var msub: i64 = -1;
+    if heap.sub_idx.get(mid) |si| { msub = si; }
+    if heap.maps.at(msub) |mv| {
+        var lo: i64 = 0;
+        var hi = mv.entries.len() - 1;
+        while lo <= hi {
+            let mid_idx = lo + (hi - lo) / 2;
+            var ent = MapEntry { key: 0, val: 0 };
+            if mv.entries.get(mid_idx) |e| { ent = e; }
+            if ent.key == key {
+                return ent.val;
+            }
+            if ent.key < key {
+                lo = mid_idx + 1;
+            } else {
+                hi = mid_idx - 1;
+            }
+        }
+        return mv.default_val;
+    }
+    return 0;
+}
+
+fn heap_map_set(var r: mem::Region, var heap: ValHeap, mid: i64, key: i64, val: i64) -> i64 {
+    var def_val: i64 = 0;
+    var old_entries = array::new<MapEntry>(var r);
+    if mid >= 0 and mid < heap.kinds.len() {
+        var hk = HeapKind::Data;
+        if heap.kinds.get(mid) |k| { hk = k; }
+        if hk == HeapKind::MapInt {
+            var msub: i64 = -1;
+            if heap.sub_idx.get(mid) |si| { msub = si; }
+            if heap.maps.at(msub) |mv| {
+                def_val = mv.default_val;
+                var i: i64 = 0;
+                while mv.entries.get(i) |e| {
+                    old_entries.push(var r, e);
+                    i = i + 1;
+                }
+            }
+        }
+    }
+
+    var new_entries = array::new<MapEntry>(var r);
+    var inserted = false;
+    var i: i64 = 0;
+    while old_entries.get(i) |e| {
+        if e.key < key {
+            new_entries.push(var r, e);
+        } else if e.key == key {
+            if val != def_val {
+                new_entries.push(var r, MapEntry { key: key, val: val });
+            }
+            inserted = true;
+        } else {
+            if !inserted {
+                if val != def_val {
+                    new_entries.push(var r, MapEntry { key: key, val: val });
+                }
+                inserted = true;
+            }
+            new_entries.push(var r, e);
+        }
+        i = i + 1;
+    }
+    if !inserted and val != def_val {
+        new_entries.push(var r, MapEntry { key: key, val: val });
+    }
+    return heap_intern_map(var r, var heap, def_val, move new_entries);
+}
+
+fn heap_set_empty(var r: mem::Region, var heap: ValHeap) -> i64 {
+    let empty_elems = array::new<i64>(var r);
+    return heap_intern_set(var r, var heap, move empty_elems);
+}
+
+fn heap_set_has(heap: ValHeap, sid: i64, key: i64) -> bool {
+    if sid < 0 or sid >= heap.kinds.len() {
+        return false;
+    }
+    var hk = HeapKind::Data;
+    if heap.kinds.get(sid) |k| { hk = k; }
+    if hk != HeapKind::SetInt {
+        return false;
+    }
+    var ssub: i64 = -1;
+    if heap.sub_idx.get(sid) |si| { ssub = si; }
+    if heap.sets.at(ssub) |sv| {
+        var lo: i64 = 0;
+        var hi = sv.elems.len() - 1;
+        while lo <= hi {
+            let mid_idx = lo + (hi - lo) / 2;
+            var ev: i64 = 0;
+            if sv.elems.get(mid_idx) |v| { ev = v; }
+            if ev == key {
+                return true;
+            }
+            if ev < key {
+                lo = mid_idx + 1;
+            } else {
+                hi = mid_idx - 1;
+            }
+        }
+    }
+    return false;
+}
+
+fn heap_set_add(var r: mem::Region, var heap: ValHeap, sid: i64, key: i64) -> i64 {
+    var old_elems = array::new<i64>(var r);
+    if sid >= 0 and sid < heap.kinds.len() {
+        var hk = HeapKind::Data;
+        if heap.kinds.get(sid) |k| { hk = k; }
+        if hk == HeapKind::SetInt {
+            var ssub: i64 = -1;
+            if heap.sub_idx.get(sid) |si| { ssub = si; }
+            if heap.sets.at(ssub) |sv| {
+                var i: i64 = 0;
+                while sv.elems.get(i) |ev| {
+                    if ev == key {
+                        return sid;
+                    }
+                    old_elems.push(var r, ev);
+                    i = i + 1;
+                }
+            }
+        }
+    }
+
+    var new_elems = array::new<i64>(var r);
+    var inserted = false;
+    var i: i64 = 0;
+    while old_elems.get(i) |ev| {
+        if !inserted and key < ev {
+            new_elems.push(var r, key);
+            inserted = true;
+        }
+        new_elems.push(var r, ev);
+        i = i + 1;
+    }
+    if !inserted {
+        new_elems.push(var r, key);
+    }
+    return heap_intern_set(var r, var heap, move new_elems);
+}
+
+/// Looks up an explore domain binding index by name.
+pub fn find_bind_idx(spec: ast::Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.explore_binds.at(i) |b| {
+        if mem::equal_bytes(b.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn clone_locals(var r: mem::Region, src: array::Array<LocalVal>) -> array::Array<LocalVal> {
+    var out = array::new<LocalVal>(var r);
+    var i: i64 = 0;
+    while src.at(i) |lv| {
+        let cp = LocalVal { name: string::from_bytes(var r, lv.name.as_bytes()), val: lv.val };
+        out.push(var r, move cp);
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn lookup_local_val(locals: array::Array<LocalVal>, name: []u8) -> ?i64 {
+    var i = locals.len() - 1;
+    while i >= 0 {
+        if locals.at(i) |lv| {
+            if mem::equal_bytes(lv.name.as_bytes(), name) {
+                return lv.val;
+            }
+        }
+        i = i - 1;
+    }
+    return null;
+}
+
+fn eval_expr_rec(
+    var r: mem::Region,
+    spec: ast::Spec,
+    expr_id: i64,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+    post: array::Array<i64>,
+    locals: array::Array<LocalVal>,
+    var heap: ValHeap,
+    depth: i64,
+    var eval_err: bool,
+) -> i64 {
+    if depth > 64 {
+        eval_err = true;
+        return 0;
+    }
+    if expr_id < 0 {
+        return 0;
+    }
+    if spec.exprs.at(expr_id) |node| {
+        match node.kind {
+            IntLit => return node.int_val,
+            BoolLit => return node.int_val,
+            EnumLit => return node.int_val,
+            CtorApp => {
+                var field_ids = array::new<i64>(var r);
+                var k: i64 = 0;
+                while k < node.b {
+                    var fv: i64 = 0;
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        fv = eval_expr_rec(var r, spec, aid, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                    }
+                    field_ids.push(var r, fv);
+                    k = k + 1;
+                }
+                return heap_intern_data(var r, var heap, node.c, node.int_val, move field_ids);
+            },
+            VarRef => {
+                if lookup_local_val(locals, node.name.as_bytes()) |lv| {
+                    return lv;
+                }
+                let vi = ast::find_var(spec, node.name.as_bytes());
+                if vi >= 0 {
+                    let off = ast::var_slot_offset(spec, vi);
+                    if pre.get(off) |v| { return v; }
+                }
+                let ci = ast::find_const(spec, node.name.as_bytes());
+                if ci >= 0 {
+                    if const_vals.get(ci) |v| { return v; }
+                }
+                return 0;
+            },
+            PrimeRef => {
+                let vi = ast::find_var(spec, node.name.as_bytes());
+                if vi >= 0 {
+                    let off = ast::var_slot_offset(spec, vi);
+                    if post.get(off) |v| { return v; }
+                }
+                return 0;
+            },
+            Index => {
+                let idx = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                let vi = ast::find_var(spec, node.name.as_bytes());
+                if vi >= 0 {
+                    if spec.vars.at(vi) |vd| {
+                        if idx >= 0 and idx < vd.array_len {
+                            let off = ast::var_slot_offset(spec, vi);
+                            if pre.get(off + idx) |v| { return v; }
+                        }
+                    }
+                }
+                return 0;
+            },
+            PrimeIndex => {
+                let idx = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                let vi = ast::find_var(spec, node.name.as_bytes());
+                if vi >= 0 {
+                    if spec.vars.at(vi) |vd| {
+                        if idx >= 0 and idx < vd.array_len {
+                            let off = ast::var_slot_offset(spec, vi);
+                            if post.get(off + idx) |v| { return v; }
+                        }
+                    }
+                }
+                return 0;
+            },
+            Sum => {
+                let vi = ast::find_var(spec, node.name.as_bytes());
+                if vi >= 0 {
+                    if spec.vars.at(vi) |vd| {
+                        let off = ast::var_slot_offset(spec, vi);
+                        var acc: i64 = 0;
+                        var k: i64 = 0;
+                        while k < vd.array_len {
+                            if node.int_val != 0 {
+                                if post.get(off + k) |v| { acc = acc + v; }
+                            } else {
+                                if pre.get(off + k) |v| { acc = acc + v; }
+                            }
+                            k = k + 1;
+                        }
+                        return acc;
+                    }
+                }
+                return 0;
+            },
+            Call => {
+                let di = ast::find_def(spec, node.name.as_bytes());
+                if di >= 0 {
+                    if spec.defs.at(di) |dd| {
+                        var call_locals = array::new<LocalVal>(var r);
+                        var k: i64 = 0;
+                        while k < node.b {
+                            if spec.expr_lists.get(node.a + k) |aid| {
+                                let av = eval_expr_rec(var r, spec, aid, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                                if dd.params.at(k) |pm| {
+                                    let lv = LocalVal { name: string::from_bytes(var r, pm.name.as_bytes()), val: av };
+                                    call_locals.push(var r, move lv);
+                                }
+                            }
+                            k = k + 1;
+                        }
+                        return eval_expr_rec(var r, spec, dd.body_expr, const_vals, pre, post, call_locals, var heap, depth + 1, var eval_err);
+                    }
+                }
+                return 0;
+            },
+            MapEmpty => {
+                let def_val = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                return heap_map_empty(var r, var heap, def_val);
+            },
+            MapGet => {
+                let mid = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                let key = eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                return heap_map_get(heap, mid, key);
+            },
+            MapSet => {
+                let mid = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                let key = eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                let val = eval_expr_rec(var r, spec, node.c, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                return heap_map_set(var r, var heap, mid, key, val);
+            },
+            SetEmpty => {
+                return heap_set_empty(var r, var heap);
+            },
+            SetHas => {
+                let sid = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                let key = eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                return if heap_set_has(heap, sid, key) { 1 } else { 0 };
+            },
+            SetAdd => {
+                let sid = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                let key = eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                return heap_set_add(var r, var heap, sid, key);
+            },
+            Not => return if eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) == 0 { 1 } else { 0 },
+            Neg => {
+                let v = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                return if v == i64_min_val() { i64_min_val() } else { -v };
+            },
+            Add => return eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) + eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err),
+            Sub => return eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) - eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err),
+            Mul => return eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) * eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err),
+            Div => {
+                let lhs = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                let rhs = eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                return safe_div(lhs, rhs);
+            },
+            Mod => {
+                let lhs = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                let rhs = eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                return euclid_mod(lhs, rhs);
+            },
+            Eq => return if eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) == eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err) { 1 } else { 0 },
+            Ne => return if eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) != eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err) { 1 } else { 0 },
+            Lt => return if eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) < eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err) { 1 } else { 0 },
+            Le => return if eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) <= eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err) { 1 } else { 0 },
+            Gt => return if eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) > eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err) { 1 } else { 0 },
+            Ge => return if eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) >= eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err) { 1 } else { 0 },
+            And => {
+                if eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) == 0 {
+                    return 0;
+                }
+                return if eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err) != 0 { 1 } else { 0 };
+            },
+            Or => {
+                if eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) != 0 {
+                    return 1;
+                }
+                return if eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err) != 0 { 1 } else { 0 };
+            },
+            Implies => {
+                if eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) == 0 {
+                    return 1;
+                }
+                return if eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err) != 0 { 1 } else { 0 };
+            },
+            Ite => {
+                if eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) != 0 {
+                    return eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                }
+                return eval_expr_rec(var r, spec, node.c, const_vals, pre, post, locals, var heap, depth, var eval_err);
+            },
+            Forall => {
+                var qv = node.a;
+                while qv <= node.b {
+                    var sub = clone_locals(var r, locals);
+                    let lv = LocalVal { name: string::from_bytes(var r, node.name.as_bytes()), val: qv };
+                    sub.push(var r, move lv);
+                    if eval_expr_rec(var r, spec, node.c, const_vals, pre, post, sub, var heap, depth, var eval_err) == 0 {
+                        return 0;
+                    }
+                    qv = qv + 1;
+                }
+                return 1;
+            },
+            Exists => {
+                var qv = node.a;
+                while qv <= node.b {
+                    var sub = clone_locals(var r, locals);
+                    let lv = LocalVal { name: string::from_bytes(var r, node.name.as_bytes()), val: qv };
+                    sub.push(var r, move lv);
+                    if eval_expr_rec(var r, spec, node.c, const_vals, pre, post, sub, var heap, depth, var eval_err) != 0 {
+                        return 1;
+                    }
+                    qv = qv + 1;
+                }
+                return 0;
+            },
+            Match => {
+                let sv = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                var k: i64 = 0;
+                while k < node.c {
+                    if spec.match_arms.at(node.b + k) |arm| {
+                        if arm.is_wildcard {
+                            return eval_expr_rec(var r, spec, arm.body_expr, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                        }
+                        if arm.is_ctor_pat {
+                            var matched = false;
+                            var extracted = array::new<i64>(var r);
+                            if sv >= 0 and sv < heap.kinds.len() {
+                                var hk = HeapKind::MapInt;
+                                if heap.kinds.get(sv) |knd| { hk = knd; }
+                                if hk == HeapKind::Data {
+                                    var dsub: i64 = -1;
+                                    if heap.sub_idx.get(sv) |si| { dsub = si; }
+                                    if heap.datas.at(dsub) |dv| {
+                                        if dv.data_idx == arm.data_idx and dv.ctor_idx == arm.ctor_idx {
+                                            matched = true;
+                                            var fi: i64 = 0;
+                                            while dv.fields.get(fi) |fv| {
+                                                extracted.push(var r, fv);
+                                                fi = fi + 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if matched {
+                                var arm_locals = clone_locals(var r, locals);
+                                var bi: i64 = 0;
+                                while bi < arm.bind_len {
+                                    var fv: i64 = 0;
+                                    if extracted.get(bi) |v| { fv = v; }
+                                    if spec.name_lists.at(arm.bind_start + bi) |bn| {
+                                        let lv = LocalVal { name: string::from_bytes(var r, bn.as_bytes()), val: fv };
+                                        arm_locals.push(var r, move lv);
+                                    }
+                                    bi = bi + 1;
+                                }
+                                return eval_expr_rec(var r, spec, arm.body_expr, const_vals, pre, post, arm_locals, var heap, depth, var eval_err);
+                            }
+                        } else {
+                            let pv = eval_expr_rec(var r, spec, arm.pat_expr, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                            if sv == pv {
+                                return eval_expr_rec(var r, spec, arm.body_expr, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                            }
+                        }
+                    }
+                    k = k + 1;
+                }
+                return 0;
+            },
+        }
+    }
+    return 0;
+}
+
+/// Evaluates a boolean property or invariant expression against pre/post states in heap.
+pub fn eval_prop_in_heap(
+    var r: mem::Region,
+    spec: ast::Spec,
+    expr_id: i64,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+    post: array::Array<i64>,
+    var heap: ValHeap,
+) -> bool {
+    let empty_locals = array::new<LocalVal>(var r);
+    var eval_err = false;
+    let res = eval_expr_rec(var r, spec, expr_id, const_vals, pre, post, empty_locals, var heap, 0, var eval_err);
+    if eval_err {
+        return false;
+    }
+    return res != 0;
+}
+
+fn state_key(var r: mem::Region, vals: array::Array<i64>) -> string::String {
+    var out = string::new(var r);
+    var i: i64 = 0;
+    while vals.get(i) |v| {
+        if i > 0 {
+            out.append_byte(var r, 44);
+        }
+        fmt::append_i64(var r, var out, v);
+        i = i + 1;
+    }
+    return move out;
+}
+
+/// Copies a flat i64 array into region r.
+pub fn copy_vals(var r: mem::Region, vals: array::Array<i64>) -> array::Array<i64> {
+    var out = array::new<i64>(var r);
+    var i: i64 = 0;
+    while vals.get(i) |v| {
+        out.push(var r, v);
+        i = i + 1;
+    }
+    return move out;
+}
+
+/// Formats one scalar value without consulting a ValHeap.
+pub fn format_scalar_val(var r: mem::Region, spec: ast::Spec, decl: ast::VarDecl, val: i64) -> string::String {
+    var out = string::new(var r);
+    match decl.ty {
+        Int => {
+            fmt::append_i64(var r, var out, val);
+        },
+        Bool => {
+            out.append_bytes(var r, if val != 0 { "true" } else { "false" });
+        },
+        Enum => {
+            if spec.enums.at(decl.enum_idx) |e| {
+                if e.variants.at(val) |vname| {
+                    out.append_bytes(var r, vname.as_bytes());
+                } else {
+                    fmt::append_i64(var r, var out, val);
+                }
+            } else {
+                fmt::append_i64(var r, var out, val);
+            }
+        },
+        Data => {
+            out.append_bytes(var r, "<data>");
+        },
+        MapInt => {
+            out.append_bytes(var r, "<map>");
+        },
+        SetInt => {
+            out.append_bytes(var r, "<set>");
+        },
+    }
+    return move out;
+}
+
+fn format_typed_val_heap_rec(
+    var r: mem::Region,
+    spec: ast::Spec,
+    heap: ValHeap,
+    ty: ast::ValType,
+    type_idx: i64,
+    val: i64,
+    depth: i64,
+) -> string::String {
+    var out = string::new(var r);
+    if depth > 24 {
+        out.append_bytes(var r, "...");
+        return move out;
+    }
+    match ty {
+        Int => {
+            fmt::append_i64(var r, var out, val);
+        },
+        Bool => {
+            out.append_bytes(var r, if val != 0 { "true" } else { "false" });
+        },
+        Enum => {
+            if spec.enums.at(type_idx) |e| {
+                if e.variants.at(val) |vname| {
+                    out.append_bytes(var r, vname.as_bytes());
+                } else {
+                    fmt::append_i64(var r, var out, val);
+                }
+            } else {
+                fmt::append_i64(var r, var out, val);
+            }
+        },
+        Data => {
+            if val >= 0 and val < heap.kinds.len() {
+                var hk = HeapKind::MapInt;
+                if heap.kinds.get(val) |k| { hk = k; }
+                if hk == HeapKind::Data {
+                    var dsub: i64 = -1;
+                    if heap.sub_idx.get(val) |si| { dsub = si; }
+                    if heap.datas.at(dsub) |dv| {
+                        if spec.datas.at(dv.data_idx) |dd| {
+                            if dd.ctors.at(dv.ctor_idx) |ct| {
+                                out.append_bytes(var r, ct.name.as_bytes());
+                                if ct.fields.len() > 0 {
+                                    out.append_byte(var r, 40);
+                                    var fi: i64 = 0;
+                                    while ct.fields.at(fi) |fd| {
+                                        if fi > 0 {
+                                            out.append_bytes(var r, ", ");
+                                        }
+                                        var fv: i64 = 0;
+                                        if dv.fields.get(fi) |v| { fv = v; }
+                                        let fs = format_typed_val_heap_rec(var r, spec, heap, fd.ty, fd.type_idx, fv, depth + 1);
+                                        out.append_bytes(var r, fs.as_bytes());
+                                        fi = fi + 1;
+                                    }
+                                    out.append_byte(var r, 41);
+                                }
+                                return move out;
+                            }
+                        }
+                    }
+                }
+            }
+            out.append_bytes(var r, "<data>");
+        },
+        MapInt => {
+            if val >= 0 and val < heap.kinds.len() {
+                var hk = HeapKind::Data;
+                if heap.kinds.get(val) |k| { hk = k; }
+                if hk == HeapKind::MapInt {
+                    var msub: i64 = -1;
+                    if heap.sub_idx.get(val) |si| { msub = si; }
+                    if heap.maps.at(msub) |mv| {
+                        out.append_byte(var r, 123);
+                        var i: i64 = 0;
+                        while mv.entries.get(i) |ent| {
+                            if i > 0 {
+                                out.append_bytes(var r, ", ");
+                            }
+                            fmt::append_i64(var r, var out, ent.key);
+                            out.append_bytes(var r, ": ");
+                            fmt::append_i64(var r, var out, ent.val);
+                            i = i + 1;
+                        }
+                        if mv.entries.len() > 0 {
+                            out.append_bytes(var r, ", ");
+                        }
+                        out.append_bytes(var r, "_: ");
+                        fmt::append_i64(var r, var out, mv.default_val);
+                        out.append_byte(var r, 125);
+                        return move out;
+                    }
+                }
+            }
+            out.append_bytes(var r, "<map>");
+        },
+        SetInt => {
+            if val >= 0 and val < heap.kinds.len() {
+                var hk = HeapKind::Data;
+                if heap.kinds.get(val) |k| { hk = k; }
+                if hk == HeapKind::SetInt {
+                    var ssub: i64 = -1;
+                    if heap.sub_idx.get(val) |si| { ssub = si; }
+                    if heap.sets.at(ssub) |sv| {
+                        out.append_byte(var r, 123);
+                        var i: i64 = 0;
+                        while sv.elems.get(i) |ev| {
+                            if i > 0 {
+                                out.append_bytes(var r, ", ");
+                            }
+                            fmt::append_i64(var r, var out, ev);
+                            i = i + 1;
+                        }
+                        out.append_byte(var r, 125);
+                        return move out;
+                    }
+                }
+            }
+            out.append_bytes(var r, "<set>");
+        },
+    }
+    return move out;
+}
+
+/// Formats one scalar or composite value using the given ValHeap.
+pub fn format_scalar_val_with_heap(
+    var r: mem::Region,
+    spec: ast::Spec,
+    heap: ValHeap,
+    decl: ast::VarDecl,
+    val: i64,
+) -> string::String {
+    return format_typed_val_heap_rec(var r, spec, heap, decl.ty, decl.enum_idx, val, 0);
+}
+
+/// Formats a variable's value (scalar or array) from flat state slots without ValHeap.
+pub fn format_var_value(
+    var r: mem::Region,
+    spec: ast::Spec,
+    var_idx: i64,
+    vals: array::Array<i64>,
+) -> string::String {
+    if spec.vars.at(var_idx) |vd| {
+        let off = ast::var_slot_offset(spec, var_idx);
+        if vd.array_len <= 0 {
+            var v: i64 = 0;
+            if vals.get(off) |vv| { v = vv; }
+            return format_scalar_val(var r, spec, vd, v);
+        }
+        var out = string::from_bytes(var r, "[");
+        var k: i64 = 0;
+        while k < vd.array_len {
+            if k > 0 { out.append_bytes(var r, ", "); }
+            var v: i64 = 0;
+            if vals.get(off + k) |vv| { v = vv; }
+            let fv = format_scalar_val(var r, spec, vd, v);
+            out.append_bytes(var r, fv.as_bytes());
+            k = k + 1;
+        }
+        out.append_byte(var r, 93);
+        return move out;
+    }
+    return string::new(var r);
+}
+
+/// Formats a variable's value (scalar, array, ADT, map, or set) using ValHeap.
+pub fn format_var_value_with_heap(
+    var r: mem::Region,
+    spec: ast::Spec,
+    heap: ValHeap,
+    var_idx: i64,
+    vals: array::Array<i64>,
+) -> string::String {
+    if spec.vars.at(var_idx) |vd| {
+        let off = ast::var_slot_offset(spec, var_idx);
+        if vd.array_len <= 0 {
+            var v: i64 = 0;
+            if vals.get(off) |vv| { v = vv; }
+            return format_scalar_val_with_heap(var r, spec, heap, vd, v);
+        }
+        var out = string::from_bytes(var r, "[");
+        var k: i64 = 0;
+        while k < vd.array_len {
+            if k > 0 { out.append_bytes(var r, ", "); }
+            var v: i64 = 0;
+            if vals.get(off + k) |vv| { v = vv; }
+            let fv = format_scalar_val_with_heap(var r, spec, heap, vd, v);
+            out.append_bytes(var r, fv.as_bytes());
+            k = k + 1;
+        }
+        out.append_byte(var r, 93);
+        return move out;
+    }
+    return string::new(var r);
+}
+
+/// Formats a single value of the given VarDecl type as human-readable text.
+pub fn format_val(var r: mem::Region, spec: ast::Spec, decl: ast::VarDecl, val: i64) -> string::String {
+    return format_scalar_val(var r, spec, decl, val);
+}
+
+/// Formats an action call label with concrete parameter values.
+pub fn format_action_label(
+    var r: mem::Region,
+    spec: ast::Spec,
+    act: ast::ActionDecl,
+    param_vals: array::Array<i64>,
+) -> string::String {
+    var out = string::from_bytes(var r, act.name.as_bytes());
+    if act.params.len() > 0 {
+        out.append_byte(var r, 40);
+        var i: i64 = 0;
+        while act.params.at(i) |pm| {
+            if i > 0 {
+                out.append_bytes(var r, ", ");
+            }
+            out.append_bytes(var r, pm.name.as_bytes());
+            out.append_byte(var r, 61);
+            if param_vals.get(i) |pv| {
+                let s = format_scalar_val(var r, spec, pm, pv);
+                out.append_bytes(var r, s.as_bytes());
+            }
+            i = i + 1;
+        }
+        out.append_byte(var r, 41);
+    }
+    return move out;
+}
+
+/// Formats an action call label with concrete parameter values resolved against ValHeap.
+pub fn format_action_label_with_heap(
+    var r: mem::Region,
+    spec: ast::Spec,
+    heap: ValHeap,
+    act: ast::ActionDecl,
+    param_vals: array::Array<i64>,
+) -> string::String {
+    var out = string::from_bytes(var r, act.name.as_bytes());
+    if act.params.len() > 0 {
+        out.append_byte(var r, 40);
+        var i: i64 = 0;
+        while act.params.at(i) |pm| {
+            if i > 0 {
+                out.append_bytes(var r, ", ");
+            }
+            out.append_bytes(var r, pm.name.as_bytes());
+            out.append_byte(var r, 61);
+            if param_vals.get(i) |pv| {
+                let s = format_scalar_val_with_heap(var r, spec, heap, pm, pv);
+                out.append_bytes(var r, s.as_bytes());
+            }
+            i = i + 1;
+        }
+        out.append_byte(var r, 41);
+    }
+    return move out;
+}
+
+fn eval_init_all(
+    var r: mem::Region,
+    spec: ast::Spec,
+    const_vals: array::Array<i64>,
+    state: array::Array<i64>,
+    var heap: ValHeap,
+    var eval_err: bool,
+) -> bool {
+    let empty_locals = array::new<LocalVal>(var r);
+    var i: i64 = 0;
+    while spec.init_exprs.get(i) |eid| {
+        let v = eval_expr_rec(var r, spec, eid, const_vals, state, state, empty_locals, var heap, 0, var eval_err);
+        if eval_err or v == 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn default_data_val_in_heap(
+    var r: mem::Region,
+    spec: ast::Spec,
+    data_idx: i64,
+    var heap: ValHeap,
+    depth: i64,
+) -> i64 {
+    if depth > 8 {
+        return 0;
+    }
+    if spec.datas.at(data_idx) |dd| {
+        var ci: i64 = 0;
+        while dd.ctors.at(ci) |ct| {
+            if ct.fields.len() == 0 {
+                let empty_f = array::new<i64>(var r);
+                return heap_intern_data(var r, var heap, data_idx, ci, move empty_f);
+            }
+            ci = ci + 1;
+        }
+        if dd.ctors.at(0) |ct0| {
+            var fvals = array::new<i64>(var r);
+            var fi: i64 = 0;
+            while ct0.fields.at(fi) |fd| {
+                let fv = match fd.ty {
+                    Int => 0,
+                    Bool => 0,
+                    Enum => 0,
+                    MapInt => heap_map_empty(var r, var heap, 0),
+                    SetInt => heap_set_empty(var r, var heap),
+                    Data => default_data_val_in_heap(var r, spec, fd.type_idx, var heap, depth + 1),
+                };
+                fvals.push(var r, fv);
+                fi = fi + 1;
+            }
+            return heap_intern_data(var r, var heap, data_idx, 0, move fvals);
+        }
+    }
+    return 0;
+}
+
+/// Resolves constant bindings into heap for concrete exploration and simulation.
+pub fn resolve_consts_in_heap(var r: mem::Region, spec: ast::Spec, var heap: ValHeap) -> array::Array<i64> {
+    var const_vals = array::new<i64>(var r);
+    var ci: i64 = 0;
+    while spec.consts.at(ci) |c| {
+        let bi = find_bind_idx(spec, c.name.as_bytes());
+        var cval: i64 = 0;
+        match c.ty {
+            Int => {
+                cval = 10;
+                if bi >= 0 {
+                    if spec.explore_binds.at(bi) |b| {
+                        cval = b.lo;
+                    }
+                }
+            },
+            Bool => {
+                cval = 0;
+                if bi >= 0 {
+                    if spec.explore_binds.at(bi) |b| {
+                        cval = if b.lo != 0 { 1 } else { 0 };
+                    }
+                }
+            },
+            Enum => {
+                cval = 0;
+                if bi >= 0 {
+                    if spec.explore_binds.at(bi) |b| {
+                        var nvar: i64 = 1;
+                        if spec.enums.at(c.enum_idx) |ed| {
+                            nvar = ed.variants.len();
+                        }
+                        if b.lo >= 0 and b.lo < nvar {
+                            cval = b.lo;
+                        }
+                    }
+                }
+            },
+            MapInt => {
+                cval = heap_map_empty(var r, var heap, 0);
+            },
+            SetInt => {
+                cval = heap_set_empty(var r, var heap);
+            },
+            Data => {
+                cval = default_data_val_in_heap(var r, spec, c.enum_idx, var heap, 0);
+            },
+        }
+        const_vals.push(var r, cval);
+        ci = ci + 1;
+    }
+    return move const_vals;
+}
+
+/// Resolves constant bindings for concrete exploration and simulation.
+pub fn resolve_consts(var r: mem::Region, spec: ast::Spec) -> array::Array<i64> {
+    var heap = new_val_heap(var r);
+    return resolve_consts_in_heap(var r, spec, var heap);
+}
+
+fn max_const_int(spec: ast::Spec, const_vals: array::Array<i64>) -> i64 {
+    var best: i64 = 10;
+    var i: i64 = 0;
+    while spec.consts.at(i) |cd| {
+        if cd.ty == ast::ValType::Int {
+            if const_vals.get(i) |v| {
+                if v > best {
+                    best = v;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn eval_const_only(
+    spec: ast::Spec,
+    eid: i64,
+    const_vals: array::Array<i64>,
+    quant_var: []u8,
+    quant_val: i64,
+    var ok: bool,
+) -> i64 {
+    if spec.exprs.at(eid) |node| {
+        match node.kind {
+            IntLit => return node.int_val,
+            BoolLit => return node.int_val,
+            EnumLit => return node.int_val,
+            VarRef => {
+                if mem::len(quant_var) > 0 and mem::equal_bytes(node.name.as_bytes(), quant_var) {
+                    return quant_val;
+                }
+                let ci = ast::find_const(spec, node.name.as_bytes());
+                if ci >= 0 {
+                    if const_vals.get(ci) |v| { return v; }
+                }
+                ok = false;
+                return 0;
+            },
+            Neg => {
+                let v = eval_const_only(spec, node.a, const_vals, quant_var, quant_val, var ok);
+                return if v == i64_min_val() { i64_min_val() } else { -v };
+            },
+            Add => return eval_const_only(spec, node.a, const_vals, quant_var, quant_val, var ok) + eval_const_only(spec, node.b, const_vals, quant_var, quant_val, var ok),
+            Sub => return eval_const_only(spec, node.a, const_vals, quant_var, quant_val, var ok) - eval_const_only(spec, node.b, const_vals, quant_var, quant_val, var ok),
+            Mul => return eval_const_only(spec, node.a, const_vals, quant_var, quant_val, var ok) * eval_const_only(spec, node.b, const_vals, quant_var, quant_val, var ok),
+            Div => {
+                let lhs = eval_const_only(spec, node.a, const_vals, quant_var, quant_val, var ok);
+                let rhs = eval_const_only(spec, node.b, const_vals, quant_var, quant_val, var ok);
+                return safe_div(lhs, rhs);
+            },
+            Mod => {
+                let lhs = eval_const_only(spec, node.a, const_vals, quant_var, quant_val, var ok);
+                let rhs = eval_const_only(spec, node.b, const_vals, quant_var, quant_val, var ok);
+                return euclid_mod(lhs, rhs);
+            },
+            _ => {
+                ok = false;
+                return 0;
+            },
+        }
+    }
+    ok = false;
+    return 0;
+}
+
+fn expr_uses_state_var_rec(
+    spec: ast::Spec,
+    eid: i64,
+    allowed_local: []u8,
+    in_def: bool,
+    def_params: array::Array<ast::VarDecl>,
+    var visited_defs: array::Array<bool>,
+    depth: i64,
+) -> bool {
+    if eid < 0 {
+        return false;
+    }
+    if depth > 48 {
+        return true;
+    }
+    if spec.exprs.at(eid) |node| {
+        match node.kind {
+            IntLit => return false,
+            BoolLit => return false,
+            EnumLit => return false,
+            SetEmpty => return false,
+            VarRef => {
+                if in_def {
+                    var pi: i64 = 0;
+                    while def_params.at(pi) |pm| {
+                        if mem::equal_bytes(pm.name.as_bytes(), node.name.as_bytes()) {
+                            return false;
+                        }
+                        pi = pi + 1;
+                    }
+                } else if mem::len(allowed_local) > 0 and mem::equal_bytes(node.name.as_bytes(), allowed_local) {
+                    return false;
+                }
+                return ast::find_var(spec, node.name.as_bytes()) >= 0;
+            },
+            PrimeRef => return true,
+            Index => return true,
+            PrimeIndex => return true,
+            Sum => return true,
+            Call => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_uses_state_var_rec(spec, aid, allowed_local, in_def, def_params, var visited_defs, depth) {
+                            return true;
+                        }
+                    }
+                    k = k + 1;
+                }
+                let di = ast::find_def(spec, node.name.as_bytes());
+                if di < 0 {
+                    return true;
+                }
+                var already_seen = false;
+                if visited_defs.get(di) |sv| { already_seen = sv; }
+                if already_seen {
+                    return false;
+                }
+                if visited_defs.at_mut(di) |var slot| { slot = true; }
+                if spec.defs.at(di) |dd| {
+                    return expr_uses_state_var_rec(spec, dd.body_expr, "", true, dd.params, var visited_defs, depth + 1);
+                }
+                return false;
+            },
+            CtorApp => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_uses_state_var_rec(spec, aid, allowed_local, in_def, def_params, var visited_defs, depth) {
+                            return true;
+                        }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            Forall => return expr_uses_state_var_rec(spec, node.c, allowed_local, in_def, def_params, var visited_defs, depth),
+            Exists => return expr_uses_state_var_rec(spec, node.c, allowed_local, in_def, def_params, var visited_defs, depth),
+            Match => {
+                if expr_uses_state_var_rec(spec, node.a, allowed_local, in_def, def_params, var visited_defs, depth) {
+                    return true;
+                }
+                var k: i64 = 0;
+                while k < node.c {
+                    if spec.match_arms.at(node.b + k) |arm| {
+                        if !arm.is_wildcard and !arm.is_ctor_pat {
+                            if expr_uses_state_var_rec(spec, arm.pat_expr, allowed_local, in_def, def_params, var visited_defs, depth) {
+                                return true;
+                            }
+                        }
+                        if expr_uses_state_var_rec(spec, arm.body_expr, allowed_local, in_def, def_params, var visited_defs, depth) {
+                            return true;
+                        }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            _ => {
+                return expr_uses_state_var_rec(spec, node.a, allowed_local, in_def, def_params, var visited_defs, depth)
+                    or expr_uses_state_var_rec(spec, node.b, allowed_local, in_def, def_params, var visited_defs, depth)
+                    or expr_uses_state_var_rec(spec, node.c, allowed_local, in_def, def_params, var visited_defs, depth);
+            },
+        }
+    }
+    return false;
+}
+
+fn expr_uses_state_var(var r: mem::Region, spec: ast::Spec, eid: i64, allowed_local: []u8) -> bool {
+    var visited = array::new<bool>(var r);
+    var i: i64 = 0;
+    while i < spec.defs.len() {
+        visited.push(var r, false);
+        i = i + 1;
+    }
+    let empty_params = array::new<ast::VarDecl>(var r);
+    return expr_uses_state_var_rec(spec, eid, allowed_local, false, empty_params, var visited, 0);
+}
+
+fn array_contains_i64(arr: array::Array<i64>, target: i64) -> bool {
+    var i: i64 = 0;
+    while arr.get(i) |v| {
+        if v == target {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn match_init_eq_side(
+    var r: mem::Region,
+    spec: ast::Spec,
+    lhs_eid: i64,
+    rhs_eid: i64,
+    var_name: []u8,
+    is_arr: bool,
+    elem_idx: i64,
+    quant_var: []u8,
+    quant_val: i64,
+    const_vals: array::Array<i64>,
+    var heap: ValHeap,
+    var out_val: i64,
+    var eval_err: bool,
+) -> bool {
+    if !is_arr {
+        if spec.exprs.at(lhs_eid) |lhs| {
+            if lhs.kind == ast::ExprKind::VarRef and mem::equal_bytes(lhs.name.as_bytes(), var_name) {
+                if mem::len(quant_var) > 0 and mem::equal_bytes(lhs.name.as_bytes(), quant_var) {
+                    return false;
+                }
+                if !expr_uses_state_var(var r, spec, rhs_eid, quant_var) {
+                    let empty_state = array::new<i64>(var r);
+                    var qlocals = array::new<LocalVal>(var r);
+                    if mem::len(quant_var) > 0 {
+                        let qlv = LocalVal { name: string::from_bytes(var r, quant_var), val: quant_val };
+                        qlocals.push(var r, move qlv);
+                    }
+                    var sub_err = false;
+                    let v = eval_expr_rec(var r, spec, rhs_eid, const_vals, empty_state, empty_state, qlocals, var heap, 0, var sub_err);
+                    if sub_err {
+                        eval_err = true;
+                        return false;
+                    }
+                    out_val = v;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    if spec.exprs.at(lhs_eid) |lhs| {
+        if lhs.kind == ast::ExprKind::Index and mem::equal_bytes(lhs.name.as_bytes(), var_name) {
+            var iok = true;
+            let idx_v = eval_const_only(spec, lhs.a, const_vals, quant_var, quant_val, var iok);
+            if iok and idx_v == elem_idx and !expr_uses_state_var(var r, spec, rhs_eid, quant_var) {
+                let empty_state = array::new<i64>(var r);
+                var qlocals = array::new<LocalVal>(var r);
+                if mem::len(quant_var) > 0 {
+                    let qlv = LocalVal { name: string::from_bytes(var r, quant_var), val: quant_val };
+                    qlocals.push(var r, move qlv);
+                }
+                var sub_err = false;
+                let v = eval_expr_rec(var r, spec, rhs_eid, const_vals, empty_state, empty_state, qlocals, var heap, 0, var sub_err);
+                if sub_err {
+                    eval_err = true;
+                    return false;
+                }
+                out_val = v;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn find_init_eq_in_expr(
+    var r: mem::Region,
+    spec: ast::Spec,
+    eid: i64,
+    var_name: []u8,
+    is_arr: bool,
+    elem_idx: i64,
+    quant_var: []u8,
+    quant_val: i64,
+    const_vals: array::Array<i64>,
+    var heap: ValHeap,
+    var out_vals: array::Array<i64>,
+    var eval_err: bool,
+) -> bool {
+    if eid < 0 {
+        return false;
+    }
+    if spec.exprs.at(eid) |node| {
+        if node.kind == ast::ExprKind::And {
+            var va = array::new<i64>(var r);
+            let oka = find_init_eq_in_expr(var r, spec, node.a, var_name, is_arr, elem_idx, quant_var, quant_val, const_vals, var heap, var va, var eval_err);
+            var vb = array::new<i64>(var r);
+            let okb = find_init_eq_in_expr(var r, spec, node.b, var_name, is_arr, elem_idx, quant_var, quant_val, const_vals, var heap, var vb, var eval_err);
+            if oka and okb {
+                var i: i64 = 0;
+                while va.get(i) |v| {
+                    if array_contains_i64(vb, v) and !array_contains_i64(out_vals, v) {
+                        out_vals.push(var r, v);
+                    }
+                    i = i + 1;
+                }
+                return true;
+            }
+            if oka {
+                out_vals = move va;
+                return true;
+            }
+            if okb {
+                out_vals = move vb;
+                return true;
+            }
+            return false;
+        }
+        if node.kind == ast::ExprKind::Or {
+            var va = array::new<i64>(var r);
+            let oka = find_init_eq_in_expr(var r, spec, node.a, var_name, is_arr, elem_idx, quant_var, quant_val, const_vals, var heap, var va, var eval_err);
+            if !oka {
+                return false;
+            }
+            var vb = array::new<i64>(var r);
+            let okb = find_init_eq_in_expr(var r, spec, node.b, var_name, is_arr, elem_idx, quant_var, quant_val, const_vals, var heap, var vb, var eval_err);
+            if !okb {
+                return false;
+            }
+            var i: i64 = 0;
+            while va.get(i) |v| {
+                if !array_contains_i64(out_vals, v) {
+                    out_vals.push(var r, v);
+                }
+                i = i + 1;
+            }
+            i = 0;
+            while vb.get(i) |v| {
+                if !array_contains_i64(out_vals, v) {
+                    out_vals.push(var r, v);
+                }
+                i = i + 1;
+            }
+            return true;
+        }
+        if is_arr and node.kind == ast::ExprKind::Forall and mem::len(quant_var) == 0 {
+            if elem_idx >= node.a and elem_idx <= node.b {
+                return find_init_eq_in_expr(
+                    var r, spec, node.c, var_name, is_arr, elem_idx,
+                    node.name.as_bytes(), elem_idx, const_vals, var heap, var out_vals, var eval_err,
+                );
+            }
+        }
+        if node.kind == ast::ExprKind::Eq {
+            var fval: i64 = 0;
+            if match_init_eq_side(var r, spec, node.a, node.b, var_name, is_arr, elem_idx, quant_var, quant_val, const_vals, var heap, var fval, var eval_err) {
+                out_vals.push(var r, fval);
+                return true;
+            }
+            if match_init_eq_side(var r, spec, node.b, node.a, var_name, is_arr, elem_idx, quant_var, quant_val, const_vals, var heap, var fval, var eval_err) {
+                out_vals.push(var r, fval);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn enumerate_ctor_fields_rec(
+    var r: mem::Region,
+    spec: ast::Spec,
+    data_idx: i64,
+    ctor_idx: i64,
+    field_domains: array::Array<array::Array<i64>>,
+    fidx: i64,
+    var cur_fields: array::Array<i64>,
+    var heap: ValHeap,
+    var out_ids: array::Array<i64>,
+) -> void {
+    if fidx >= field_domains.len() {
+        let cp = copy_vals(var r, cur_fields);
+        let id = heap_intern_data(var r, var heap, data_idx, ctor_idx, move cp);
+        out_ids.push(var r, id);
+        return;
+    }
+    if field_domains.at(fidx) |dom| {
+        var i: i64 = 0;
+        while dom.get(i) |fv| {
+            if cur_fields.at_mut(fidx) |var slot| {
+                slot = fv;
+            }
+            enumerate_ctor_fields_rec(var r, spec, data_idx, ctor_idx, field_domains, fidx + 1, var cur_fields, var heap, var out_ids);
+            i = i + 1;
+        }
+    }
+}
+
+fn enumerate_type_domain(
+    var r: mem::Region,
+    spec: ast::Spec,
+    ty: ast::ValType,
+    type_idx: i64,
+    bind_name: []u8,
+    is_param: bool,
+    const_vals: array::Array<i64>,
+    var heap: ValHeap,
+    data_depth: i64,
+) -> array::Array<i64> {
+    var dom = array::new<i64>(var r);
+    match ty {
+        Bool => {
+            dom.push(var r, 0);
+            dom.push(var r, 1);
+        },
+        Enum => {
+            var n: i64 = 1;
+            if spec.enums.at(type_idx) |e| {
+                n = e.variants.len();
+            }
+            var v: i64 = 0;
+            while v < n {
+                dom.push(var r, v);
+                v = v + 1;
+            }
+        },
+        Int => {
+            var lo: i64 = if is_param { 1 } else { 0 };
+            var hi = max_const_int(spec, const_vals);
+            if mem::len(bind_name) > 0 {
+                let bi = find_bind_idx(spec, bind_name);
+                if bi >= 0 {
+                    if spec.explore_binds.at(bi) |b| {
+                        lo = b.lo;
+                        hi = b.hi;
+                    }
+                }
+            }
+            var v = lo;
+            while v <= hi {
+                dom.push(var r, v);
+                v = v + 1;
+            }
+        },
+        MapInt => {
+            let mid = heap_map_empty(var r, var heap, 0);
+            dom.push(var r, mid);
+        },
+        SetInt => {
+            let sid = heap_set_empty(var r, var heap);
+            dom.push(var r, sid);
+        },
+        Data => {
+            if spec.datas.at(type_idx) |dd| {
+                var ci: i64 = 0;
+                while dd.ctors.at(ci) |ct| {
+                    if ct.fields.len() == 0 {
+                        let empty_f = array::new<i64>(var r);
+                        let id = heap_intern_data(var r, var heap, type_idx, ci, move empty_f);
+                        dom.push(var r, id);
+                    } else if data_depth > 0 {
+                        var fdoms = array::new<array::Array<i64>>(var r);
+                        var cur_f = array::new<i64>(var r);
+                        var possible = true;
+                        var fi: i64 = 0;
+                        while ct.fields.at(fi) |fd| {
+                            let fdom = enumerate_type_domain(
+                                var r,
+                                spec,
+                                fd.ty,
+                                fd.type_idx,
+                                fd.name.as_bytes(),
+                                is_param,
+                                const_vals,
+                                var heap,
+                                data_depth - 1,
+                            );
+                            if fdom.len() == 0 {
+                                possible = false;
+                            }
+                            fdoms.push(var r, move fdom);
+                            cur_f.push(var r, 0);
+                            fi = fi + 1;
+                        }
+                        if possible {
+                            enumerate_ctor_fields_rec(var r, spec, type_idx, ci, fdoms, 0, var cur_f, var heap, var dom);
+                        }
+                    }
+                    ci = ci + 1;
+                }
+            }
+        },
+    }
+    return move dom;
+}
+
+fn infer_slot_domain(
+    var r: mem::Region,
+    spec: ast::Spec,
+    var_idx: i64,
+    elem_idx: i64,
+    const_vals: array::Array<i64>,
+    var heap: ValHeap,
+    var eval_err: bool,
+) -> array::Array<i64> {
+    if spec.vars.at(var_idx) |vd| {
+        let is_arr = vd.array_len > 0;
+        var has_pinned = false;
+        var pinned = array::new<i64>(var r);
+        var i: i64 = 0;
+        while spec.init_exprs.get(i) |eid| {
+            var cur_vals = array::new<i64>(var r);
+            if find_init_eq_in_expr(var r, spec, eid, vd.name.as_bytes(), is_arr, elem_idx, "", 0, const_vals, var heap, var cur_vals, var eval_err) {
+                if !has_pinned {
+                    pinned = move cur_vals;
+                    has_pinned = true;
+                } else {
+                    var inter = array::new<i64>(var r);
+                    var pi: i64 = 0;
+                    while pinned.get(pi) |pv| {
+                        if array_contains_i64(cur_vals, pv) {
+                            inter.push(var r, pv);
+                        }
+                        pi = pi + 1;
+                    }
+                    pinned = move inter;
+                }
+            }
+            i = i + 1;
+        }
+        if has_pinned {
+            return move pinned;
+        }
+
+        return enumerate_type_domain(var r, spec, vd.ty, vd.enum_idx, vd.name.as_bytes(), false, const_vals, var heap, 1);
+    }
+    return array::new<i64>(var r);
+}
+
+fn enum_init_states_rec(
+    var r: mem::Region,
+    spec: ast::Spec,
+    const_vals: array::Array<i64>,
+    domains: array::Array<array::Array<i64>>,
+    slot_idx: i64,
+    total_slots: i64,
+    var cur: array::Array<i64>,
+    var heap: ValHeap,
+    var out_states: array::Array<array::Array<i64>>,
+    var init_truncated: bool,
+    var checked_after_cap: i64,
+    var eval_err: bool,
+) -> void {
+    if init_truncated or eval_err {
+        return;
+    }
+    if spec.explore_max_states <= 0 {
+        if slot_idx >= total_slots {
+            if eval_init_all(var r, spec, const_vals, cur, var heap, var eval_err) {
+                init_truncated = true;
+            }
+            return;
+        }
+    }
+    if out_states.len() >= spec.explore_max_states and spec.explore_max_states > 0 {
+        checked_after_cap = checked_after_cap + 1;
+        if checked_after_cap > 4096 {
+            init_truncated = true;
+            return;
+        }
+    }
+    if slot_idx >= total_slots {
+        if eval_init_all(var r, spec, const_vals, cur, var heap, var eval_err) {
+            if out_states.len() >= spec.explore_max_states {
+                init_truncated = true;
+                return;
+            }
+            let cp = copy_vals(var r, cur);
+            out_states.push(var r, move cp);
+        }
+        return;
+    }
+    if domains.at(slot_idx) |dom| {
+        var i: i64 = 0;
+        while dom.get(i) |v| {
+            if init_truncated or eval_err {
+                return;
+            }
+            if cur.at_mut(slot_idx) |var slot| {
+                slot = v;
+            }
+            enum_init_states_rec(
+                var r, spec, const_vals, domains, slot_idx + 1, total_slots,
+                var cur, var heap, var out_states, var init_truncated, var checked_after_cap, var eval_err,
+            );
+            i = i + 1;
+        }
+    }
+}
+
+fn enumerate_init_states_core(
+    var r: mem::Region,
+    spec: ast::Spec,
+    const_vals: array::Array<i64>,
+    var heap: ValHeap,
+    var init_truncated: bool,
+    var eval_err: bool,
+) -> array::Array<array::Array<i64>> {
+    let total_slots = ast::total_state_slots(spec);
+    var domains = array::new<array::Array<i64>>(var r);
+    var cur_init = array::new<i64>(var r);
+    var vi: i64 = 0;
+    while spec.vars.at(vi) |vd| {
+        let count = ast::var_slot_count(vd);
+        var k: i64 = 0;
+        while k < count {
+            let dom = infer_slot_domain(var r, spec, vi, k, const_vals, var heap, var eval_err);
+            var first_v: i64 = 0;
+            if dom.get(0) |fv| { first_v = fv; }
+            domains.push(var r, move dom);
+            cur_init.push(var r, first_v);
+            k = k + 1;
+        }
+        vi = vi + 1;
+    }
+    var init_states = array::new<array::Array<i64>>(var r);
+    var checked_after_cap: i64 = 0;
+    enum_init_states_rec(
+        var r, spec, const_vals, domains, 0, total_slots,
+        var cur_init, var heap, var init_states, var init_truncated, var checked_after_cap, var eval_err,
+    );
+    return move init_states;
+}
+
+/// Enumerates all concrete initial states satisfying init, interning composite values into heap.
+pub fn enumerate_init_states_in_heap(
+    var r: mem::Region,
+    spec: ast::Spec,
+    const_vals: array::Array<i64>,
+    var heap: ValHeap,
+) -> array::Array<array::Array<i64>> {
+    var init_truncated = false;
+    var eval_err = false;
+    return enumerate_init_states_core(var r, spec, const_vals, var heap, var init_truncated, var eval_err);
+}
+
+/// Enumerates all concrete initial states satisfying the spec's init block.
+pub fn enumerate_init_states(
+    var r: mem::Region,
+    spec: ast::Spec,
+    const_vals: array::Array<i64>,
+) -> array::Array<array::Array<i64>> {
+    var heap = new_val_heap(var r);
+    return enumerate_init_states_in_heap(var r, spec, const_vals, var heap);
+}
+
+fn exec_stmt_slice(
+    var r: mem::Region,
+    spec: ast::Spec,
+    stmt_ids: array::Array<i64>,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+    var post: array::Array<i64>,
+    var locals: array::Array<LocalVal>,
+    var heap: ValHeap,
+    var eval_err: bool,
+) -> bool {
+    var i: i64 = 0;
+    while stmt_ids.get(i) |sid| {
+        if !exec_stmt(var r, spec, sid, const_vals, pre, var post, var locals, var heap, var eval_err) or eval_err {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn exec_stmt_range(
+    var r: mem::Region,
+    spec: ast::Spec,
+    start: i64,
+    len: i64,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+    var post: array::Array<i64>,
+    var locals: array::Array<LocalVal>,
+    var heap: ValHeap,
+    var eval_err: bool,
+) -> bool {
+    var i: i64 = 0;
+    while i < len {
+        if spec.stmt_lists.get(start + i) |sid| {
+            if !exec_stmt(var r, spec, sid, const_vals, pre, var post, var locals, var heap, var eval_err) or eval_err {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn exec_stmt(
+    var r: mem::Region,
+    spec: ast::Spec,
+    sid: i64,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+    var post: array::Array<i64>,
+    var locals: array::Array<LocalVal>,
+    var heap: ValHeap,
+    var eval_err: bool,
+) -> bool {
+    if spec.stmts.at(sid) |st| {
+        match st.kind {
+            Require => {
+                let v = eval_expr_rec(var r, spec, st.expr_id, const_vals, pre, post, locals, var heap, 0, var eval_err);
+                return !eval_err and v != 0;
+            },
+            LetBind => {
+                let val = eval_expr_rec(var r, spec, st.expr_id, const_vals, pre, post, locals, var heap, 0, var eval_err);
+                if eval_err { return false; }
+                let lv = LocalVal { name: string::from_bytes(var r, st.target_var.as_bytes()), val: val };
+                locals.push(var r, move lv);
+                return true;
+            },
+            Assign => {
+                let val = eval_expr_rec(var r, spec, st.expr_id, const_vals, pre, post, locals, var heap, 0, var eval_err);
+                if eval_err { return false; }
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                if vi >= 0 {
+                    let off = ast::var_slot_offset(spec, vi);
+                    if post.at_mut(off) |var slot| {
+                        slot = val;
+                    }
+                }
+                return true;
+            },
+            AssignIndex => {
+                let idx = eval_expr_rec(var r, spec, st.index_expr, const_vals, pre, post, locals, var heap, 0, var eval_err);
+                let val = eval_expr_rec(var r, spec, st.expr_id, const_vals, pre, post, locals, var heap, 0, var eval_err);
+                if eval_err { return false; }
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                if vi >= 0 {
+                    if spec.vars.at(vi) |vd| {
+                        if idx < 0 or idx >= vd.array_len {
+                            return false;
+                        }
+                        let off = ast::var_slot_offset(spec, vi);
+                        if post.at_mut(off + idx) |var slot| {
+                            slot = val;
+                        }
+                    }
+                }
+                return true;
+            },
+            IfBranch => {
+                let cond = eval_expr_rec(var r, spec, st.expr_id, const_vals, pre, post, locals, var heap, 0, var eval_err);
+                if eval_err { return false; }
+                if cond != 0 {
+                    var sub_l = clone_locals(var r, locals);
+                    return exec_stmt_range(var r, spec, st.then_start, st.then_len, const_vals, pre, var post, var sub_l, var heap, var eval_err);
+                } else {
+                    var sub_l = clone_locals(var r, locals);
+                    return exec_stmt_range(var r, spec, st.else_start, st.else_len, const_vals, pre, var post, var sub_l, var heap, var eval_err);
+                }
+            },
+        }
+    }
+    return true;
+}
+
+/// One enabled concrete transition produced by executing an action with arguments.
+pub struct StepCandidate {
+    pub action_name: string::String,
+    pub param_vals: array::Array<i64>,
+    pub label: string::String,
+    pub post: array::Array<i64>,
+}
+
+fn collect_param_steps_rec(
+    var r: mem::Region,
+    spec: ast::Spec,
+    act: ast::ActionDecl,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+    param_domains: array::Array<array::Array<i64>>,
+    pidx: i64,
+    var param_vals: array::Array<i64>,
+    var heap: ValHeap,
+    var out: array::Array<StepCandidate>,
+    var eval_err: bool,
+) -> void {
+    if eval_err {
+        return;
+    }
+    if pidx >= act.params.len() {
+        var post = copy_vals(var r, pre);
+        var locals = array::new<LocalVal>(var r);
+        var k: i64 = 0;
+        while act.params.at(k) |pm| {
+            var pv: i64 = 0;
+            if param_vals.get(k) |v| { pv = v; }
+            let lv = LocalVal { name: string::from_bytes(var r, pm.name.as_bytes()), val: pv };
+            locals.push(var r, move lv);
+            k = k + 1;
+        }
+        if exec_stmt_slice(var r, spec, act.stmt_ids, const_vals, pre, var post, var locals, var heap, var eval_err) and !eval_err {
+            let label = format_action_label_with_heap(var r, spec, heap, act, param_vals);
+            let cand = StepCandidate {
+                action_name: string::from_bytes(var r, act.name.as_bytes()),
+                param_vals: copy_vals(var r, param_vals),
+                label: move label,
+                post: move post,
+            };
+            out.push(var r, move cand);
+        }
+        return;
+    }
+    if param_domains.at(pidx) |dom| {
+        var i: i64 = 0;
+        while dom.get(i) |v| {
+            if eval_err {
+                return;
+            }
+            if param_vals.at_mut(pidx) |var slot| {
+                slot = v;
+            }
+            collect_param_steps_rec(var r, spec, act, const_vals, pre, param_domains, pidx + 1, var param_vals, var heap, var out, var eval_err);
+            i = i + 1;
+        }
+    }
+}
+
+fn collect_action_steps_core(
+    var r: mem::Region,
+    spec: ast::Spec,
+    act: ast::ActionDecl,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+    var heap: ValHeap,
+    var eval_err: bool,
+) -> array::Array<StepCandidate> {
+    var steps = array::new<StepCandidate>(var r);
+    var pvals = array::new<i64>(var r);
+    var pdoms = array::new<array::Array<i64>>(var r);
+    var pi: i64 = 0;
+    while act.params.at(pi) |pm| {
+        let dom = enumerate_type_domain(var r, spec, pm.ty, pm.enum_idx, pm.name.as_bytes(), true, const_vals, var heap, 1);
+        pdoms.push(var r, move dom);
+        pvals.push(var r, 0);
+        pi = pi + 1;
+    }
+    collect_param_steps_rec(var r, spec, act, const_vals, pre, pdoms, 0, var pvals, var heap, var steps, var eval_err);
+    return move steps;
+}
+
+/// Collects all enabled transitions for a single action using a shared ValHeap.
+pub fn collect_action_steps_in_heap(
+    var r: mem::Region,
+    spec: ast::Spec,
+    act: ast::ActionDecl,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+    var heap: ValHeap,
+) -> array::Array<StepCandidate> {
+    var eval_err = false;
+    return collect_action_steps_core(var r, spec, act, const_vals, pre, var heap, var eval_err);
+}
+
+/// Collects all enabled transitions for a single action from concrete state pre.
+pub fn collect_action_steps(
+    var r: mem::Region,
+    spec: ast::Spec,
+    act: ast::ActionDecl,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+) -> array::Array<StepCandidate> {
+    var heap = new_val_heap(var r);
+    return collect_action_steps_in_heap(var r, spec, act, const_vals, pre, var heap);
+}
+
+fn build_trace(var r: mem::Region, nodes: array::Array<StateNode>, target_id: i64) -> array::Array<TraceStep> {
+    var rev = array::new<i64>(var r);
+    var cur = target_id;
+    while cur >= 0 {
+        rev.push(var r, cur);
+        if nodes.at(cur) |nd| {
+            cur = nd.parent_id;
+        } else {
+            cur = -1;
+        }
+    }
+    var trace = array::new<TraceStep>(var r);
+    var i = rev.len() - 1;
+    while i >= 0 {
+        if rev.get(i) |nid| {
+            if nodes.at(nid) |nd| {
+                let ts = TraceStep {
+                    action_label: string::from_bytes(var r, nd.action_label.as_bytes()),
+                    vals: copy_vals(var r, nd.vals),
+                };
+                trace.push(var r, move ts);
+            }
+        }
+        i = i - 1;
+    }
+    return move trace;
+}
+
+struct AdjGraph {
+    n: i64,
+    edge_head: array::Array<i64>,
+    edge_next: array::Array<i64>,
+    edge_to: array::Array<i64>,
+    edge_action: array::Array<i64>,
+    edge_label: array::Array<string::String>,
+}
+
+fn new_adj_graph(var r: mem::Region, n: i64) -> AdjGraph {
+    var head = array::new<i64>(var r);
+    var i: i64 = 0;
+    while i < n {
+        head.push(var r, -1);
+        i = i + 1;
+    }
+    return AdjGraph {
+        n: n,
+        edge_head: move head,
+        edge_next: array::new<i64>(var r),
+        edge_to: array::new<i64>(var r),
+        edge_action: array::new<i64>(var r),
+        edge_label: array::new<string::String>(var r),
+    };
+}
+
+fn adj_add_edge(var r: mem::Region, var g: AdjGraph, u: i64, v: i64, action_idx: i64, label: []u8) -> void {
+    let eid = g.edge_to.len();
+    var prev_head: i64 = -1;
+    if g.edge_head.get(u) |h| { prev_head = h; }
+    g.edge_next.push(var r, prev_head);
+    g.edge_to.push(var r, v);
+    g.edge_action.push(var r, action_idx);
+    let ls = string::from_bytes(var r, label);
+    g.edge_label.push(var r, move ls);
+    if g.edge_head.at_mut(u) |var slot| {
+        slot = eid;
+    }
+}
+
+fn vals_equal(a: array::Array<i64>, b: array::Array<i64>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i: i64 = 0;
+    while a.get(i) |av| {
+        var bv: i64 = 0;
+        if b.get(i) |v| { bv = v; }
+        if av != bv {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn fair_inst_key(var r: mem::Region, action_idx: i64, param_vals: array::Array<i64>) -> string::String {
+    var out = string::new(var r);
+    fmt::append_i64(var r, var out, action_idx);
+    out.append_byte(var r, 58);
+    var i: i64 = 0;
+    while param_vals.get(i) |pv| {
+        if i > 0 {
+            out.append_byte(var r, 44);
+        }
+        fmt::append_i64(var r, var out, pv);
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn append_scc_shortest_path(
+    var r: mem::Region,
+    g: AdjGraph,
+    scc_mark: array::Array<i64>,
+    scc_id: i64,
+    from_u: i64,
+    to_v: i64,
+    var walk_nodes: array::Array<i64>,
+    var walk_labels: array::Array<string::String>,
+    var walk_actions: array::Array<i64>,
+) -> void {
+    if from_u == to_v {
+        return;
+    }
+    var parent = array::new<i64>(var r);
+    var pedge = array::new<i64>(var r);
+    var vis = array::new<i64>(var r);
+    var i: i64 = 0;
+    while i < g.n {
+        parent.push(var r, -1);
+        pedge.push(var r, -1);
+        vis.push(var r, 0);
+        i = i + 1;
+    }
+    if vis.at_mut(from_u) |var slot| { slot = 1; }
+    var q = array::new<i64>(var r);
+    q.push(var r, from_u);
+    var qh: i64 = 0;
+    var found = false;
+    while qh < q.len() and !found {
+        var u: i64 = -1;
+        if q.get(qh) |uv| { u = uv; }
+        qh = qh + 1;
+        var e: i64 = -1;
+        if g.edge_head.get(u) |h| { e = h; }
+        while e >= 0 and !found {
+            var v: i64 = -1;
+            if g.edge_to.get(e) |tv| { v = tv; }
+            var vm: i64 = -1;
+            if scc_mark.get(v) |mv| { vm = mv; }
+            var sv: i64 = 0;
+            if vis.get(v) |vv| { sv = vv; }
+            if vm == scc_id and sv == 0 {
+                if vis.at_mut(v) |var slot| { slot = 1; }
+                if parent.at_mut(v) |var slot| { slot = u; }
+                if pedge.at_mut(v) |var slot| { slot = e; }
+                if v == to_v {
+                    found = true;
+                } else {
+                    q.push(var r, v);
+                }
+            }
+            if g.edge_next.get(e) |nx| { e = nx; } else { e = -1; }
+        }
+    }
+    if !found {
+        return;
+    }
+    var rev_n = array::new<i64>(var r);
+    var rev_e = array::new<i64>(var r);
+    var cur = to_v;
+    while cur != from_u and cur >= 0 {
+        rev_n.push(var r, cur);
+        var pe: i64 = -1;
+        if pedge.get(cur) |ev| { pe = ev; }
+        rev_e.push(var r, pe);
+        if parent.get(cur) |pr| { cur = pr; } else { cur = -1; }
+    }
+    var k = rev_n.len() - 1;
+    while k >= 0 {
+        if rev_n.get(k) |nd| { walk_nodes.push(var r, nd); }
+        var pe: i64 = -1;
+        if rev_e.get(k) |ev| { pe = ev; }
+        var act_id: i64 = -1;
+        if g.edge_action.get(pe) |av| { act_id = av; }
+        walk_actions.push(var r, act_id);
+        if g.edge_label.at(pe) |lbl| {
+            let ls = string::from_bytes(var r, lbl.as_bytes());
+            walk_labels.push(var r, move ls);
+        } else {
+            let es = string::new(var r);
+            walk_labels.push(var r, move es);
+        }
+        k = k - 1;
+    }
+}
+
+fn build_liveness_lasso_trace(
+    var r: mem::Region,
+    lv: ast::LivenessDecl,
+    nodes: array::Array<StateNode>,
+    p_parent: array::Array<i64>,
+    p_label: array::Array<string::String>,
+    anchor_u: i64,
+    cyc_nodes: array::Array<i64>,
+    cyc_labels: array::Array<string::String>,
+    var out_loop_start: i64,
+) -> array::Array<TraceStep> {
+    var tr = array::new<TraceStep>(var r);
+    if lv.kind == ast::LivenessKind::AlwaysEventually {
+        tr = build_trace(var r, nodes, anchor_u);
+    } else {
+        var rev_seg_n = array::new<i64>(var r);
+        var rev_seg_l = array::new<string::String>(var r);
+        var cur = anchor_u;
+        while cur >= 0 {
+            var pp: i64 = -1;
+            if p_parent.get(cur) |pv| { pp = pv; }
+            if pp < 0 {
+                tr = build_trace(var r, nodes, cur);
+                cur = -1;
+            } else {
+                rev_seg_n.push(var r, cur);
+                if p_label.at(cur) |pl| {
+                    let ls = string::from_bytes(var r, pl.as_bytes());
+                    rev_seg_l.push(var r, move ls);
+                }
+                cur = pp;
+            }
+        }
+        var sk = rev_seg_n.len() - 1;
+        while sk >= 0 {
+            if rev_seg_n.get(sk) |sn| {
+                if nodes.at(sn) |nd| {
+                    var lbl_s = string::new(var r);
+                    if rev_seg_l.at(sk) |rl| { lbl_s.append_bytes(var r, rl.as_bytes()); }
+                    let ts = TraceStep { action_label: move lbl_s, vals: copy_vals(var r, nd.vals) };
+                    tr.push(var r, move ts);
+                }
+            }
+            sk = sk - 1;
+        }
+    }
+    out_loop_start = tr.len() - 1;
+    var ci: i64 = 0;
+    while cyc_nodes.get(ci) |cn| {
+        if nodes.at(cn) |nd| {
+            var lbl_s = string::new(var r);
+            if cyc_labels.at(ci) |cl| { lbl_s.append_bytes(var r, cl.as_bytes()); }
+            let ts = TraceStep { action_label: move lbl_s, vals: copy_vals(var r, nd.vals) };
+            tr.push(var r, move ts);
+        }
+        ci = ci + 1;
+    }
+    return move tr;
+}
+
+fn find_fair_bad_lasso(
+    var r: mem::Region,
+    g: AdjGraph,
+    nodes: array::Array<StateNode>,
+    reachable: array::Array<i64>,
+    fair_actions: array::Array<i64>,
+    node_fair_en: array::Array<i64>,
+    var out_anchor: i64,
+    var out_cyc_nodes: array::Array<i64>,
+    var out_cyc_labels: array::Array<string::String>,
+) -> bool {
+    let n = g.n;
+    let num_fair = fair_actions.len();
+    var dfn = array::new<i64>(var r);
+    var low = array::new<i64>(var r);
+    var on_stack = array::new<i64>(var r);
+    var scc_mark = array::new<i64>(var r);
+    var i: i64 = 0;
+    while i < n {
+        dfn.push(var r, -1);
+        low.push(var r, -1);
+        on_stack.push(var r, 0);
+        scc_mark.push(var r, -1);
+        i = i + 1;
+    }
+
+    var tarjan_stack = array::new<i64>(var r);
+    var dfs_u = array::new<i64>(var r);
+    var dfs_e = array::new<i64>(var r);
+    var dfs_child = array::new<i64>(var r);
+    var timer: i64 = 0;
+    var next_scc_id: i64 = 0;
+
+    var start: i64 = 0;
+    while start < n {
+        var r_start: i64 = 0;
+        if reachable.get(start) |rv| { r_start = rv; }
+        var d_start: i64 = -1;
+        if dfn.get(start) |dv| { d_start = dv; }
+        if r_start != 0 and d_start < 0 {
+            if dfn.at_mut(start) |var slot| { slot = timer; }
+            if low.at_mut(start) |var slot| { slot = timer; }
+            timer = timer + 1;
+            if on_stack.at_mut(start) |var slot| { slot = 1; }
+            tarjan_stack.push(var r, start);
+            var h0: i64 = -1;
+            if g.edge_head.get(start) |hv| { h0 = hv; }
+            dfs_u.push(var r, start);
+            dfs_e.push(var r, h0);
+            dfs_child.push(var r, -1);
+
+            while dfs_u.len() > 0 {
+                let top = dfs_u.len() - 1;
+                var u: i64 = -1;
+                var e: i64 = -1;
+                var child: i64 = -1;
+                if dfs_u.get(top) |uv| { u = uv; }
+                if dfs_e.get(top) |ev| { e = ev; }
+                if dfs_child.get(top) |cv| { child = cv; }
+
+                if child >= 0 {
+                    var l_child: i64 = 0;
+                    var l_u: i64 = 0;
+                    if low.get(child) |lv| { l_child = lv; }
+                    if low.get(u) |lv| { l_u = lv; }
+                    if l_child < l_u {
+                        if low.at_mut(u) |var slot| { slot = l_child; }
+                    }
+                    if dfs_child.at_mut(top) |var slot| { slot = -1; }
+                }
+
+                if e >= 0 {
+                    var nx_e: i64 = -1;
+                    if g.edge_next.get(e) |nx| { nx_e = nx; }
+                    if dfs_e.at_mut(top) |var slot| { slot = nx_e; }
+
+                    var v: i64 = -1;
+                    if g.edge_to.get(e) |tv| { v = tv; }
+                    var r_v: i64 = 0;
+                    if reachable.get(v) |rv| { r_v = rv; }
+                    if r_v != 0 {
+                        var d_v: i64 = -1;
+                        if dfn.get(v) |dv| { d_v = dv; }
+                        if d_v < 0 {
+                            if dfs_child.at_mut(top) |var slot| { slot = v; }
+                            if dfn.at_mut(v) |var slot| { slot = timer; }
+                            if low.at_mut(v) |var slot| { slot = timer; }
+                            timer = timer + 1;
+                            if on_stack.at_mut(v) |var slot| { slot = 1; }
+                            tarjan_stack.push(var r, v);
+                            var hv: i64 = -1;
+                            if g.edge_head.get(v) |h| { hv = h; }
+                            dfs_u.push(var r, v);
+                            dfs_e.push(var r, hv);
+                            dfs_child.push(var r, -1);
+                        } else {
+                            var os_v: i64 = 0;
+                            if on_stack.get(v) |ov| { os_v = ov; }
+                            if os_v != 0 {
+                                var l_u: i64 = 0;
+                                if low.get(u) |lv| { l_u = lv; }
+                                if d_v < l_u {
+                                    if low.at_mut(u) |var slot| { slot = d_v; }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let _ = dfs_u.pop();
+                    let _ = dfs_e.pop();
+                    let _ = dfs_child.pop();
+
+                    var d_u: i64 = -1;
+                    var l_u: i64 = -2;
+                    if dfn.get(u) |dv| { d_u = dv; }
+                    if low.get(u) |lv| { l_u = lv; }
+                    if d_u == l_u {
+                        let scc_id = next_scc_id;
+                        next_scc_id = next_scc_id + 1;
+                        var scc_nodes = array::new<i64>(var r);
+                        var popping = true;
+                        while popping and tarjan_stack.len() > 0 {
+                            var w: i64 = -1;
+                            if tarjan_stack.pop() |wv| { w = wv; }
+                            if on_stack.at_mut(w) |var slot| { slot = 0; }
+                            if scc_mark.at_mut(w) |var slot| { slot = scc_id; }
+                            scc_nodes.push(var r, w);
+                            if w == u {
+                                popping = false;
+                            }
+                        }
+
+                        var has_internal_edge = false;
+                        var first_internal_e: i64 = -1;
+                        var anchor: i64 = -1;
+                        var best_depth: i64 = 1000000000000;
+                        var si: i64 = 0;
+                        while scc_nodes.get(si) |x| {
+                            if nodes.at(x) |nd| {
+                                if nd.depth < best_depth or (nd.depth == best_depth and (anchor < 0 or x < anchor)) {
+                                    best_depth = nd.depth;
+                                    anchor = x;
+                                }
+                            }
+                            var ex: i64 = -1;
+                            if g.edge_head.get(x) |h| { ex = h; }
+                            while ex >= 0 {
+                                var y: i64 = -1;
+                                if g.edge_to.get(ex) |tv| { y = tv; }
+                                var ym: i64 = -1;
+                                if scc_mark.get(y) |mv| { ym = mv; }
+                                if ym == scc_id {
+                                    has_internal_edge = true;
+                                    if first_internal_e < 0 {
+                                        first_internal_e = ex;
+                                    }
+                                }
+                                if g.edge_next.get(ex) |nx| { ex = nx; } else { ex = -1; }
+                            }
+                            si = si + 1;
+                        }
+
+                        if has_internal_edge and anchor >= 0 {
+                            var fair_ok = true;
+                            var fi: i64 = 0;
+                            while fi < num_fair and fair_ok {
+                                var fa: i64 = -1;
+                                if fair_actions.get(fi) |av| { fa = av; }
+                                var disabled_somewhere = false;
+                                var taken_inside = false;
+                                si = 0;
+                                while scc_nodes.get(si) |x| {
+                                    var en_v: i64 = 0;
+                                    if node_fair_en.get(x * num_fair + fi) |ev| { en_v = ev; }
+                                    if en_v == 0 {
+                                        disabled_somewhere = true;
+                                    }
+                                    if !disabled_somewhere and !taken_inside {
+                                        var ex: i64 = -1;
+                                        if g.edge_head.get(x) |h| { ex = h; }
+                                        while ex >= 0 {
+                                            var y: i64 = -1;
+                                            if g.edge_to.get(ex) |tv| { y = tv; }
+                                            var ym: i64 = -1;
+                                            if scc_mark.get(y) |mv| { ym = mv; }
+                                            var ea: i64 = -1;
+                                            if g.edge_action.get(ex) |av| { ea = av; }
+                                            if ym == scc_id and ea == fa {
+                                                taken_inside = true;
+                                            }
+                                            if g.edge_next.get(ex) |nx| { ex = nx; } else { ex = -1; }
+                                        }
+                                    }
+                                    si = si + 1;
+                                }
+                                if !disabled_somewhere and !taken_inside {
+                                    fair_ok = false;
+                                }
+                                fi = fi + 1;
+                            }
+
+                            if fair_ok {
+                                var walk_actions = array::new<i64>(var r);
+                                var cur = anchor;
+                                fi = 0;
+                                while fi < num_fair {
+                                    var fa: i64 = -1;
+                                    if fair_actions.get(fi) |av| { fa = av; }
+                                    var satisfied = false;
+                                    var anchor_en: i64 = 1;
+                                    if node_fair_en.get(anchor * num_fair + fi) |ev| { anchor_en = ev; }
+                                    if anchor_en == 0 {
+                                        satisfied = true;
+                                    }
+                                    var wi: i64 = 0;
+                                    while out_cyc_nodes.get(wi) |wn| {
+                                        if !satisfied {
+                                            var wn_en: i64 = 1;
+                                            if node_fair_en.get(wn * num_fair + fi) |ev| { wn_en = ev; }
+                                            if wn_en == 0 {
+                                                satisfied = true;
+                                            }
+                                        }
+                                        wi = wi + 1;
+                                    }
+                                    wi = 0;
+                                    while walk_actions.get(wi) |wa| {
+                                        if !satisfied and wa == fa {
+                                            satisfied = true;
+                                        }
+                                        wi = wi + 1;
+                                    }
+
+                                    if !satisfied {
+                                        var dis_node: i64 = -1;
+                                        si = 0;
+                                        while scc_nodes.get(si) |x| {
+                                            if dis_node < 0 {
+                                                var en_v: i64 = 1;
+                                                if node_fair_en.get(x * num_fair + fi) |ev| { en_v = ev; }
+                                                if en_v == 0 {
+                                                    dis_node = x;
+                                                }
+                                            }
+                                            si = si + 1;
+                                        }
+                                        if dis_node >= 0 {
+                                            append_scc_shortest_path(
+                                                var r, g, scc_mark, scc_id, cur, dis_node,
+                                                var out_cyc_nodes, var out_cyc_labels, var walk_actions,
+                                            );
+                                            cur = dis_node;
+                                        } else {
+                                            var src_x: i64 = -1;
+                                            var take_e: i64 = -1;
+                                            si = 0;
+                                            while scc_nodes.get(si) |x| {
+                                                if take_e < 0 {
+                                                    var ex: i64 = -1;
+                                                    if g.edge_head.get(x) |h| { ex = h; }
+                                                    while ex >= 0 and take_e < 0 {
+                                                        var y: i64 = -1;
+                                                        if g.edge_to.get(ex) |tv| { y = tv; }
+                                                        var ym: i64 = -1;
+                                                        if scc_mark.get(y) |mv| { ym = mv; }
+                                                        var ea: i64 = -1;
+                                                        if g.edge_action.get(ex) |av| { ea = av; }
+                                                        if ym == scc_id and ea == fa {
+                                                            src_x = x;
+                                                            take_e = ex;
+                                                        }
+                                                        if g.edge_next.get(ex) |nx| { ex = nx; } else { ex = -1; }
+                                                    }
+                                                }
+                                                si = si + 1;
+                                            }
+                                            if take_e >= 0 {
+                                                append_scc_shortest_path(
+                                                    var r, g, scc_mark, scc_id, cur, src_x,
+                                                    var out_cyc_nodes, var out_cyc_labels, var walk_actions,
+                                                );
+                                                var dst_y = src_x;
+                                                if g.edge_to.get(take_e) |tv| { dst_y = tv; }
+                                                out_cyc_nodes.push(var r, dst_y);
+                                                walk_actions.push(var r, fa);
+                                                if g.edge_label.at(take_e) |lbl| {
+                                                    let ls = string::from_bytes(var r, lbl.as_bytes());
+                                                    out_cyc_labels.push(var r, move ls);
+                                                } else {
+                                                    let es = string::new(var r);
+                                                    out_cyc_labels.push(var r, move es);
+                                                }
+                                                cur = dst_y;
+                                            }
+                                        }
+                                    }
+                                    fi = fi + 1;
+                                }
+
+                                if out_cyc_nodes.len() == 0 {
+                                    var e_step: i64 = -1;
+                                    var ex: i64 = -1;
+                                    if g.edge_head.get(anchor) |h| { ex = h; }
+                                    while ex >= 0 and e_step < 0 {
+                                        var y: i64 = -1;
+                                        if g.edge_to.get(ex) |tv| { y = tv; }
+                                        var ym: i64 = -1;
+                                        if scc_mark.get(y) |mv| { ym = mv; }
+                                        if ym == scc_id {
+                                            e_step = ex;
+                                        }
+                                        if g.edge_next.get(ex) |nx| { ex = nx; } else { ex = -1; }
+                                    }
+                                    if e_step >= 0 {
+                                        var dst_y = anchor;
+                                        if g.edge_to.get(e_step) |tv| { dst_y = tv; }
+                                        var act_id: i64 = -1;
+                                        if g.edge_action.get(e_step) |av| { act_id = av; }
+                                        out_cyc_nodes.push(var r, dst_y);
+                                        walk_actions.push(var r, act_id);
+                                        if g.edge_label.at(e_step) |lbl| {
+                                            let ls = string::from_bytes(var r, lbl.as_bytes());
+                                            out_cyc_labels.push(var r, move ls);
+                                        } else {
+                                            let es = string::new(var r);
+                                            out_cyc_labels.push(var r, move es);
+                                        }
+                                        cur = dst_y;
+                                    }
+                                }
+
+                                if cur != anchor {
+                                    append_scc_shortest_path(
+                                        var r, g, scc_mark, scc_id, cur, anchor,
+                                        var out_cyc_nodes, var out_cyc_labels, var walk_actions,
+                                    );
+                                }
+                                out_anchor = anchor;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        start = start + 1;
+    }
+    return false;
+}
+
+fn check_single_liveness(
+    var r: mem::Region,
+    spec: ast::Spec,
+    const_vals: array::Array<i64>,
+    nodes: array::Array<StateNode>,
+    g: AdjGraph,
+    has_any_enabled_step: array::Array<bool>,
+    fair_actions: array::Array<i64>,
+    node_fair_en: array::Array<i64>,
+    truncated: bool,
+    lv: ast::LivenessDecl,
+    var heap: ValHeap,
+    var eval_err: bool,
+) -> LivenessResult {
+    let n = g.n;
+    let empty_locals = array::new<LocalVal>(var r);
+
+    if lv.kind == ast::LivenessKind::NoDeadlock {
+        var u: i64 = 0;
+        while u < n {
+            var has_step = false;
+            if has_any_enabled_step.get(u) |hs| { has_step = hs; }
+            if !has_step {
+                let tr = build_trace(var r, nodes, u);
+                return LivenessResult {
+                    name: string::from_bytes(var r, lv.name.as_bytes()),
+                    passed: false,
+                    incomplete: false,
+                    is_deadlock: true,
+                    loop_start: -1,
+                    trace: move tr,
+                    reason: string::from_bytes(var r, "deadlock"),
+                };
+            }
+            u = u + 1;
+        }
+        if truncated {
+            return LivenessResult {
+                name: string::from_bytes(var r, lv.name.as_bytes()),
+                passed: false,
+                incomplete: true,
+                is_deadlock: false,
+                loop_start: -1,
+                trace: array::new<TraceStep>(var r),
+                reason: string::from_bytes(var r, "incomplete: state space truncated"),
+            };
+        }
+        return LivenessResult {
+            name: string::from_bytes(var r, lv.name.as_bytes()),
+            passed: true,
+            incomplete: false,
+            is_deadlock: false,
+            loop_start: -1,
+            trace: array::new<TraceStep>(var r),
+            reason: string::new(var r),
+        };
+    }
+
+    var allowed = array::new<i64>(var r);
+    var p_nodes = array::new<i64>(var r);
+    var u: i64 = 0;
+    while u < n {
+        var vals = array::new<i64>(var r);
+        if nodes.at(u) |nd| { vals = copy_vals(var r, nd.vals); }
+        if lv.kind == ast::LivenessKind::AlwaysEventually {
+            let holds_p = eval_expr_rec(var r, spec, lv.cond_a, const_vals, vals, vals, empty_locals, var heap, 0, var eval_err) != 0;
+            allowed.push(var r, if holds_p { 0 } else { 1 });
+        } else {
+            let holds_q = eval_expr_rec(var r, spec, lv.cond_b, const_vals, vals, vals, empty_locals, var heap, 0, var eval_err) != 0;
+            allowed.push(var r, if holds_q { 0 } else { 1 });
+            if !holds_q {
+                let holds_p = eval_expr_rec(var r, spec, lv.cond_a, const_vals, vals, vals, empty_locals, var heap, 0, var eval_err) != 0;
+                if holds_p {
+                    p_nodes.push(var r, u);
+                }
+            }
+        }
+        u = u + 1;
+    }
+
+    if eval_err {
+        return LivenessResult {
+            name: string::from_bytes(var r, lv.name.as_bytes()),
+            passed: false,
+            incomplete: true,
+            is_deadlock: false,
+            loop_start: -1,
+            trace: array::new<TraceStep>(var r),
+            reason: string::from_bytes(var r, "evaluation error"),
+        };
+    }
+
+    var reachable = array::new<i64>(var r);
+    var p_parent = array::new<i64>(var r);
+    var p_label = array::new<string::String>(var r);
+    u = 0;
+    while u < n {
+        reachable.push(var r, 0);
+        p_parent.push(var r, -1);
+        let es = string::new(var r);
+        p_label.push(var r, move es);
+        u = u + 1;
+    }
+
+    var rq = array::new<i64>(var r);
+    if lv.kind == ast::LivenessKind::AlwaysEventually {
+        u = 0;
+        while u < n {
+            var ok_u: i64 = 0;
+            if allowed.get(u) |av| { ok_u = av; }
+            if ok_u != 0 {
+                if reachable.at_mut(u) |var slot| { slot = 1; }
+                rq.push(var r, u);
+            }
+            u = u + 1;
+        }
+    } else {
+        var pi: i64 = 0;
+        while p_nodes.get(pi) |pu| {
+            if reachable.at_mut(pu) |var slot| { slot = 1; }
+            rq.push(var r, pu);
+            pi = pi + 1;
+        }
+        var qh: i64 = 0;
+        while qh < rq.len() {
+            var cur: i64 = -1;
+            if rq.get(qh) |cv| { cur = cv; }
+            qh = qh + 1;
+            var e: i64 = -1;
+            if g.edge_head.get(cur) |hv| { e = hv; }
+            while e >= 0 {
+                var nxt: i64 = -1;
+                if g.edge_to.get(e) |tv| { nxt = tv; }
+                var ok_n: i64 = 0;
+                if allowed.get(nxt) |av| { ok_n = av; }
+                var r_n: i64 = 0;
+                if reachable.get(nxt) |rv| { r_n = rv; }
+                if ok_n != 0 and r_n == 0 {
+                    if reachable.at_mut(nxt) |var slot| { slot = 1; }
+                    if p_parent.at_mut(nxt) |var slot| { slot = cur; }
+                    if g.edge_label.at(e) |lbl| {
+                        if p_label.at_mut(nxt) |var slot| { slot = string::from_bytes(var r, lbl.as_bytes()); }
+                    }
+                    rq.push(var r, nxt);
+                }
+                if g.edge_next.get(e) |nx| { e = nx; } else { e = -1; }
+            }
+        }
+    }
+
+    u = 0;
+    while u < n {
+        var r_u: i64 = 0;
+        if reachable.get(u) |rv| { r_u = rv; }
+        if r_u != 0 {
+            var has_step = false;
+            if has_any_enabled_step.get(u) |hs| { has_step = hs; }
+            if !has_step {
+                var dead_tr = array::new<TraceStep>(var r);
+                var dead_loop: i64 = -1;
+                let empty_cn = array::new<i64>(var r);
+                let empty_cl = array::new<string::String>(var r);
+                dead_tr = build_liveness_lasso_trace(var r, lv, nodes, p_parent, p_label, u, empty_cn, empty_cl, var dead_loop);
+                return LivenessResult {
+                    name: string::from_bytes(var r, lv.name.as_bytes()),
+                    passed: false,
+                    incomplete: false,
+                    is_deadlock: true,
+                    loop_start: -1,
+                    trace: move dead_tr,
+                    reason: string::from_bytes(var r, "deadlock"),
+                };
+            }
+        }
+        u = u + 1;
+    }
+
+    var fair_anchor: i64 = -1;
+    var fair_cyc_nodes = array::new<i64>(var r);
+    var fair_cyc_labels = array::new<string::String>(var r);
+    if find_fair_bad_lasso(
+        var r, g, nodes, reachable, fair_actions, node_fair_en,
+        var fair_anchor, var fair_cyc_nodes, var fair_cyc_labels,
+    ) {
+        var loop_start: i64 = -1;
+        let tr = build_liveness_lasso_trace(
+            var r, lv, nodes, p_parent, p_label, fair_anchor, fair_cyc_nodes, fair_cyc_labels, var loop_start,
+        );
+        return LivenessResult {
+            name: string::from_bytes(var r, lv.name.as_bytes()),
+            passed: false,
+            incomplete: false,
+            is_deadlock: false,
+            loop_start: loop_start,
+            trace: move tr,
+            reason: string::from_bytes(var r, "lasso counterexample"),
+        };
+    }
+
+    if truncated {
+        return LivenessResult {
+            name: string::from_bytes(var r, lv.name.as_bytes()),
+            passed: false,
+            incomplete: true,
+            is_deadlock: false,
+            loop_start: -1,
+            trace: array::new<TraceStep>(var r),
+            reason: string::from_bytes(var r, "incomplete: state space truncated"),
+        };
+    }
+
+    return LivenessResult {
+        name: string::from_bytes(var r, lv.name.as_bytes()),
+        passed: true,
+        incomplete: false,
+        is_deadlock: false,
+        loop_start: -1,
+        trace: array::new<TraceStep>(var r),
+        reason: string::new(var r),
+    };
+}
+
+fn run_bfs_core(
+    var r: mem::Region,
+    spec: ast::Spec,
+    override_idx: i64,
+    mutant_idx: i64,
+    record_edges: bool,
+    stop_on_fail_inv: []u8,
+) -> ExploreReport {
+    var heap = new_val_heap(var r);
+    let const_vals = resolve_consts_in_heap(var r, spec, var heap);
+    var init_truncated = false;
+    var eval_err = false;
+    let init_states = enumerate_init_states_core(var r, spec, const_vals, var heap, var init_truncated, var eval_err);
+    let empty_locals = array::new<LocalVal>(var r);
+
+    var action_is_fair = array::new<bool>(var r);
+    var fai: i64 = 0;
+    while spec.actions.at(fai) |act| {
+        var is_fair = act.is_fair;
+        if fai == override_idx and mutant_idx >= 0 {
+            if spec.mutants.at(mutant_idx) |mut_decl| {
+                is_fair = mut_decl.override_action.is_fair;
+            }
+        }
+        action_is_fair.push(var r, is_fair);
+        fai = fai + 1;
+    }
+
+    var fair_inst_map = map::new<[]u8, i64>(var r);
+    var fair_inst_keys = array::new<string::String>(var r);
+    var num_fair_inst: i64 = 0;
+    var node_en_lists = array::new<array::Array<i64>>(var r);
+    var has_any_enabled_step = array::new<bool>(var r);
+
+    var nodes = array::new<StateNode>(var r);
+    var edges = array::new<StateEdge>(var r);
+    var state_keys = array::new<string::String>(var r);
+    var seen = map::new<[]u8, i64>(var r);
+    var queue = array::new<i64>(var r);
+
+    var all_from = array::new<i64>(var r);
+    var all_to = array::new<i64>(var r);
+    var all_act = array::new<i64>(var r);
+    var all_lbl = array::new<string::String>(var r);
+
+    var inv_results = array::new<InvExploreResult>(var r);
+    var ii: i64 = 0;
+    while spec.invariants.at(ii) |inv| {
+        let ir = InvExploreResult {
+            name: string::from_bytes(var r, inv.name.as_bytes()),
+            passed: true,
+            trace: array::new<TraceStep>(var r),
+            violated_action: string::new(var r),
+            violated_post: array::new<i64>(var r),
+        };
+        inv_results.push(var r, move ir);
+        ii = ii + 1;
+    }
+
+    var reach_results = array::new<ReachResult>(var r);
+    var ri: i64 = 0;
+    while spec.reaches.at(ri) |rc| {
+        let rr = ReachResult {
+            name: string::from_bytes(var r, rc.name.as_bytes()),
+            reached: false,
+            depth: -1,
+            trace: array::new<TraceStep>(var r),
+        };
+        reach_results.push(var r, move rr);
+        ri = ri + 1;
+    }
+
+    var truncated = init_truncated;
+    var si: i64 = 0;
+    while init_states.at(si) |st| {
+        let key = state_key(var r, st);
+        if !seen.contains(key.as_bytes()) {
+            if nodes.len() < spec.explore_max_states {
+                let nid = nodes.len();
+                seen.put(var r, key.as_bytes(), nid);
+                state_keys.push(var r, move key);
+                let sn = StateNode {
+                    id: nid,
+                    vals: copy_vals(var r, st),
+                    parent_id: -1,
+                    action_label: string::from_bytes(var r, "init"),
+                    depth: 0,
+                    is_init: true,
+                };
+                nodes.push(var r, move sn);
+                let empty_en = array::new<i64>(var r);
+                node_en_lists.push(var r, move empty_en);
+                has_any_enabled_step.push(var r, false);
+                queue.push(var r, nid);
+            } else {
+                truncated = true;
+            }
+        }
+        si = si + 1;
+    }
+
+    let need_liveness = spec.liveness.len() > 0;
+    var stop_now = eval_err;
+    var qhead: i64 = 0;
+    while qhead < queue.len() and !stop_now {
+        var cur_id: i64 = -1;
+        if queue.get(qhead) |id| { cur_id = id; }
+        qhead = qhead + 1;
+
+        var cur_vals = array::new<i64>(var r);
+        var cur_depth: i64 = 0;
+        if nodes.at(cur_id) |nd| {
+            cur_vals = copy_vals(var r, nd.vals);
+            cur_depth = nd.depth;
+        }
+
+        ii = 0;
+        while spec.invariants.at(ii) |inv| {
+            if !inv.has_prime and !stop_now {
+                var already_failed = false;
+                if inv_results.at(ii) |ir| { already_failed = !ir.passed; }
+                if !already_failed {
+                    var step_err = false;
+                    let holds = eval_expr_rec(var r, spec, inv.expr_id, const_vals, cur_vals, cur_vals, empty_locals, var heap, 0, var step_err) != 0;
+                    if step_err {
+                        eval_err = true;
+                        stop_now = true;
+                    } else if !holds {
+                        let tr = build_trace(var r, nodes, cur_id);
+                        if inv_results.at_mut(ii) |var ir| {
+                            ir.passed = false;
+                            ir.trace = move tr;
+                        }
+                        if mem::len(stop_on_fail_inv) > 0 and mem::equal_bytes(inv.name.as_bytes(), stop_on_fail_inv) {
+                            stop_now = true;
+                        }
+                    }
+                }
+            }
+            ii = ii + 1;
+        }
+
+        ri = 0;
+        while spec.reaches.at(ri) |rc| {
+            if !stop_now {
+                var already_reached = false;
+                if reach_results.at(ri) |rr| { already_reached = rr.reached; }
+                if !already_reached {
+                    var step_err = false;
+                    let reached_now = eval_expr_rec(var r, spec, rc.expr_id, const_vals, cur_vals, cur_vals, empty_locals, var heap, 0, var step_err) != 0;
+                    if step_err {
+                        eval_err = true;
+                        stop_now = true;
+                    } else if reached_now {
+                        let tr = build_trace(var r, nodes, cur_id);
+                        if reach_results.at_mut(ri) |var rr| {
+                            rr.reached = true;
+                            rr.depth = cur_depth;
+                            rr.trace = move tr;
+                        }
+                    }
+                }
+            }
+            ri = ri + 1;
+        }
+
+        var ai: i64 = 0;
+        while ai < spec.actions.len() and !stop_now {
+            var steps = array::new<StepCandidate>(var r);
+            if ai == override_idx and mutant_idx >= 0 {
+                if spec.mutants.at(mutant_idx) |mut_decl| {
+                    steps = collect_action_steps_core(var r, spec, mut_decl.override_action, const_vals, cur_vals, var heap, var eval_err);
+                }
+            } else {
+                if spec.actions.at(ai) |act| {
+                    steps = collect_action_steps_core(var r, spec, act, const_vals, cur_vals, var heap, var eval_err);
+                }
+            }
+            if eval_err {
+                stop_now = true;
+            }
+
+            if !stop_now and steps.len() > 0 {
+                if has_any_enabled_step.at_mut(cur_id) |var slot| {
+                    slot = true;
+                }
+            }
+
+            var is_fair_act = false;
+            if action_is_fair.get(ai) |fb| { is_fair_act = fb; }
+
+            var sti: i64 = 0;
+            while steps.at(sti) |cand| {
+                if !stop_now {
+                    let is_non_stutter = !vals_equal(cand.post, cur_vals);
+                    var edge_fair_id: i64 = -1;
+                    if is_fair_act and is_non_stutter {
+                        let fkey = fair_inst_key(var r, ai, cand.param_vals);
+                        if fair_inst_map.get(fkey.as_bytes()) |existing_fid| {
+                            edge_fair_id = existing_fid;
+                        } else {
+                            edge_fair_id = num_fair_inst;
+                            num_fair_inst = num_fair_inst + 1;
+                            fair_inst_map.put(var r, fkey.as_bytes(), edge_fair_id);
+                            fair_inst_keys.push(var r, move fkey);
+                        }
+                        if node_en_lists.at_mut(cur_id) |var elist| {
+                            if !array_contains_i64(elist, edge_fair_id) {
+                                elist.push(var r, edge_fair_id);
+                            }
+                        }
+                    }
+
+                    ii = 0;
+                    while spec.invariants.at(ii) |inv| {
+                        if inv.has_prime and !stop_now {
+                            var already_failed = false;
+                            if inv_results.at(ii) |ir| { already_failed = !ir.passed; }
+                            if !already_failed {
+                                var step_err = false;
+                                let holds = eval_expr_rec(var r, spec, inv.expr_id, const_vals, cur_vals, cand.post, empty_locals, var heap, 0, var step_err) != 0;
+                                if step_err {
+                                    eval_err = true;
+                                    stop_now = true;
+                                } else if !holds {
+                                    var tr = build_trace(var r, nodes, cur_id);
+                                    let step_last = TraceStep {
+                                        action_label: string::from_bytes(var r, cand.label.as_bytes()),
+                                        vals: copy_vals(var r, cand.post),
+                                    };
+                                    tr.push(var r, move step_last);
+                                    if inv_results.at_mut(ii) |var ir| {
+                                        ir.passed = false;
+                                        ir.trace = move tr;
+                                        ir.violated_action = string::from_bytes(var r, cand.label.as_bytes());
+                                        ir.violated_post = copy_vals(var r, cand.post);
+                                    }
+                                    if mem::len(stop_on_fail_inv) > 0 and mem::equal_bytes(inv.name.as_bytes(), stop_on_fail_inv) {
+                                        stop_now = true;
+                                    }
+                                }
+                            }
+                        }
+                        ii = ii + 1;
+                    }
+
+                    let key = state_key(var r, cand.post);
+                    var to_id: i64 = -1;
+                    if seen.get(key.as_bytes()) |existing| {
+                        to_id = existing;
+                    } else {
+                        if nodes.len() < spec.explore_max_states {
+                            to_id = nodes.len();
+                            seen.put(var r, key.as_bytes(), to_id);
+                            state_keys.push(var r, move key);
+                            let sn = StateNode {
+                                id: to_id,
+                                vals: copy_vals(var r, cand.post),
+                                parent_id: cur_id,
+                                action_label: string::from_bytes(var r, cand.label.as_bytes()),
+                                depth: cur_depth + 1,
+                                is_init: false,
+                            };
+                            nodes.push(var r, move sn);
+                            let empty_en = array::new<i64>(var r);
+                            node_en_lists.push(var r, move empty_en);
+                            has_any_enabled_step.push(var r, false);
+                            queue.push(var r, to_id);
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    if to_id >= 0 {
+                        if record_edges and edges.len() < 4000 {
+                            let ed = StateEdge {
+                                from_id: cur_id,
+                                to_id: to_id,
+                                label: string::from_bytes(var r, cand.label.as_bytes()),
+                            };
+                            edges.push(var r, move ed);
+                        }
+                        if need_liveness {
+                            if all_from.len() < 200000 {
+                                all_from.push(var r, cur_id);
+                                all_to.push(var r, to_id);
+                                all_act.push(var r, edge_fair_id);
+                                let ls = string::from_bytes(var r, cand.label.as_bytes());
+                                all_lbl.push(var r, move ls);
+                            } else {
+                                truncated = true;
+                            }
+                        }
+                    }
+                }
+                sti = sti + 1;
+            }
+            ai = ai + 1;
+        }
+    }
+
+    var liveness_results = array::new<LivenessResult>(var r);
+    if need_liveness and !stop_now and !eval_err {
+        var fair_actions = array::new<i64>(var r);
+        var fidx: i64 = 0;
+        while fidx < num_fair_inst {
+            fair_actions.push(var r, fidx);
+            fidx = fidx + 1;
+        }
+        var node_fair_en = array::new<i64>(var r);
+        let total_fair_cells = nodes.len() * num_fair_inst;
+        var fc: i64 = 0;
+        while fc < total_fair_cells {
+            node_fair_en.push(var r, 0);
+            fc = fc + 1;
+        }
+        var nu: i64 = 0;
+        while nu < nodes.len() {
+            if node_en_lists.at(nu) |elist| {
+                var ek: i64 = 0;
+                while elist.get(ek) |fid| {
+                    if fid >= 0 and fid < num_fair_inst {
+                        if node_fair_en.at_mut(nu * num_fair_inst + fid) |var slot| {
+                            slot = 1;
+                        }
+                    }
+                    ek = ek + 1;
+                }
+            }
+            nu = nu + 1;
+        }
+
+        var adj = new_adj_graph(var r, nodes.len());
+        var ei: i64 = 0;
+        while all_from.get(ei) |uf| {
+            var vt: i64 = -1;
+            if all_to.get(ei) |tv| { vt = tv; }
+            var act_id: i64 = -1;
+            if all_act.get(ei) |av| { act_id = av; }
+            if all_lbl.at(ei) |lbl| {
+                adj_add_edge(var r, var adj, uf, vt, act_id, lbl.as_bytes());
+            }
+            ei = ei + 1;
+        }
+        var li: i64 = 0;
+        while spec.liveness.at(li) |lv| {
+            if !eval_err {
+                let lres = check_single_liveness(
+                    var r, spec, const_vals, nodes, adj, has_any_enabled_step,
+                    fair_actions, node_fair_en, truncated, lv, var heap, var eval_err,
+                );
+                liveness_results.push(var r, move lres);
+            }
+            li = li + 1;
+        }
+    }
+
+    let err_msg = if eval_err {
+        string::from_bytes(var r, "expression evaluation exceeded maximum recursion depth (64)")
+    } else {
+        string::new(var r)
+    };
+
+    return ExploreReport {
+        heap: move heap,
+        const_vals: move const_vals,
+        nodes: move nodes,
+        edges: move edges,
+        truncated: truncated,
+        eval_error: eval_err,
+        eval_error_msg: move err_msg,
+        inv_results: move inv_results,
+        reach_results: move reach_results,
+        liveness_results: move liveness_results,
+        mutant_results: array::new<MutantResult>(var r),
+    };
+}
+
+/// Runs explicit-state BFS exploration, reachability, liveness, and mutant checks.
+pub fn explore(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
+    var report = run_bfs_core(var r, spec, -1, -1, true, "");
+    var mi: i64 = 0;
+    while spec.mutants.at(mi) |mut_decl| {
+        var ov_idx: i64 = -1;
+        var ai: i64 = 0;
+        while spec.actions.at(ai) |act| {
+            if mem::equal_bytes(act.name.as_bytes(), mut_decl.override_action.name.as_bytes()) {
+                ov_idx = ai;
+            }
+            ai = ai + 1;
+        }
+        let expect_bytes = mut_decl.expect_fail.as_bytes();
+        let is_liveness_target = ast::find_liveness(spec, expect_bytes) >= 0;
+        let stop_inv = if is_liveness_target { "" } else { expect_bytes };
+        var mrep = run_bfs_core(var r, spec, ov_idx, mi, false, stop_inv);
+        if mrep.eval_error and !report.eval_error {
+            report.eval_error = true;
+            report.eval_error_msg = string::from_bytes(var r, mrep.eval_error_msg.as_bytes());
+        }
+        var killed = false;
+        var killed_by = string::new(var r);
+        var kill_depth: i64 = -1;
+        var kill_loop: i64 = -1;
+        var kill_trace = array::new<TraceStep>(var r);
+
+        var ii: i64 = 0;
+        while mrep.inv_results.at(ii) |ir| {
+            if !ir.passed {
+                if mem::equal_bytes(ir.name.as_bytes(), mut_decl.expect_fail.as_bytes()) {
+                    killed = true;
+                    killed_by = string::from_bytes(var r, ir.name.as_bytes());
+                    kill_depth = ir.trace.len() - 1;
+                    kill_trace = array::new<TraceStep>(var r);
+                    var ti: i64 = 0;
+                    while ir.trace.at(ti) |ts| {
+                        let kts = TraceStep {
+                            action_label: string::from_bytes(var r, ts.action_label.as_bytes()),
+                            vals: copy_vals(var r, ts.vals),
+                        };
+                        kill_trace.push(var r, move kts);
+                        ti = ti + 1;
+                    }
+                } else if killed_by.len() == 0 {
+                    killed_by = string::from_bytes(var r, ir.name.as_bytes());
+                }
+            }
+            ii = ii + 1;
+        }
+
+        var li: i64 = 0;
+        while mrep.liveness_results.at(li) |lr| {
+            if !lr.passed and !lr.incomplete {
+                if mem::equal_bytes(lr.name.as_bytes(), mut_decl.expect_fail.as_bytes()) {
+                    killed = true;
+                    killed_by = string::from_bytes(var r, lr.name.as_bytes());
+                    kill_depth = lr.trace.len() - 1;
+                    kill_loop = lr.loop_start;
+                    kill_trace = array::new<TraceStep>(var r);
+                    var ti: i64 = 0;
+                    while lr.trace.at(ti) |ts| {
+                        let kts = TraceStep {
+                            action_label: string::from_bytes(var r, ts.action_label.as_bytes()),
+                            vals: copy_vals(var r, ts.vals),
+                        };
+                        kill_trace.push(var r, move kts);
+                        ti = ti + 1;
+                    }
+                } else if killed_by.len() == 0 {
+                    killed_by = string::from_bytes(var r, lr.name.as_bytes());
+                }
+            }
+            li = li + 1;
+        }
+
+        let mres = MutantResult {
+            name: string::from_bytes(var r, mut_decl.name.as_bytes()),
+            expect_fail: string::from_bytes(var r, mut_decl.expect_fail.as_bytes()),
+            passed: killed,
+            killed_by: move killed_by,
+            states_explored: mrep.nodes.len(),
+            depth: kill_depth,
+            loop_start: kill_loop,
+            trace: move kill_trace,
+            heap: move mrep.heap,
+        };
+        report.mutant_results.push(var r, move mres);
+        mi = mi + 1;
+    }
+    return move report;
+}

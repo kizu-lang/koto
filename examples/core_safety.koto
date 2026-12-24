@@ -1,0 +1,110 @@
+spec CoreSafety
+
+enum ResState { Live, Borrowed, Closed }
+
+data Prog {
+    Skip,
+    Borrow,
+    ReleaseBorrow,
+    Mutate,
+    Close,
+    Seq(first: Prog, second: Prog),
+    Branch(then_br: Prog, else_br: Prog),
+    Loop(body: Prog)
+}
+
+def step_state(st: ResState, p: Prog) -> ResState {
+    match p {
+        Prog::Skip => st,
+        Prog::Borrow => match st {
+            ResState::Live => ResState::Borrowed,
+            _ => st
+        },
+        Prog::ReleaseBorrow => match st {
+            ResState::Borrowed => ResState::Live,
+            _ => st
+        },
+        Prog::Mutate => st,
+        Prog::Close => ResState::Closed,
+        _ => st
+    }
+}
+
+rec def final_state(st: ResState, p: Prog) -> ResState {
+    match p {
+        Prog::Skip => st,
+        Prog::Borrow => match st {
+            ResState::Live => ResState::Borrowed,
+            _ => st
+        },
+        Prog::ReleaseBorrow => match st {
+            ResState::Borrowed => ResState::Live,
+            _ => st
+        },
+        Prog::Mutate => st,
+        Prog::Close => ResState::Closed,
+        Prog::Seq(a, b) => final_state(final_state(st, a), b),
+        Prog::Branch(t, e) => final_state(st, t),
+        Prog::Loop(body) => st
+    }
+}
+
+rec def check_prog(st: ResState, p: Prog) -> bool {
+    match p {
+        Prog::Skip => true,
+        Prog::Borrow => st == ResState::Live,
+        Prog::ReleaseBorrow => st == ResState::Borrowed,
+        Prog::Mutate => st == ResState::Live,
+        Prog::Close => st == ResState::Live,
+        Prog::Seq(a, b) => check_prog(st, a) and check_prog(final_state(st, a), b),
+        Prog::Branch(t, e) => check_prog(st, t) and check_prog(st, e) and final_state(st, t) == final_state(st, e),
+        Prog::Loop(body) => check_prog(st, body) and final_state(st, body) == st
+    }
+}
+
+rec def eval_safe(st: ResState, p: Prog) -> bool {
+    match p {
+        Prog::Skip => true,
+        Prog::Borrow => st != ResState::Closed,
+        Prog::ReleaseBorrow => st == ResState::Borrowed,
+        Prog::Mutate => st == ResState::Live,
+        Prog::Close => st == ResState::Live,
+        Prog::Seq(a, b) => eval_safe(st, a) and eval_safe(final_state(st, a), b),
+        Prog::Branch(t, e) => eval_safe(st, t) and eval_safe(st, e),
+        Prog::Loop(body) => eval_safe(st, body)
+    }
+}
+
+theorem core_program_sound(st: ResState, p: Prog)
+    requires check_prog(st, p) == true
+    ensures eval_safe(st, p) == true
+{
+    induction p generalizing st {
+        Skip => simp; rfl
+        Borrow => simp; cases st {
+            Live => simp; rfl
+            Borrowed => simp; auto
+            Closed => simp; auto
+        }
+        ReleaseBorrow => simp; auto
+        Mutate => simp; auto
+        Close => simp; auto
+        Seq(a, b) => {
+            simp;
+            have ha: eval_safe(st, a) == true { rw ih_first(st); auto }
+            have hb: eval_safe(final_state(st, a), b) == true { rw ih_second(final_state(st, a)); auto }
+            auto
+        }
+        Branch(t, e) => {
+            simp;
+            have ht: eval_safe(st, t) == true { rw ih_then_br(st); auto }
+            have he: eval_safe(st, e) == true { rw ih_else_br(st); auto }
+            auto
+        }
+        Loop(body) => {
+            simp;
+            rw ih_body(st);
+            auto
+        }
+    }
+}

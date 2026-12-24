@@ -1,0 +1,76 @@
+spec MutexFutex
+
+enum LockState { Unlocked, LockedNoWaiter, LockedContended }
+enum WaiterState { Idle, Waiting, Woken, Holding }
+
+var lock: LockState
+var holder_busy: bool
+var waiter: WaiterState
+
+init {
+    lock == LockState::Unlocked
+    holder_busy == false
+    waiter == WaiterState::Idle
+}
+
+action holder_acquire {
+    require !holder_busy and lock == LockState::Unlocked
+    holder_busy' = true
+    lock' = LockState::LockedNoWaiter
+}
+
+action waiter_park {
+    require waiter == WaiterState::Idle and lock != LockState::Unlocked
+    lock' = LockState::LockedContended
+    waiter' = WaiterState::Waiting
+}
+
+action holder_release {
+    require holder_busy
+    holder_busy' = false
+    if lock == LockState::LockedContended {
+        lock' = LockState::Unlocked
+        waiter' = WaiterState::Woken
+    } else {
+        lock' = LockState::Unlocked
+    }
+}
+
+action waiter_acquire {
+    require waiter == WaiterState::Woken and lock == LockState::Unlocked
+    lock' = LockState::LockedNoWaiter
+    waiter' = WaiterState::Holding
+}
+
+action waiter_release {
+    require waiter == WaiterState::Holding
+    lock' = LockState::Unlocked
+    waiter' = WaiterState::Idle
+}
+
+invariant mutual_exclusion { !(holder_busy and waiter == WaiterState::Holding) }
+invariant holding_means_locked { (holder_busy or waiter == WaiterState::Holding) => lock != LockState::Unlocked }
+invariant locked_has_owner { lock != LockState::Unlocked => (holder_busy or waiter == WaiterState::Holding) }
+invariant waiting_means_contended { waiter == WaiterState::Waiting => (lock == LockState::LockedContended and holder_busy) }
+
+reach can_contend { waiter == WaiterState::Waiting }
+reach waiter_can_hold { waiter == WaiterState::Holding }
+
+liveness no_deadlock_check { no_deadlock }
+liveness no_lost_wakeup { waiter == WaiterState::Waiting ~> waiter == WaiterState::Holding or waiter == WaiterState::Woken }
+
+prove inductive {
+    mutual_exclusion
+    holding_means_locked
+    locked_has_owner
+    waiting_means_contended
+}
+
+mutant lost_wakeup_bug {
+    override action holder_release {
+        require holder_busy
+        holder_busy' = false
+        lock' = LockState::Unlocked
+    }
+    expect_fail no_lost_wakeup
+}

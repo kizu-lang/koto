@@ -1,0 +1,598 @@
+import koto::bigint;
+import koto::check;
+import koto::cic;
+import koto::eval;
+import koto::kernel;
+import koto::loader;
+import koto::machine;
+import koto::num;
+import koto::parser;
+import koto::prover;
+import koto::report;
+import koto::sim;
+import koto::theorem;
+import std::array;
+import std::fs;
+import std::io;
+import std::mem;
+import std::testing;
+
+test "typechecker catches undefined vars, type mismatches, and non-terminating rec def" {
+    region r(mem::page_backing()) {
+        let bad_src =
+            \\spec Bad
+            \\data Nat { Zero, Succ(n: Nat) }
+            \\rec def loop_forever(x: Nat) -> int { loop_forever(x) }
+            \\var x: int
+            \\init { x == true }
+            \\action step { require unknown_var > 0; x' = x + 1 }
+            \\invariant ok { x + 1 }
+        ;
+        var parsed = parser::parse(var r, bad_src);
+        testing::expect(parsed.ok);
+        let checked = check::check_spec(var r, var parsed.spec);
+        testing::expect(!checked.ok);
+        testing::expect(checked.errors.len() >= 4);
+    }
+}
+
+test "4-account Ledger.lean port: explore, unbounded inductive proof, SMT2, and mutants" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        if fs::read_file(io_h, var r, "examples/ledger.koto", mem::Limit::Bytes(1024 * 1024)) |src| {
+            var parsed = parser::parse(var r, src.as_bytes());
+            testing::expect(parsed.ok);
+            let checked = check::check_spec(var r, var parsed.spec);
+            testing::expect(checked.ok);
+
+            let exp = eval::explore(var r, parsed.spec);
+            testing::expect(exp.nodes.len() > 10);
+            var i: i64 = 0;
+            while exp.inv_results.at(i) |ir| {
+                testing::expect(ir.passed);
+                i = i + 1;
+            }
+            i = 0;
+            while exp.reach_results.at(i) |rr| {
+                testing::expect(rr.reached);
+                i = i + 1;
+            }
+            i = 0;
+            while exp.mutant_results.at(i) |mr| {
+                testing::expect(mr.passed);
+                i = i + 1;
+            }
+
+            let prv = prover::prove_inductive(var r, parsed.spec);
+            testing::expect_equal<i64>(3, prv.summaries.len());
+            i = 0;
+            while prv.summaries.at(i) |sm| {
+                testing::expect(sm.status == prover::ProofStatus::Proved);
+                testing::expect(sm.certs_verified > 0);
+                i = i + 1;
+            }
+
+            let smt = prover::export_smt2(var r, parsed.spec);
+            testing::expect(smt.ok);
+            testing::expect(mem::contains(smt.content.as_bytes(), "(set-logic QF_LIA)"));
+            testing::expect(mem::contains(smt.content.as_bytes(), "(check-sat)"));
+        } else |_| {
+            testing::expect(false);
+        }
+    }
+}
+
+test "LedgerTheorems arbitrary-length ListInt theorems pass LCF kernel" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        if loader::load_with_includes(io_h, var r, "examples/ledger_theorems.koto") |src| {
+            var parsed = parser::parse(var r, src.as_bytes());
+            testing::expect(parsed.ok);
+            let checked = check::check_spec(var r, var parsed.spec);
+            testing::expect(checked.ok);
+            let thm = theorem::prove_theorems(var r, parsed.spec);
+            testing::expect_equal<i64>(5, thm.results.len());
+            var i: i64 = 0;
+            while thm.results.at(i) |tr| {
+                testing::expect(tr.passed);
+                testing::expect(tr.kernel_ok);
+                testing::expect(tr.cert_nodes > 0);
+                i = i + 1;
+            }
+            let cj = kernel::export_certs_json(var r, parsed.spec, thm.certs);
+            testing::expect(mem::contains(cj.as_bytes(), "\"theorems\""));
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "CoreSafety arbitrary-depth Prog structural induction theorem passes LCF kernel" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        if loader::load_with_includes(io_h, var r, "examples/core_safety.koto") |src| {
+            var parsed = parser::parse(var r, src.as_bytes());
+            testing::expect(parsed.ok);
+            let checked = check::check_spec(var r, var parsed.spec);
+            testing::expect(checked.ok);
+            let thm = theorem::prove_theorems(var r, parsed.spec);
+            testing::expect_equal<i64>(1, thm.results.len());
+            if thm.results.at(0) |tr| {
+                testing::expect(tr.passed);
+                testing::expect(tr.kernel_ok);
+                testing::expect(tr.cert_nodes > 0);
+            }
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "OwnershipMbt Quint port passes BFS, guided sim, and unbounded ADT theorem" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        if loader::load_with_includes(io_h, var r, "examples/ownership_mbt.koto") |src| {
+            var parsed = parser::parse(var r, src.as_bytes());
+            testing::expect(parsed.ok);
+            let checked = check::check_spec(var r, var parsed.spec);
+            testing::expect(checked.ok);
+            let exp = eval::explore(var r, parsed.spec);
+            if exp.inv_results.at(0) |ir| { testing::expect(ir.passed); }
+            if exp.reach_results.at(0) |rr| { testing::expect(rr.reached); }
+            if exp.reach_results.at(1) |rr| { testing::expect(rr.reached); }
+            let cov = sim::run_guided_sim(var r, parsed.spec, 7, 40, 8);
+            testing::expect_equal<i64>(0, cov.inv_violations);
+            testing::expect(cov.distinct_states > 10);
+            let thm = theorem::prove_theorems(var r, parsed.spec);
+            if thm.results.at(0) |tr| {
+                testing::expect(tr.passed);
+                testing::expect(tr.kernel_ok);
+            }
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "H2Connection and ChannelMpmc TLC ports pass explore, fair liveness, prove, and mutants" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        if loader::load_with_includes(io_h, var r, "examples/h2_connection.koto") |src| {
+            var parsed = parser::parse(var r, src.as_bytes());
+            testing::expect(parsed.ok);
+            let checked = check::check_spec(var r, var parsed.spec);
+            testing::expect(checked.ok);
+            let exp = eval::explore(var r, parsed.spec);
+            var i: i64 = 0;
+            while exp.inv_results.at(i) |ir| { testing::expect(ir.passed); i = i + 1; }
+            i = 0;
+            while exp.reach_results.at(i) |rr| { testing::expect(rr.reached); i = i + 1; }
+            i = 0;
+            while exp.mutant_results.at(i) |mr| { testing::expect(mr.passed); i = i + 1; }
+            let prv = prover::prove_inductive(var r, parsed.spec);
+            i = 0;
+            while prv.summaries.at(i) |sm| {
+                testing::expect(sm.status == prover::ProofStatus::Proved);
+                i = i + 1;
+            }
+        } else {
+            testing::expect(false);
+        }
+        if loader::load_with_includes(io_h, var r, "examples/channel_mpmc.koto") |src2| {
+            var parsed2 = parser::parse(var r, src2.as_bytes());
+            testing::expect(parsed2.ok);
+            let checked2 = check::check_spec(var r, var parsed2.spec);
+            testing::expect(checked2.ok);
+            let exp2 = eval::explore(var r, parsed2.spec);
+            var i: i64 = 0;
+            while exp2.inv_results.at(i) |ir| { testing::expect(ir.passed); i = i + 1; }
+            i = 0;
+            while exp2.liveness_results.at(i) |lr| { testing::expect(lr.passed); i = i + 1; }
+            i = 0;
+            while exp2.mutant_results.at(i) |mr| { testing::expect(mr.passed); i = i + 1; }
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "LedgerUnboundedSet proves unbounded set<int> idempotency via McCarthy axioms" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        if loader::load_with_includes(io_h, var r, "examples/ledger_map_set.koto") |src| {
+            var parsed = parser::parse(var r, src.as_bytes());
+            testing::expect(parsed.ok);
+            let checked = check::check_spec(var r, var parsed.spec);
+            testing::expect(checked.ok);
+            let exp = eval::explore(var r, parsed.spec);
+            var i: i64 = 0;
+            while exp.inv_results.at(i) |ir| { testing::expect(ir.passed); i = i + 1; }
+            let prv = prover::prove_inductive(var r, parsed.spec);
+            i = 0;
+            while prv.summaries.at(i) |sm| {
+                testing::expect(sm.status == prover::ProofStatus::Proved);
+                i = i + 1;
+            }
+            let smt = prover::export_smt2(var r, parsed.spec);
+            testing::expect(smt.ok);
+            testing::expect(mem::contains(smt.content.as_bytes(), "QF_ALIA"));
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "Agreement.lean port and MutexFutex liveness lasso mutant" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        if fs::read_file(io_h, var r, "examples/agreement.koto", mem::Limit::Bytes(1024 * 1024)) |src| {
+            var parsed = parser::parse(var r, src.as_bytes());
+            testing::expect(parsed.ok);
+            let checked = check::check_spec(var r, var parsed.spec);
+            testing::expect(checked.ok);
+            let exp = eval::explore(var r, parsed.spec);
+            let prv = prover::prove_inductive(var r, parsed.spec);
+            let thm = theorem::prove_theorems(var r, parsed.spec);
+            var i: i64 = 0;
+            while prv.summaries.at(i) |sm| { testing::expect(sm.status == prover::ProofStatus::Proved); i = i + 1; }
+            let html = report::format_html(var r, parsed.spec, exp, prv, thm, 1, 1, 0);
+            testing::expect(html.len() > 2000);
+        } else |_| {
+            testing::expect(false);
+        }
+        if fs::read_file(io_h, var r, "examples/mutex_futex.koto", mem::Limit::Bytes(1024 * 1024)) |src2| {
+            var parsed2 = parser::parse(var r, src2.as_bytes());
+            testing::expect(parsed2.ok);
+            let checked2 = check::check_spec(var r, var parsed2.spec);
+            testing::expect(checked2.ok);
+            let exp2 = eval::explore(var r, parsed2.spec);
+            if exp2.mutant_results.at(0) |mr| {
+                testing::expect(mr.passed);
+                testing::expect(mr.loop_start >= 0);
+            }
+        } else |_| {
+            testing::expect(false);
+        }
+    }
+}
+
+fn replay_ledger_impl(
+    var r: mem::Region,
+    spec_src: []u8,
+    remember_all_ids: bool,
+) -> bool {
+    var parsed = parser::parse(var r, spec_src);
+    if !parsed.ok { return false; }
+    let suite = sim::generate_traces(var r, parsed.spec, 42, 16, 20);
+    var opening: i64 = 2;
+    if suite.const_vals.get(0) |ov| { opening = ov; }
+
+    var ti: i64 = 0;
+    while suite.traces.at(ti) |tr| {
+        var bal = array::new<i64>(var r);
+        var seen = array::new<i64>(var r);
+        var k: i64 = 0;
+        while k < 4 {
+            bal.push(var r, opening);
+            seen.push(var r, 0);
+            k = k + 1;
+        }
+        var last_id: i64 = -1;
+
+        var si: i64 = 0;
+        while tr.steps.at(si) |st| {
+            var id: i64 = 0;
+            var src_a: i64 = 0;
+            var dst_a: i64 = 0;
+            var amt: i64 = 0;
+            if st.param_vals.get(0) |v| { id = v; }
+            if st.param_vals.get(1) |v| { src_a = v; }
+            if st.param_vals.get(2) |v| { dst_a = v; }
+            if st.param_vals.get(3) |v| { amt = v; }
+
+            var is_dup = false;
+            if remember_all_ids {
+                if seen.get(id) |sv| { is_dup = sv != 0; }
+            } else {
+                is_dup = id == last_id;
+            }
+
+            var outcome: i64 = 0;
+            if is_dup {
+                outcome = 1;
+            } else if amt <= 0 or src_a == dst_a {
+                outcome = 2;
+            } else {
+                var sb: i64 = 0;
+                if bal.get(src_a) |v| { sb = v; }
+                if sb < amt {
+                    outcome = 3;
+                } else {
+                    if bal.at_mut(src_a) |var slot| { slot = slot - amt; }
+                    if bal.at_mut(dst_a) |var slot| { slot = slot + amt; }
+                    if seen.at_mut(id) |var slot| { slot = 1; }
+                    last_id = id;
+                    outcome = 0;
+                }
+            }
+
+            let exp_outcome = sim::state_var(parsed.spec, st.post_vals, "last_outcome");
+            if outcome != exp_outcome {
+                return false;
+            }
+            k = 0;
+            while k < 4 {
+                var got_b: i64 = 0;
+                if bal.get(k) |v| { got_b = v; }
+                let exp_b = sim::state_elem(parsed.spec, st.post_vals, "balances", k);
+                if got_b != exp_b {
+                    return false;
+                }
+                k = k + 1;
+            }
+            si = si + 1;
+        }
+        ti = ti + 1;
+    }
+    return true;
+}
+
+test "direct Kizu MBT conformance replay catches buggy Draft and verifies full Ledger" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        if fs::read_file(io_h, var r, "examples/ledger.koto", mem::Limit::Bytes(1024 * 1024)) |src| {
+            testing::expect(replay_ledger_impl(var r, src.as_bytes(), true));
+            testing::expect(!replay_ledger_impl(var r, src.as_bytes(), false));
+        } else |_| {
+            testing::expect(false);
+        }
+    }
+}
+
+test "std::machine JSON table imports directly into kspec and proves end_absorbing" {
+    region r(mem::page_backing()) {
+        let sample_json =
+            \\{"states":["Open","Closed"],"events":["Ping","Close"],"outcomes":["Applied","Refused"],"start":"Open","ends":["Closed"],"moves":[{"from":"Open","event":"Ping","outcome":"Applied","to":"Open"},{"from":"Open","event":"Close","outcome":"Applied","to":"Closed"},{"from":"Closed","event":"Ping","outcome":"Refused","to":"Closed"},{"from":"Closed","event":"Close","outcome":"Refused","to":"Closed"}]}
+        ;
+        if machine::table_json_to_kspec(var r, "MiniConn", sample_json) |ks| {
+            var parsed = parser::parse(var r, ks.as_bytes());
+            testing::expect(parsed.ok);
+            let checked = check::check_spec(var r, var parsed.spec);
+            testing::expect(checked.ok);
+            let exp = eval::explore(var r, parsed.spec);
+            if exp.inv_results.at(0) |ir| { testing::expect(ir.passed); }
+            if exp.reach_results.at(0) |rr| { testing::expect(rr.reached); }
+            let prv = prover::prove_inductive(var r, parsed.spec);
+            if prv.summaries.at(0) |sm| {
+                testing::expect(sm.status == prover::ProofStatus::Proved);
+            }
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "soundness regressions: mutual recursion, non-exhaustive match, untyped rw, binder capture, unbounded bounds" {
+    region r(mem::page_backing()) {
+        let mut_rec =
+            \\spec MutRec
+            \\def f(x: int) -> int { g(x) }
+            \\def g(x: int) -> int { 1 + f(x) }
+            \\theorem t() ensures 0 == 1 { rfl }
+        ;
+        var p1 = parser::parse(var r, mut_rec);
+        testing::expect(p1.ok);
+        testing::expect(!check::check_spec(var r, var p1.spec).ok);
+
+        let non_ex =
+            \\spec NonEx
+            \\var x: int
+            \\init { x == 1 }
+            \\action noop { x' = x }
+            \\invariant bad { match x { 0 => true } }
+        ;
+        var p2 = parser::parse(var r, non_ex);
+        testing::expect(p2.ok);
+        testing::expect(!check::check_spec(var r, var p2.spec).ok);
+
+        let untyped_rw =
+            \\spec UntypedRw
+            \\enum Unit { Only }
+            \\theorem ueq(u: Unit, v: Unit) ensures u == v { cases u { Only => cases v { Only => rfl } } }
+            \\theorem bad() ensures 0 == 1 { rw ueq(0, 1); rfl }
+        ;
+        var p3 = parser::parse(var r, untyped_rw);
+        testing::expect(p3.ok);
+        testing::expect(check::check_spec(var r, var p3.spec).ok);
+        let th3 = theorem::prove_theorems(var r, p3.spec);
+        if th3.results.at(1) |tr| {
+            testing::expect(!tr.passed);
+        } else {
+            testing::expect(false);
+        }
+
+        let big_bound =
+            \\spec BigBound
+            \\var x: int
+            \\init { x == 0 }
+            \\action inc { x' = x + 1 }
+            \\invariant bogus { x <= 1000000000001 }
+            \\prove inductive { bogus }
+        ;
+        var p4 = parser::parse(var r, big_bound);
+        testing::expect(p4.ok);
+        testing::expect(check::check_spec(var r, var p4.spec).ok);
+        let prv4 = prover::prove_inductive(var r, p4.spec);
+        if prv4.summaries.at(0) |sm| {
+            testing::expect(sm.status != prover::ProofStatus::Proved);
+        } else {
+            testing::expect(false);
+        }
+
+        let cases_in_ind =
+            \\spec ValidCasesInd
+            \\data ListInt { Nil, Cons(h: int, t: ListInt) }
+            \\rec def count_if(xs: ListInt, flag: bool) -> int {
+            \\    match xs {
+            \\        ListInt::Nil => 0,
+            \\        ListInt::Cons(h, t) => (if flag then 1 else 0) + count_if(t, flag)
+            \\    }
+            \\}
+            \\theorem count_nonneg(xs: ListInt, flag: bool)
+            \\    ensures count_if(xs, flag) >= 0
+            \\{
+            \\    induction xs {
+            \\        Nil => simp; omega
+            \\        Cons(h, t) => cases flag {
+            \\            true  => { simp; have h_ih: count_if(t, true) >= 0  { rw ih; rfl }; omega }
+            \\            false => { simp; have h_ih: count_if(t, false) >= 0 { rw ih; rfl }; omega }
+            \\        }
+            \\    }
+            \\}
+        ;
+        var p5 = parser::parse(var r, cases_in_ind);
+        testing::expect(p5.ok);
+        testing::expect(check::check_spec(var r, var p5.spec).ok);
+        let th5 = theorem::prove_theorems(var r, p5.spec);
+        if th5.results.at(0) |tr| {
+            testing::expect(tr.passed);
+            testing::expect(tr.kernel_ok);
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "CIC dependent-type kernel verifies MathCic and rejects unsoundness attacks" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        if loader::load_with_includes(io_h, var r, "examples/math_cic.koto") |src| {
+            testing::expect(cic::is_cic_source(src.as_bytes()));
+            let rep = cic::check_cic_source(var r, src.as_bytes());
+            testing::expect(rep.ok);
+            testing::expect_equal<i64>(17, rep.decls_checked);
+        } else {
+            testing::expect(false);
+        }
+
+        let bad_pos =
+            \\module BadPos
+            \\inductive False : Prop { }
+            \\inductive Bad : Type { mk : (Bad -> False) -> Bad }
+        ;
+        testing::expect(!cic::check_cic_source(var r, bad_pos).ok);
+
+        let bad_univ =
+            \\module BadUniv
+            \\def x : Sort 1 := Type 18446744073709551615
+        ;
+        testing::expect(!cic::check_cic_source(var r, bad_univ).ok);
+
+        let bad_or_elim =
+            \\module BadOrElim
+            \\inductive Bool : Type { true : Bool, false : Bool }
+            \\inductive Or (P : Prop) (Q : Prop) : Prop { inl : P -> Or P Q, inr : Q -> Or P Q }
+            \\def bad (P : Prop) (Q : Prop) (h : Or P Q) : Bool :=
+            \\    Or.rec@1 P Q (fun (x : Or P Q) => Bool) (fun (p : P) => Bool.true) (fun (q : Q) => Bool.false) h
+        ;
+        testing::expect(!cic::check_cic_source(var r, bad_or_elim).ok);
+    }
+}
+
+test "BigInt, interval arithmetic, and IEEE-754 prover verify FloatBounds and reject false/unsafe bounds" {
+    region r(mem::page_backing()) {
+        let two = bigint::big_from_i64(var r, 2);
+        let p1075 = bigint::big_pow_u64(var r, two, 1075);
+        let ps = bigint::big_to_string(var r, p1075);
+        testing::expect_equal<i64>(324, ps.len());
+
+        let io_h = io::blocking();
+        if loader::load_with_includes(io_h, var r, "examples/num_f32_bounds.koto") |src| {
+            testing::expect(num::is_num_source(src.as_bytes()));
+            let rep = num::check_num_source(var r, src.as_bytes());
+            testing::expect(rep.ok);
+            testing::expect_equal<i64>(5, rep.results.len());
+            var i: i64 = 0;
+            while rep.results.at(i) |nr| {
+                testing::expect(nr.passed);
+                testing::expect(nr.kernel_ok);
+                i = i + 1;
+            }
+        } else {
+            testing::expect(false);
+        }
+
+        let bad_bound =
+            \\numeric BadBound
+            \\theorem bogus(x in [-1, 1]) ensures x^2 + x + 1 >= 4/5 { interval() }
+        ;
+        testing::expect(!num::check_num_source(var r, bad_bound).ok);
+
+        let bad_div =
+            \\numeric BadDiv
+            \\theorem div0(x in [-1, 1]) ensures 1 / x <= 10 { interval() }
+        ;
+        testing::expect(!num::check_num_source(var r, bad_div).ok);
+
+        let subnormal_ok =
+            \\numeric SubnormOk
+            \\theorem sub_f32(x in [-1 / 2^150, 1 / 2^150]) ensures abs(round_f32(x) - x) <= 1 / 2^149 { interval() }
+        ;
+        testing::expect(num::check_num_source(var r, subnormal_ok).ok);
+    }
+}
+
+test "Phase 2 CIC implicits, typeclasses, match, tactics, and numeric reflection" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        if loader::load_with_includes(io_h, var r, "examples/math_phase2.koto") |src| {
+            testing::expect(cic::is_cic_source(src.as_bytes()));
+            let rep = cic::check_cic_source(var r, src.as_bytes());
+            testing::expect(rep.ok);
+            testing::expect(rep.decls_checked >= 60);
+            testing::expect(mem::contains(rep.cert_json.as_bytes(), "\"numeric_theorem\""));
+        } else {
+            testing::expect(false);
+        }
+
+        let dup_pat =
+            \\module DupPat
+            \\inductive Nat : Type { zero : Nat, succ : Nat -> Nat }
+            \\structure Prod (A B : Type) : Type { fst : A, snd : B }
+            \\def bad (p : Prod Nat Nat) : Nat := match p { | mk x x => x }
+        ;
+        testing::expect(!cic::check_cic_source(var r, dup_pat).ok);
+    }
+}
+
+test "Phase 2 transcendental interval prover verifies exact bounds and rejects false/domain errors" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        if loader::load_with_includes(io_h, var r, "examples/num_transcendental.koto") |src| {
+            testing::expect(num::is_num_source(src.as_bytes()));
+            let rep = num::check_num_source(var r, src.as_bytes());
+            testing::expect(rep.ok);
+            testing::expect_equal<i64>(7, rep.results.len());
+            var i: i64 = 0;
+            while rep.results.at(i) |nr| {
+                testing::expect(nr.passed);
+                testing::expect(nr.kernel_ok);
+                i = i + 1;
+            }
+        } else {
+            testing::expect(false);
+        }
+
+        let bad_ln =
+            \\numeric BadLn
+            \\theorem t(x in [-1, 1]) ensures ln(x) <= x { interval() }
+        ;
+        testing::expect(!num::check_num_source(var r, bad_ln).ok);
+
+        let bad_sin =
+            \\numeric BadSin
+            \\theorem t(x in [-1, 1]) ensures sin(x) <= x { interval() }
+        ;
+        testing::expect(!num::check_num_source(var r, bad_sin).ok);
+    }
+}

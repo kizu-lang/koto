@@ -1,0 +1,89 @@
+spec TlsClient
+
+enum Phase { WaitSH, WaitEE, WaitCert, WaitCV, WaitFin, Connected, Closed }
+
+var phase: Phase
+var saw_cert: bool
+var saw_cv: bool
+
+init {
+    phase == Phase::WaitSH
+    saw_cert == false
+    saw_cv == false
+}
+
+action recv_server_hello {
+    require phase == Phase::WaitSH
+    phase' = Phase::WaitEE
+}
+
+action recv_encrypted_ext {
+    require phase == Phase::WaitEE
+    phase' = Phase::WaitCert
+}
+
+action recv_cert {
+    require phase == Phase::WaitCert
+    saw_cert' = true
+    phase' = Phase::WaitCV
+}
+
+action recv_cert_verify {
+    require phase == Phase::WaitCV
+    saw_cv' = true
+    phase' = Phase::WaitFin
+}
+
+action recv_finished {
+    require phase == Phase::WaitFin
+    phase' = Phase::Connected
+}
+
+action recv_app_data {
+    require phase == Phase::Connected
+    phase' = Phase::Connected
+}
+
+action recv_unexpected {
+    require phase != Phase::Closed
+    phase' = Phase::Closed
+}
+
+action recv_closed_noop {
+    require phase == Phase::Closed
+    phase' = Phase::Closed
+}
+
+invariant cv_needs_cert { saw_cv => saw_cert }
+invariant phase_cv_has_cert { (phase == Phase::WaitCV or phase == Phase::WaitFin or phase == Phase::Connected) => saw_cert }
+invariant phase_fin_has_cv { (phase == Phase::WaitFin or phase == Phase::Connected) => saw_cv }
+invariant connected_needs_auth { phase == Phase::Connected => saw_cert and saw_cv }
+invariant closed_absorbing { phase == Phase::Closed => phase' == Phase::Closed }
+
+reach can_connect { phase == Phase::Connected }
+reach can_close { phase == Phase::Closed }
+
+prove inductive {
+    cv_needs_cert
+    phase_cv_has_cert
+    phase_fin_has_cv
+    connected_needs_auth
+    closed_absorbing
+}
+
+mutant skip_cert_verify {
+    override action recv_cert_verify {
+        require phase == Phase::WaitCert or phase == Phase::WaitCV
+        saw_cv' = true
+        phase' = Phase::WaitFin
+    }
+    expect_fail cv_needs_cert
+}
+
+mutant allow_escape_closed {
+    override action recv_closed_noop {
+        require phase == Phase::Closed
+        phase' = Phase::WaitSH
+    }
+    expect_fail closed_absorbing
+}

@@ -1,0 +1,91 @@
+spec LedgerTheorems
+
+data ListInt {
+    Nil,
+    Cons(head: int, tail: ListInt)
+}
+
+rec def len_list(xs: ListInt) -> int {
+    match xs {
+        ListInt::Nil => 0,
+        ListInt::Cons(h, t) => 1 + len_list(t)
+    }
+}
+
+rec def sum_list(xs: ListInt) -> int {
+    match xs {
+        ListInt::Nil => 0,
+        ListInt::Cons(h, t) => h + sum_list(t)
+    }
+}
+
+rec def credit(xs: ListInt, idx: int, amt: int) -> ListInt {
+    match xs {
+        ListInt::Nil => ListInt::Nil,
+        ListInt::Cons(h, t) => if idx == 0 then ListInt::Cons(h + amt, t) else ListInt::Cons(h, credit(t, idx - 1, amt))
+    }
+}
+
+rec def mem_list(xs: ListInt, target: int) -> bool {
+    match xs {
+        ListInt::Nil => false,
+        ListInt::Cons(h, t) => if h == target then true else mem_list(t, target)
+    }
+}
+
+theorem length_credit(xs: ListInt, i: int, amt: int)
+    ensures len_list(credit(xs, i, amt)) == len_list(xs)
+{
+    induction xs generalizing i {
+        Nil => simp; rfl
+        Cons(h, t) => cases i == 0 {
+            true  => simp; rfl
+            false => simp; rw ih(i - 1); rfl
+        }
+    }
+}
+
+theorem sum_credit(xs: ListInt, i: int, amt: int)
+    requires 0 <= i
+    requires i < len_list(xs)
+    ensures sum_list(credit(xs, i, amt)) == sum_list(xs) + amt
+{
+    induction xs generalizing i {
+        Nil => simp; omega
+        Cons(h, t) => cases i == 0 {
+            true  => simp; omega
+            false => simp; rw ih(i - 1); omega
+        }
+    }
+}
+
+theorem transfer_preserves_sum(xs: ListInt, src: int, dst: int, amt: int)
+    requires 0 <= src
+    requires src < len_list(xs)
+    requires 0 <= dst
+    requires dst < len_list(xs)
+    ensures sum_list(credit(credit(xs, src, -amt), dst, amt)) == sum_list(xs)
+{
+    have hlen: len_list(credit(xs, src, -amt)) == len_list(xs) {
+        rw length_credit(xs, src, -amt); rfl
+    }
+    rw sum_credit(credit(xs, src, -amt), dst, amt);
+    rw sum_credit(xs, src, -amt);
+    omega
+}
+
+theorem mem_cons_self(id: int, rest: ListInt)
+    ensures mem_list(ListInt::Cons(id, rest), id) == true
+{
+    simp; rfl
+}
+
+theorem mem_monotone(xs: ListInt, id: int, other: int)
+    requires mem_list(xs, id) == true
+    ensures mem_list(ListInt::Cons(other, xs), id) == true
+{
+    cases other == id {
+        true  => simp; rfl
+        false => simp; auto
+    }
+}

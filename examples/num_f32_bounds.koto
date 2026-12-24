@@ -1,0 +1,49 @@
+numeric FloatBounds
+
+def lyapunov(x: Real, y: Real) -> Real {
+    (x - 1/2)^2 + y^2
+}
+
+def quad_dep(x: Real) -> Real {
+    x^2 + x + 1
+}
+
+def linear_guess_f32(x: Real) -> Real {
+    f32_sub(round_f32(1.293), f32_mul(round_f32(0.293), round_f32(x)))
+}
+
+def newton_rsqrt_f32(x: Real) -> Real {
+    let rx = round_f32(x) in
+    let g = linear_guess_f32(x) in
+    f32_mul(0.5, f32_mul(g, f32_sub(3, f32_mul(rx, f32_mul(g, g)))))
+}
+
+theorem quadratic_lower_bound(x in [-2, 2])
+    ensures quad_dep(x) >= 3/4
+{
+    interval(max_boxes = 1024, max_depth = 14)
+}
+
+theorem lyapunov_nonneg(x in [-2, 2], y in [-2, 2])
+    ensures lyapunov(x, y) >= 0
+{
+    interval(max_boxes = 256, max_depth = 10)
+}
+
+theorem inv_sqrt_range_and_safe(x in [1, 4])
+    ensures 1 / sqrt(x) >= 1/2 and 1 / sqrt(x) <= 1
+{
+    interval(max_boxes = 256, max_depth = 10)
+}
+
+theorem f32_const_rounding_bound(x in [1, 1])
+    ensures abs(f32_add(f32_div(x, 3), f32_div(x, 7)) - 10 / 21) <= 1 / 1000000
+{
+    interval(max_boxes = 16, max_depth = 4)
+}
+
+theorem f32_newton_rsqrt_error(x in [1, 2])
+    ensures abs(newton_rsqrt_f32(x) - 1 / sqrt(x)) <= 0.005
+{
+    interval(max_boxes = 2048, max_depth = 14)
+}

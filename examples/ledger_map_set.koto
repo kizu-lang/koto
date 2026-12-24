@@ -1,0 +1,43 @@
+spec LedgerUnboundedSet
+
+var a: int
+var b: int
+var applied: set<int>
+const T: int
+
+init {
+    a >= 0
+    b >= 0
+    a + b == T
+    applied == set_empty()
+}
+
+action post(id: int, amt: int) {
+    require amt > 0
+    if !set_has(applied, id) {
+        if a >= amt {
+            a' = a - amt
+            b' = b + amt
+            applied' = set_add(applied, id)
+        }
+    }
+}
+
+invariant non_negative { a >= 0 and b >= 0 }
+invariant conservation { a + b == T }
+invariant retry_idempotent { forall k in 0..2: set_has(applied, k) => set_has(applied', k) }
+
+reach applied_tx1 { set_has(applied, 1) }
+
+explore {
+    T = 4
+    id in 0..2
+    amt in 1..4
+    max_states = 2000
+}
+
+prove inductive {
+    non_negative
+    conservation
+    retry_idempotent
+}

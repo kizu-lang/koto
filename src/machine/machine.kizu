@@ -1,0 +1,159 @@
+import std::array;
+import std::json;
+import std::mem;
+import std::string;
+
+/// One move entry parsed from Kizu std::machine::Table JSON.
+pub struct MachineMove {
+    pub from: string::String,
+    pub event: string::String,
+    pub outcome: string::String,
+    pub to: string::String,
+}
+
+/// Parsed representation of Kizu std::machine::Table JSON.
+pub struct MachineTable {
+    pub states: array::Array<string::String>,
+    pub events: array::Array<string::String>,
+    pub outcomes: array::Array<string::String>,
+    pub start: string::String,
+    pub ends: array::Array<string::String>,
+    pub moves: array::Array<MachineMove>,
+}
+
+fn first_json_object(bytes: []u8) -> []u8 {
+    let n = mem::len(bytes);
+    var start: i64 = 0;
+    while start < n and bytes[start] != 123 {
+        start = start + 1;
+    }
+    var i = start;
+    var depth: i64 = 0;
+    var in_str = false;
+    var esc = false;
+    while i < n {
+        let ch = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == 92 {
+                esc = true;
+            } else if ch == 34 {
+                in_str = false;
+            }
+        } else {
+            if ch == 34 {
+                in_str = true;
+            } else if ch == 123 {
+                depth = depth + 1;
+            } else if ch == 125 {
+                depth = depth - 1;
+                if depth == 0 {
+                    if mem::slice(bytes, start, i + 1) |s| {
+                        return s;
+                    }
+                    return bytes;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return bytes;
+}
+
+/// Converts a std::machine JSON table document into an equivalent .koto source.
+pub fn table_json_to_kspec(var r: mem::Region, spec_name: []u8, json_bytes: []u8) -> ?string::String {
+    let doc = first_json_object(json_bytes);
+    if json::decode<MachineTable>(var r, doc) |tbl| {
+        var out = string::new(var r);
+        out.append_bytes(var r, "spec ");
+        out.append_bytes(var r, spec_name);
+        out.append_bytes(var r, "\n\nenum State { ");
+        var i: i64 = 0;
+        while tbl.states.at(i) |s| {
+            if i > 0 { out.append_bytes(var r, ", "); }
+            out.append_bytes(var r, s.as_bytes());
+            i = i + 1;
+        }
+        out.append_bytes(var r, " }\nenum Event { ");
+        i = 0;
+        while tbl.events.at(i) |e| {
+            if i > 0 { out.append_bytes(var r, ", "); }
+            out.append_bytes(var r, e.as_bytes());
+            i = i + 1;
+        }
+        out.append_bytes(var r, " }\nenum Outcome { ");
+        i = 0;
+        while tbl.outcomes.at(i) |o| {
+            if i > 0 { out.append_bytes(var r, ", "); }
+            out.append_bytes(var r, o.as_bytes());
+            i = i + 1;
+        }
+        out.append_bytes(var r, " }\n\nvar state: State\nvar previous: State\nvar last_event: Event\nvar last_outcome: Outcome\nvar moved: bool\n\ninit {\n    state == State::");
+        out.append_bytes(var r, tbl.start.as_bytes());
+        out.append_bytes(var r, "\n    previous == State::");
+        out.append_bytes(var r, tbl.start.as_bytes());
+        out.append_bytes(var r, "\n    moved == false\n");
+        if tbl.events.at(0) |e0| {
+            out.append_bytes(var r, "    last_event == Event::");
+            out.append_bytes(var r, e0.as_bytes());
+            out.append_byte(var r, 10);
+        }
+        if tbl.outcomes.at(0) |o0| {
+            out.append_bytes(var r, "    last_outcome == Outcome::");
+            out.append_bytes(var r, o0.as_bytes());
+            out.append_byte(var r, 10);
+        }
+        out.append_bytes(var r, "}\n\n");
+
+        var mi: i64 = 0;
+        while tbl.moves.at(mi) |mv| {
+            out.append_bytes(var r, "action move_");
+            out.append_bytes(var r, mv.from.as_bytes());
+            out.append_byte(var r, 95);
+            out.append_bytes(var r, mv.event.as_bytes());
+            out.append_bytes(var r, " {\n    require state == State::");
+            out.append_bytes(var r, mv.from.as_bytes());
+            out.append_bytes(var r, "\n    previous' = state\n    state' = State::");
+            out.append_bytes(var r, mv.to.as_bytes());
+            out.append_bytes(var r, "\n    last_event' = Event::");
+            out.append_bytes(var r, mv.event.as_bytes());
+            out.append_bytes(var r, "\n    last_outcome' = Outcome::");
+            out.append_bytes(var r, mv.outcome.as_bytes());
+            out.append_bytes(var r, "\n    moved' = true\n}\n\n");
+            mi = mi + 1;
+        }
+
+        var ei: i64 = 0;
+        while tbl.ends.at(ei) |end_s| {
+            out.append_bytes(var r, "invariant end_absorbing_");
+            out.append_bytes(var r, end_s.as_bytes());
+            out.append_bytes(var r, " { state == State::");
+            out.append_bytes(var r, end_s.as_bytes());
+            out.append_bytes(var r, " => state' == State::");
+            out.append_bytes(var r, end_s.as_bytes());
+            out.append_bytes(var r, " }\n");
+            out.append_bytes(var r, "reach end_");
+            out.append_bytes(var r, end_s.as_bytes());
+            out.append_bytes(var r, " { state == State::");
+            out.append_bytes(var r, end_s.as_bytes());
+            out.append_bytes(var r, " }\n");
+            ei = ei + 1;
+        }
+
+        if tbl.ends.len() > 0 {
+            out.append_bytes(var r, "\nprove inductive {\n");
+            ei = 0;
+            while tbl.ends.at(ei) |end_s| {
+                out.append_bytes(var r, "    end_absorbing_");
+                out.append_bytes(var r, end_s.as_bytes());
+                out.append_byte(var r, 10);
+                ei = ei + 1;
+            }
+            out.append_bytes(var r, "}\n");
+        }
+        return move out;
+    } else |_| {
+        return null;
+    }
+}

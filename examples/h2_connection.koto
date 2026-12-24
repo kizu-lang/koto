@@ -1,0 +1,163 @@
+spec H2Connection
+
+enum StreamState { Idle, Open, HalfClosedLocal, HalfClosedRemote, Closed }
+enum GoAwayState { Active, Draining }
+
+const MaxWin: int
+const InitialWin: int
+const MaxResets: int
+
+var streams: [2]StreamState
+var send_win: [2]int
+var recv_win: [2]int
+var conn_recv: int
+var conn_send: int
+var cont_stream: int
+var interleaved: bool
+var goaway: GoAwayState
+var resets: int
+var proto_err: bool
+
+init {
+    InitialWin >= 0
+    InitialWin <= MaxWin
+    MaxResets >= 0
+    forall s in 0..1: streams[s] == StreamState::Idle
+    forall s in 0..1: send_win[s] == InitialWin
+    forall s in 0..1: recv_win[s] == InitialWin
+    conn_recv == InitialWin
+    conn_send == InitialWin
+    cont_stream == 0
+    interleaved == false
+    goaway == GoAwayState::Active
+    resets == 0
+    proto_err == false
+}
+
+def can_send(st: StreamState) -> bool {
+    st == StreamState::Open or st == StreamState::HalfClosedRemote
+}
+
+def can_recv(st: StreamState) -> bool {
+    st == StreamState::Open or st == StreamState::HalfClosedLocal
+}
+
+action open_stream(s: int) {
+    require s >= 0 and s <= 1
+    require !proto_err and cont_stream == 0 and goaway == GoAwayState::Active
+    require streams[s] == StreamState::Idle
+    streams'[s] = StreamState::Open
+}
+
+action start_headers_cont(s: int) {
+    require s >= 0 and s <= 1
+    require !proto_err and cont_stream == 0
+    require streams[s] == StreamState::Open
+    cont_stream' = s + 1
+}
+
+action finish_continuation(s: int) {
+    require s >= 0 and s <= 1
+    require !proto_err and cont_stream == s + 1
+    cont_stream' = 0
+}
+
+action recv_ping {
+    require !proto_err and cont_stream == 0
+}
+
+action recv_data(s: int, n: int) {
+    require s >= 0 and s <= 1 and n == 1
+    require !proto_err and cont_stream == 0
+    require can_recv(streams[s])
+    require recv_win[s] >= n and conn_recv >= n
+    recv_win'[s] = recv_win[s] - n
+    conn_recv' = conn_recv - n
+}
+
+action window_update(s: int, n: int) {
+    require s >= 0 and s <= 1 and n == 1
+    require !proto_err and cont_stream == 0
+    require streams[s] != StreamState::Idle and streams[s] != StreamState::Closed
+    require send_win[s] + n <= MaxWin and conn_send + n <= MaxWin
+    send_win'[s] = send_win[s] + n
+    conn_send' = conn_send + n
+}
+
+action rst_stream(s: int) {
+    require s >= 0 and s <= 1
+    require !proto_err and cont_stream == 0
+    require streams[s] != StreamState::Idle and streams[s] != StreamState::Closed
+    if resets < MaxResets {
+        streams'[s] = StreamState::Closed
+        resets' = resets + 1
+    } else {
+        proto_err' = true
+    }
+}
+
+action send_goaway {
+    require !proto_err and cont_stream == 0 and goaway == GoAwayState::Active
+    goaway' = GoAwayState::Draining
+}
+
+invariant recv_win_non_negative {
+    (forall s in 0..1: recv_win[s] >= 0) and conn_recv >= 0
+}
+
+invariant send_win_no_overflow {
+    (forall s in 0..1: send_win[s] <= MaxWin) and conn_send <= MaxWin
+}
+
+invariant continuation_exclusivity {
+    !interleaved
+}
+
+invariant rapid_reset_bounded {
+    resets <= MaxResets
+}
+
+reach can_drain_goaway {
+    goaway == GoAwayState::Draining and streams[0] == StreamState::Closed
+}
+
+reach can_use_continuation {
+    cont_stream == 1
+}
+
+explore {
+    MaxWin = 3
+    InitialWin = 2
+    MaxResets = 1
+    s in 0..1
+    n in 1..1
+    max_states = 4000
+}
+
+prove inductive {
+    recv_win_non_negative
+    send_win_no_overflow
+    continuation_exclusivity
+    rapid_reset_bounded
+}
+
+mutant allow_interleaved_ping {
+    override action recv_ping {
+        require !proto_err
+        if cont_stream != 0 {
+            interleaved' = true
+        }
+    }
+    expect_fail continuation_exclusivity
+}
+
+mutant unbounded_rst_stream {
+    override action rst_stream(s: int) {
+        require s >= 0 and s <= 1
+        require !proto_err and cont_stream == 0
+        require streams[s] != StreamState::Idle and streams[s] != StreamState::Closed
+        streams'[s] = StreamState::Closed
+        resets' = resets + 1
+    }
+    expect_fail rapid_reset_bounded
+}

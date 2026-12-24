@@ -1,0 +1,640 @@
+import koto::ast;
+import koto::eval;
+import std::array;
+import std::fmt;
+import std::map;
+import std::mem;
+import std::string;
+
+/// One simulated transition step carrying action index, name, parameter values, and post-state.
+pub struct SimStep {
+    pub action_idx: i64,
+    pub action_name: string::String,
+    pub param_vals: array::Array<i64>,
+    pub label: string::String,
+    pub post_vals: array::Array<i64>,
+}
+
+/// One deterministic execution trace from a concrete initial state.
+pub struct SimTrace {
+    pub seed: u64,
+    pub init_vals: array::Array<i64>,
+    pub steps: array::Array<SimStep>,
+}
+
+/// Collection of deterministic traces suitable for MBT replay or JSON export.
+pub struct TraceSuite {
+    pub heap: eval::ValHeap,
+    pub const_vals: array::Array<i64>,
+    pub traces: array::Array<SimTrace>,
+}
+
+/// Coverage metrics and first counterexample captured during guided simulation.
+pub struct SimCoverage {
+    pub heap: eval::ValHeap,
+    pub total_traces: i64,
+    pub total_steps: i64,
+    pub distinct_states: i64,
+    pub action_hits: array::Array<i64>,
+    pub reach_hits: array::Array<i64>,
+    pub inv_violations: i64,
+    pub first_violation_inv: string::String,
+    pub first_violation_trace: array::Array<eval::TraceStep>,
+}
+
+fn next_rand(var state: u64) -> u64 {
+    var x = state;
+    if x == 0 {
+        x = 0x9e3779b97f4a7c15;
+    }
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    state = x;
+    return x;
+}
+
+fn states_equal(a: array::Array<i64>, b: array::Array<i64>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i: i64 = 0;
+    while a.get(i) |av| {
+        var bv: i64 = 0;
+        if b.get(i) |v| { bv = v; }
+        if av != bv {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sim_state_key(var r: mem::Region, vals: array::Array<i64>) -> string::String {
+    var out = string::new(var r);
+    var i: i64 = 0;
+    while vals.get(i) |v| {
+        if i > 0 {
+            out.append_byte(var r, 44);
+        }
+        fmt::append_i64(var r, var out, v);
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn clone_trace_steps(var r: mem::Region, src: array::Array<eval::TraceStep>) -> array::Array<eval::TraceStep> {
+    var out = array::new<eval::TraceStep>(var r);
+    var i: i64 = 0;
+    while src.at(i) |ts| {
+        let cp = eval::TraceStep {
+            action_label: string::from_bytes(var r, ts.action_label.as_bytes()),
+            vals: eval::copy_vals(var r, ts.vals),
+        };
+        out.push(var r, move cp);
+        i = i + 1;
+    }
+    return move out;
+}
+
+/// Generates deterministic guided traces for model-based testing (MBT).
+pub fn generate_traces(
+    var r: mem::Region,
+    spec: ast::Spec,
+    base_seed: u64,
+    trace_count: i64,
+    max_steps: i64,
+) -> TraceSuite {
+    var heap = eval::new_val_heap(var r);
+    let const_vals = eval::resolve_consts_in_heap(var r, spec, var heap);
+    let init_states = eval::enumerate_init_states_in_heap(var r, spec, const_vals, var heap);
+    var traces = array::new<SimTrace>(var r);
+
+    if init_states.len() == 0 {
+        return TraceSuite { heap: move heap, const_vals: move const_vals, traces: move traces };
+    }
+
+    var ti: i64 = 0;
+    while ti < trace_count {
+        let trace_seed = base_seed + cast<u64>(ti) * 1000003 + 1;
+        var rng = trace_seed;
+        let init_pick = cast<i64>(next_rand(var rng) % cast<u64>(init_states.len()));
+        var cur = array::new<i64>(var r);
+        if init_states.at(init_pick) |st| {
+            cur = eval::copy_vals(var r, st);
+        }
+        let init_vals = eval::copy_vals(var r, cur);
+        var steps = array::new<SimStep>(var r);
+
+        var si: i64 = 0;
+        while si < max_steps {
+            var all_cands = array::new<eval::StepCandidate>(var r);
+            var cand_actions = array::new<i64>(var r);
+            var moving_idx = array::new<i64>(var r);
+            var ai: i64 = 0;
+            while spec.actions.at(ai) |act| {
+                let cands = eval::collect_action_steps_in_heap(var r, spec, act, const_vals, cur, var heap);
+                var ci: i64 = 0;
+                while cands.at(ci) |c| {
+                    let idx = all_cands.len();
+                    if !states_equal(cur, c.post) {
+                        moving_idx.push(var r, idx);
+                    }
+                    let cp = eval::StepCandidate {
+                        action_name: string::from_bytes(var r, c.action_name.as_bytes()),
+                        param_vals: eval::copy_vals(var r, c.param_vals),
+                        label: string::from_bytes(var r, c.label.as_bytes()),
+                        post: eval::copy_vals(var r, c.post),
+                    };
+                    all_cands.push(var r, move cp);
+                    cand_actions.push(var r, ai);
+                    ci = ci + 1;
+                }
+                ai = ai + 1;
+            }
+            if all_cands.len() == 0 {
+                si = max_steps;
+            } else {
+                var chosen_idx: i64 = 0;
+                let prefer_move = (next_rand(var rng) % 10) < 8;
+                if prefer_move and moving_idx.len() > 0 {
+                    let mp = cast<i64>(next_rand(var rng) % cast<u64>(moving_idx.len()));
+                    if moving_idx.get(mp) |mi| { chosen_idx = mi; }
+                } else {
+                    chosen_idx = cast<i64>(next_rand(var rng) % cast<u64>(all_cands.len()));
+                }
+                var chosen_ai: i64 = -1;
+                if cand_actions.get(chosen_idx) |cai| { chosen_ai = cai; }
+                if all_cands.at(chosen_idx) |ch| {
+                    let step = SimStep {
+                        action_idx: chosen_ai,
+                        action_name: string::from_bytes(var r, ch.action_name.as_bytes()),
+                        param_vals: eval::copy_vals(var r, ch.param_vals),
+                        label: string::from_bytes(var r, ch.label.as_bytes()),
+                        post_vals: eval::copy_vals(var r, ch.post),
+                    };
+                    cur = eval::copy_vals(var r, ch.post);
+                    steps.push(var r, move step);
+                }
+                si = si + 1;
+            }
+        }
+
+        let tr = SimTrace {
+            seed: trace_seed,
+            init_vals: move init_vals,
+            steps: move steps,
+        };
+        traces.push(var r, move tr);
+        ti = ti + 1;
+    }
+
+    return TraceSuite {
+        heap: move heap,
+        const_vals: move const_vals,
+        traces: move traces,
+    };
+}
+
+/// Runs novelty-guided stratified simulation checking invariants and tracking coverage.
+pub fn run_guided_sim(
+    var r: mem::Region,
+    spec: ast::Spec,
+    base_seed: u64,
+    trace_count: i64,
+    max_steps: i64,
+) -> SimCoverage {
+    var heap = eval::new_val_heap(var r);
+    let const_vals = eval::resolve_consts_in_heap(var r, spec, var heap);
+    let init_states = eval::enumerate_init_states_in_heap(var r, spec, const_vals, var heap);
+
+    var action_hits = array::new<i64>(var r);
+    var ai: i64 = 0;
+    while ai < spec.actions.len() {
+        action_hits.push(var r, 0);
+        ai = ai + 1;
+    }
+
+    var reach_hits = array::new<i64>(var r);
+    var ri: i64 = 0;
+    while ri < spec.reaches.len() {
+        reach_hits.push(var r, 0);
+        ri = ri + 1;
+    }
+
+    var first_inv = string::new(var r);
+    var first_trace = array::new<eval::TraceStep>(var r);
+
+    if init_states.len() == 0 or trace_count <= 0 {
+        return SimCoverage {
+            heap: move heap,
+            total_traces: 0,
+            total_steps: 0,
+            distinct_states: 0,
+            action_hits: move action_hits,
+            reach_hits: move reach_hits,
+            inv_violations: 0,
+            first_violation_inv: move first_inv,
+            first_violation_trace: move first_trace,
+        };
+    }
+
+    var seen_states = map::new<[]u8, i64>(var r);
+    var state_keys = array::new<string::String>(var r);
+    var distinct_states: i64 = 0;
+    var total_steps: i64 = 0;
+    var inv_violations: i64 = 0;
+
+    var seed_rng = base_seed + 0x9e3779b97f4a7c15;
+    let init_offset = cast<i64>(next_rand(var seed_rng) % cast<u64>(init_states.len()));
+
+    var ti: i64 = 0;
+    while ti < trace_count {
+        let trace_seed = base_seed + cast<u64>(ti) * 1000003 + 7;
+        var rng = trace_seed;
+        let init_pick = (ti + init_offset) % init_states.len();
+        var cur = array::new<i64>(var r);
+        if init_states.at(init_pick) |st| {
+            cur = eval::copy_vals(var r, st);
+        }
+
+        let ikey = sim_state_key(var r, cur);
+        if seen_states.get(ikey.as_bytes()) |cnt| {
+            seen_states.put(var r, ikey.as_bytes(), cnt + 1);
+        } else {
+            seen_states.put(var r, ikey.as_bytes(), 1);
+            state_keys.push(var r, move ikey);
+            distinct_states = distinct_states + 1;
+        }
+
+        var cur_trace = array::new<eval::TraceStep>(var r);
+        let init_ts = eval::TraceStep {
+            action_label: string::from_bytes(var r, "init"),
+            vals: eval::copy_vals(var r, cur),
+        };
+        cur_trace.push(var r, move init_ts);
+
+        var ii: i64 = 0;
+        while spec.invariants.at(ii) |inv| {
+            if !inv.has_prime {
+                if !eval::eval_prop_in_heap(var r, spec, inv.expr_id, const_vals, cur, cur, var heap) {
+                    inv_violations = inv_violations + 1;
+                    if first_inv.len() == 0 {
+                        first_inv = string::from_bytes(var r, inv.name.as_bytes());
+                        first_trace = clone_trace_steps(var r, cur_trace);
+                    }
+                }
+            }
+            ii = ii + 1;
+        }
+
+        ri = 0;
+        while spec.reaches.at(ri) |rc| {
+            if eval::eval_prop_in_heap(var r, spec, rc.expr_id, const_vals, cur, cur, var heap) {
+                if reach_hits.at_mut(ri) |var slot| {
+                    slot = slot + 1;
+                }
+            }
+            ri = ri + 1;
+        }
+
+        var si: i64 = 0;
+        while si < max_steps {
+            var all_cands = array::new<eval::StepCandidate>(var r);
+            var cand_actions = array::new<i64>(var r);
+            var cand_weights = array::new<u64>(var r);
+            var total_weight: u64 = 0;
+
+            ai = 0;
+            while spec.actions.at(ai) |act| {
+                let cands = eval::collect_action_steps_in_heap(var r, spec, act, const_vals, cur, var heap);
+                var act_cnt: i64 = 0;
+                if action_hits.get(ai) |ah| { act_cnt = ah; }
+                let act_bonus = cast<u64>(120 / (act_cnt + 1));
+
+                var ci: i64 = 0;
+                while cands.at(ci) |c| {
+                    let is_move = !states_equal(cur, c.post);
+                    let pkey = sim_state_key(var r, c.post);
+                    var post_visits: i64 = 0;
+                    if seen_states.get(pkey.as_bytes()) |pv| {
+                        post_visits = pv;
+                    }
+                    var w: u64 = if is_move { 10 } else { 1 };
+                    if post_visits == 0 {
+                        w = w + 200;
+                    } else if post_visits == 1 {
+                        w = w + 40;
+                    } else {
+                        w = w + cast<u64>(15 / (post_visits + 1));
+                    }
+                    w = w + act_bonus;
+
+                    let cp = eval::StepCandidate {
+                        action_name: string::from_bytes(var r, c.action_name.as_bytes()),
+                        param_vals: eval::copy_vals(var r, c.param_vals),
+                        label: string::from_bytes(var r, c.label.as_bytes()),
+                        post: eval::copy_vals(var r, c.post),
+                    };
+                    all_cands.push(var r, move cp);
+                    cand_actions.push(var r, ai);
+                    cand_weights.push(var r, w);
+                    total_weight = total_weight + w;
+                    ci = ci + 1;
+                }
+                ai = ai + 1;
+            }
+
+            if all_cands.len() == 0 {
+                si = max_steps;
+            } else {
+                var chosen_idx: i64 = all_cands.len() - 1;
+                if total_weight > 0 {
+                    let ticket = next_rand(var rng) % total_weight;
+                    var acc_w: u64 = 0;
+                    var wi: i64 = 0;
+                    var picked = false;
+                    while cand_weights.get(wi) |cw| {
+                        if !picked {
+                            acc_w = acc_w + cw;
+                            if ticket < acc_w {
+                                chosen_idx = wi;
+                                picked = true;
+                            }
+                        }
+                        wi = wi + 1;
+                    }
+                }
+
+                var chosen_ai: i64 = 0;
+                if cand_actions.get(chosen_idx) |cai| { chosen_ai = cai; }
+                if action_hits.at_mut(chosen_ai) |var slot| {
+                    slot = slot + 1;
+                }
+                total_steps = total_steps + 1;
+
+                var next_vals = array::new<i64>(var r);
+                var step_lbl = string::new(var r);
+                if all_cands.at(chosen_idx) |ch| {
+                    next_vals = eval::copy_vals(var r, ch.post);
+                    step_lbl.append_bytes(var r, ch.label.as_bytes());
+                }
+
+                let ts = eval::TraceStep {
+                    action_label: move step_lbl,
+                    vals: eval::copy_vals(var r, next_vals),
+                };
+                cur_trace.push(var r, move ts);
+
+                let nkey = sim_state_key(var r, next_vals);
+                if seen_states.get(nkey.as_bytes()) |cnt| {
+                    seen_states.put(var r, nkey.as_bytes(), cnt + 1);
+                } else {
+                    seen_states.put(var r, nkey.as_bytes(), 1);
+                    state_keys.push(var r, move nkey);
+                    distinct_states = distinct_states + 1;
+                }
+
+                ii = 0;
+                while spec.invariants.at(ii) |inv| {
+                    let holds = if inv.has_prime {
+                        eval::eval_prop_in_heap(var r, spec, inv.expr_id, const_vals, cur, next_vals, var heap)
+                    } else {
+                        eval::eval_prop_in_heap(var r, spec, inv.expr_id, const_vals, next_vals, next_vals, var heap)
+                    };
+                    if !holds {
+                        inv_violations = inv_violations + 1;
+                        if first_inv.len() == 0 {
+                            first_inv = string::from_bytes(var r, inv.name.as_bytes());
+                            first_trace = clone_trace_steps(var r, cur_trace);
+                        }
+                    }
+                    ii = ii + 1;
+                }
+
+                ri = 0;
+                while spec.reaches.at(ri) |rc| {
+                    if eval::eval_prop_in_heap(var r, spec, rc.expr_id, const_vals, next_vals, next_vals, var heap) {
+                        if reach_hits.at_mut(ri) |var slot| {
+                            slot = slot + 1;
+                        }
+                    }
+                    ri = ri + 1;
+                }
+
+                cur = move next_vals;
+                si = si + 1;
+            }
+        }
+        ti = ti + 1;
+    }
+
+    return SimCoverage {
+        heap: move heap,
+        total_traces: trace_count,
+        total_steps: total_steps,
+        distinct_states: distinct_states,
+        action_hits: move action_hits,
+        reach_hits: move reach_hits,
+        inv_violations: inv_violations,
+        first_violation_inv: move first_inv,
+        first_violation_trace: move first_trace,
+    };
+}
+
+/// Reads a scalar state variable value from a flat slot vector.
+pub fn state_var(spec: ast::Spec, vals: array::Array<i64>, name: []u8) -> i64 {
+    let vi = ast::find_var(spec, name);
+    if vi < 0 {
+        return 0;
+    }
+    let off = ast::var_slot_offset(spec, vi);
+    if vals.get(off) |v| {
+        return v;
+    }
+    return 0;
+}
+
+/// Reads an array element from a flat slot vector.
+pub fn state_elem(spec: ast::Spec, vals: array::Array<i64>, name: []u8, idx: i64) -> i64 {
+    let vi = ast::find_var(spec, name);
+    if vi < 0 {
+        return 0;
+    }
+    let off = ast::var_slot_offset(spec, vi);
+    if vals.get(off + idx) |v| {
+        return v;
+    }
+    return 0;
+}
+
+fn append_json_str(var r: mem::Region, var out: string::String, s: []u8) -> void {
+    out.append_byte(var r, 34);
+    var i: i64 = 0;
+    let n = mem::len(s);
+    while i < n {
+        let ch = s[i];
+        if ch == 34 {
+            out.append_bytes(var r, "\\\"");
+        } else if ch == 92 {
+            out.append_bytes(var r, "\\\\");
+        } else if ch == 10 {
+            out.append_bytes(var r, "\\n");
+        } else if ch == 13 {
+            out.append_bytes(var r, "\\r");
+        } else if ch == 9 {
+            out.append_bytes(var r, "\\t");
+        } else if ch < 32 {
+            out.append_bytes(var r, "\\u00");
+            let hi = ch / 16;
+            let lo = ch % 16;
+            out.append_byte(var r, if hi < 10 { 48 + hi } else { 87 + hi });
+            out.append_byte(var r, if lo < 10 { 48 + lo } else { 87 + lo });
+        } else {
+            out.append_byte(var r, ch);
+        }
+        i = i + 1;
+    }
+    out.append_byte(var r, 34);
+}
+
+fn append_typed_val_json(
+    var r: mem::Region,
+    var out: string::String,
+    spec: ast::Spec,
+    heap: eval::ValHeap,
+    vd: ast::VarDecl,
+    v: i64,
+) -> void {
+    match vd.ty {
+        Int => fmt::append_i64(var r, var out, v),
+        Bool => out.append_bytes(var r, if v != 0 { "true" } else { "false" }),
+        Enum => {
+            let s = eval::format_scalar_val_with_heap(var r, spec, heap, vd, v);
+            append_json_str(var r, var out, s.as_bytes());
+        },
+        Data => {
+            let s = eval::format_scalar_val_with_heap(var r, spec, heap, vd, v);
+            append_json_str(var r, var out, s.as_bytes());
+        },
+        MapInt => {
+            let s = eval::format_scalar_val_with_heap(var r, spec, heap, vd, v);
+            append_json_str(var r, var out, s.as_bytes());
+        },
+        SetInt => {
+            let s = eval::format_scalar_val_with_heap(var r, spec, heap, vd, v);
+            append_json_str(var r, var out, s.as_bytes());
+        },
+    }
+}
+
+fn append_state_json(
+    var r: mem::Region,
+    var out: string::String,
+    spec: ast::Spec,
+    heap: eval::ValHeap,
+    vals: array::Array<i64>,
+) -> void {
+    out.append_byte(var r, 123);
+    var vi: i64 = 0;
+    while spec.vars.at(vi) |vd| {
+        if vi > 0 { out.append_byte(var r, 44); }
+        append_json_str(var r, var out, vd.name.as_bytes());
+        out.append_byte(var r, 58);
+        let off = ast::var_slot_offset(spec, vi);
+        if vd.array_len <= 0 {
+            var v: i64 = 0;
+            if vals.get(off) |vv| { v = vv; }
+            append_typed_val_json(var r, var out, spec, heap, vd, v);
+        } else {
+            out.append_byte(var r, 91);
+            var k: i64 = 0;
+            while k < vd.array_len {
+                if k > 0 { out.append_byte(var r, 44); }
+                var v: i64 = 0;
+                if vals.get(off + k) |vv| { v = vv; }
+                append_typed_val_json(var r, var out, spec, heap, vd, v);
+                k = k + 1;
+            }
+            out.append_byte(var r, 93);
+        }
+        vi = vi + 1;
+    }
+    out.append_byte(var r, 125);
+}
+
+fn find_action_idx(spec: ast::Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.actions.at(i) |act| {
+        if mem::equal_bytes(act.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Serializes a TraceSuite into JSON compatible with conformance replay harnesses.
+pub fn suite_to_json(var r: mem::Region, spec: ast::Spec, suite: TraceSuite) -> string::String {
+    var out = string::new(var r);
+    out.append_bytes(var r, "{\"spec\":");
+    append_json_str(var r, var out, spec.name.as_bytes());
+    out.append_bytes(var r, ",\"consts\":{");
+    var ci: i64 = 0;
+    while spec.consts.at(ci) |cd| {
+        if ci > 0 { out.append_byte(var r, 44); }
+        append_json_str(var r, var out, cd.name.as_bytes());
+        out.append_byte(var r, 58);
+        var cv: i64 = 0;
+        if suite.const_vals.get(ci) |v| { cv = v; }
+        append_typed_val_json(var r, var out, spec, suite.heap, cd, cv);
+        ci = ci + 1;
+    }
+    out.append_bytes(var r, "},\"traces\":[");
+    var ti: i64 = 0;
+    while suite.traces.at(ti) |tr| {
+        if ti > 0 { out.append_byte(var r, 44); }
+        out.append_bytes(var r, "{\"seed\":");
+        fmt::append_u64(var r, var out, tr.seed);
+        out.append_bytes(var r, ",\"init\":");
+        append_state_json(var r, var out, spec, suite.heap, tr.init_vals);
+        out.append_bytes(var r, ",\"steps\":[");
+        var si: i64 = 0;
+        while tr.steps.at(si) |st| {
+            if si > 0 { out.append_byte(var r, 44); }
+            out.append_bytes(var r, "{\"action\":");
+            append_json_str(var r, var out, st.action_name.as_bytes());
+            out.append_bytes(var r, ",\"params\":[");
+            let aidx = if st.action_idx >= 0 and st.action_idx < spec.actions.len() {
+                st.action_idx
+            } else {
+                find_action_idx(spec, st.action_name.as_bytes())
+            };
+            var pi: i64 = 0;
+            while st.param_vals.get(pi) |pv| {
+                if pi > 0 { out.append_byte(var r, 44); }
+                var serialized = false;
+                if aidx >= 0 {
+                    if spec.actions.at(aidx) |act| {
+                        if act.params.at(pi) |pm| {
+                            append_typed_val_json(var r, var out, spec, suite.heap, pm, pv);
+                            serialized = true;
+                        }
+                    }
+                }
+                if !serialized {
+                    fmt::append_i64(var r, var out, pv);
+                }
+                pi = pi + 1;
+            }
+            out.append_bytes(var r, "],\"state\":");
+            append_state_json(var r, var out, spec, suite.heap, st.post_vals);
+            out.append_byte(var r, 125);
+            si = si + 1;
+        }
+        out.append_bytes(var r, "]}");
+        ti = ti + 1;
+    }
+    out.append_bytes(var r, "]}\n");
+    return move out;
+}

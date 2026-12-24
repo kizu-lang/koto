@@ -1,0 +1,119 @@
+spec Agreement
+
+enum State { Draft, Offered, Active, Suspended, Ended }
+enum Event { Offer, Accept, Reject, Suspend, Resume, Terminate }
+enum Outcome { Applied, Refused }
+
+def next_state(s: State, e: Event) -> State {
+    match s {
+        State::Draft => match e {
+            Event::Offer => State::Offered,
+            _ => State::Draft
+        },
+        State::Offered => match e {
+            Event::Accept => State::Active,
+            Event::Reject => State::Draft,
+            _ => State::Offered
+        },
+        State::Active => match e {
+            Event::Suspend => State::Suspended,
+            Event::Terminate => State::Ended,
+            _ => State::Active
+        },
+        State::Suspended => match e {
+            Event::Resume => State::Active,
+            Event::Terminate => State::Ended,
+            _ => State::Suspended
+        },
+        State::Ended => State::Ended
+    }
+}
+
+def is_valid_move(s: State, e: Event) -> bool {
+    match s {
+        State::Draft => e == Event::Offer,
+        State::Offered => e == Event::Accept or e == Event::Reject,
+        State::Active => e == Event::Suspend or e == Event::Terminate,
+        State::Suspended => e == Event::Resume or e == Event::Terminate,
+        State::Ended => false
+    }
+}
+
+var state: State
+var last_event: Event
+var last_outcome: Outcome
+
+init {
+    state == State::Draft
+    last_event == Event::Offer
+    last_outcome == Outcome::Refused
+}
+
+action send(e: Event) {
+    let valid = is_valid_move(state, e)
+    last_event' = e
+    if valid {
+        state' = next_state(state, e)
+        last_outcome' = Outcome::Applied
+    } else {
+        last_outcome' = Outcome::Refused
+    }
+}
+
+invariant ended_absorbing {
+    state == State::Ended => (state' == State::Ended and last_outcome' == Outcome::Refused)
+}
+
+invariant active_only_by_acceptance {
+    state' == State::Active => (
+        state == State::Active
+        or (state == State::Offered and last_event' == Event::Accept)
+        or (state == State::Suspended and last_event' == Event::Resume)
+    )
+}
+
+invariant terminate_needs_agreement {
+    (last_event' == Event::Terminate and last_outcome' == Outcome::Applied) => (
+        state == State::Active or state == State::Suspended
+    )
+}
+
+reach can_activate { state == State::Active }
+reach can_suspend { state == State::Suspended }
+reach can_end { state == State::Ended }
+
+liveness always_enabled { no_deadlock }
+
+prove inductive {
+    ended_absorbing
+    active_only_by_acceptance
+    terminate_needs_agreement
+}
+
+mutant allow_terminate_draft {
+    override action send(e: Event) {
+        let valid = is_valid_move(state, e) or (state == State::Draft and e == Event::Terminate)
+        last_event' = e
+        if valid {
+            state' = if state == State::Draft and e == Event::Terminate then State::Ended else next_state(state, e)
+            last_outcome' = Outcome::Applied
+        } else {
+            last_outcome' = Outcome::Refused
+        }
+    }
+    expect_fail terminate_needs_agreement
+}
+
+mutant allow_reopen_ended {
+    override action send(e: Event) {
+        let valid = is_valid_move(state, e) or (state == State::Ended and e == Event::Offer)
+        last_event' = e
+        if valid {
+            state' = if state == State::Ended and e == Event::Offer then State::Offered else next_state(state, e)
+            last_outcome' = Outcome::Applied
+        } else {
+            last_outcome' = Outcome::Refused
+        }
+    }
+    expect_fail ended_absorbing
+}

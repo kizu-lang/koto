@@ -1,0 +1,2305 @@
+import std::array;
+import std::fmt;
+import std::mem;
+import std::string;
+
+fn limb_base() -> i64 {
+    return 1000000000;
+}
+
+/// Arbitrary-precision signed integer represented in little-endian base 10^9 limbs.
+pub struct BigInt {
+    pub neg: bool,
+    pub limbs: array::Array<i64>,
+}
+
+/// Exact quotient and remainder pair produced by arbitrary-precision integer division.
+pub struct BigDivRem {
+    pub quot: BigInt,
+    pub rem: BigInt,
+}
+
+/// Canonical arbitrary-precision rational number with positive denominator and coprime numerator.
+pub struct BigRat {
+    pub num: BigInt,
+    pub den: BigInt,
+}
+
+fn normalize_limbs(var limbs: array::Array<i64>) -> void {
+    while limbs.len() > 0 {
+        let top = limbs.get_or_panic(limbs.len() - 1);
+        if top != 0 {
+            break;
+        }
+        let _ = limbs.pop();
+    }
+}
+
+fn make_bigint(var r: mem::Region, neg: bool, move limbs: array::Array<i64>) -> BigInt {
+    let _ = r.chunk_count();
+    var out = move limbs;
+    normalize_limbs(var out);
+    let is_neg = if out.len() == 0 { false } else { neg };
+    return BigInt {
+        neg: is_neg,
+        limbs: move out,
+    };
+}
+
+fn zeros_array(var r: mem::Region, count: i64) -> array::Array<i64> {
+    var out = array::with_capacity<i64>(var r, count);
+    var i: i64 = 0;
+    while i < count {
+        out.push(var r, 0);
+        i = i + 1;
+    }
+    return move out;
+}
+
+/// Constructs the canonical arbitrary-precision integer zero.
+pub fn big_zero(var r: mem::Region) -> BigInt {
+    return BigInt {
+        neg: false,
+        limbs: array::new<i64>(var r),
+    };
+}
+
+/// Converts a signed 64-bit integer into a canonical BigInt without overflow on i64::MIN.
+pub fn big_from_i64(var r: mem::Region, val: i64) -> BigInt {
+    if val == 0 {
+        return big_zero(var r);
+    }
+    let is_neg = val < 0;
+    let min_i64: i64 = -9223372036854775807 - 1;
+    var mag: u64 = 0;
+    if val == min_i64 {
+        mag = 9223372036854775808;
+    } else if val < 0 {
+        mag = cast<u64>(0 - val);
+    } else {
+        mag = cast<u64>(val);
+    }
+    var cap: i64 = 1;
+    if mag >= 1000000000000000000 {
+        cap = 3;
+    } else if mag >= 1000000000 {
+        cap = 2;
+    }
+    var limbs = array::with_capacity<i64>(var r, cap);
+    let b: u64 = 1000000000;
+    while mag > 0 {
+        limbs.push(var r, cast<i64>(mag % b));
+        mag = mag / b;
+    }
+    return make_bigint(var r, is_neg, move limbs);
+}
+
+/// Parses an arbitrary-length signed decimal string into a BigInt, returning null on invalid syntax.
+pub fn big_parse(var r: mem::Region, s: []u8) -> ?BigInt {
+    let n = mem::len(s);
+    if n == 0 {
+        return null;
+    }
+    var idx: i64 = 0;
+    var is_neg = false;
+    if s[0] == 45 {
+        is_neg = true;
+        idx = 1;
+    } else if s[0] == 43 {
+        idx = 1;
+    }
+    if idx >= n {
+        return null;
+    }
+    var check_i = idx;
+    while check_i < n {
+        let ch = s[check_i];
+        if ch < 48 or ch > 57 {
+            return null;
+        }
+        check_i = check_i + 1;
+    }
+    while idx < n and s[idx] == 48 {
+        idx = idx + 1;
+    }
+    if idx >= n {
+        return big_zero(var r);
+    }
+    var limbs = array::new<i64>(var r);
+    var end_pos = n;
+    while end_pos > idx {
+        let start_pos = if end_pos - 9 > idx { end_pos - 9 } else { idx };
+        var chunk_val: i64 = 0;
+        var p = start_pos;
+        while p < end_pos {
+            chunk_val = chunk_val * 10 + cast<i64>(s[p] - 48);
+            p = p + 1;
+        }
+        limbs.push(var r, chunk_val);
+        end_pos = start_pos;
+    }
+    return make_bigint(var r, is_neg, move limbs);
+}
+
+/// Deep-clones a BigInt into Region r.
+pub fn big_clone(var r: mem::Region, a: BigInt) -> BigInt {
+    return BigInt {
+        neg: a.neg,
+        limbs: a.limbs.clone(var r),
+    };
+}
+
+/// Reports whether a BigInt equals zero.
+pub fn big_is_zero(a: BigInt) -> bool {
+    return a.limbs.len() == 0;
+}
+
+/// Reports whether a BigInt equals positive one.
+pub fn big_is_one(a: BigInt) -> bool {
+    return !a.neg and a.limbs.len() == 1 and a.limbs.get_or_panic(0) == 1;
+}
+
+/// Compares magnitudes |a| and |b|, returning -1, 0, or 1.
+pub fn big_cmp_abs(a: BigInt, b: BigInt) -> i64 {
+    let la = a.limbs.len();
+    let lb = b.limbs.len();
+    if la < lb {
+        return -1;
+    }
+    if la > lb {
+        return 1;
+    }
+    var i = la - 1;
+    while i >= 0 {
+        let va = a.limbs.get_or_panic(i);
+        let vb = b.limbs.get_or_panic(i);
+        if va < vb {
+            return -1;
+        }
+        if va > vb {
+            return 1;
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+/// Compares signed BigInts a and b, returning -1, 0, or 1.
+pub fn big_cmp(a: BigInt, b: BigInt) -> i64 {
+    if a.neg and !b.neg {
+        return -1;
+    }
+    if !a.neg and b.neg {
+        return 1;
+    }
+    let c = big_cmp_abs(a, b);
+    return if a.neg { 0 - c } else { c };
+}
+
+/// Returns the absolute value |a| in Region r.
+pub fn big_abs(var r: mem::Region, a: BigInt) -> BigInt {
+    return BigInt {
+        neg: false,
+        limbs: a.limbs.clone(var r),
+    };
+}
+
+/// Returns the arithmetic negation -a in Region r.
+pub fn big_neg(var r: mem::Region, a: BigInt) -> BigInt {
+    if big_is_zero(a) {
+        return big_zero(var r);
+    }
+    return BigInt {
+        neg: !a.neg,
+        limbs: a.limbs.clone(var r),
+    };
+}
+
+fn add_abs_limbs(var r: mem::Region, a: BigInt, b: BigInt) -> array::Array<i64> {
+    let la = a.limbs.len();
+    let lb = b.limbs.len();
+    let max_len = if la > lb { la } else { lb };
+    var out = array::with_capacity<i64>(var r, max_len + 1);
+    let base = limb_base();
+    var carry: i64 = 0;
+    var i: i64 = 0;
+    while i < max_len {
+        let va = if i < la { a.limbs.get_or_panic(i) } else { 0 };
+        let vb = if i < lb { b.limbs.get_or_panic(i) } else { 0 };
+        var sum = va + vb + carry;
+        if sum >= base {
+            sum = sum - base;
+            carry = 1;
+        } else {
+            carry = 0;
+        }
+        out.push(var r, sum);
+        i = i + 1;
+    }
+    if carry > 0 {
+        out.push(var r, carry);
+    }
+    normalize_limbs(var out);
+    return move out;
+}
+
+fn sub_abs_limbs(var r: mem::Region, a: BigInt, b: BigInt) -> array::Array<i64> {
+    let la = a.limbs.len();
+    let lb = b.limbs.len();
+    var out = array::with_capacity<i64>(var r, la);
+    let base = limb_base();
+    var borrow: i64 = 0;
+    var i: i64 = 0;
+    while i < la {
+        let va = a.limbs.get_or_panic(i);
+        let vb = if i < lb { b.limbs.get_or_panic(i) } else { 0 };
+        var diff = va - vb - borrow;
+        if diff < 0 {
+            diff = diff + base;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        out.push(var r, diff);
+        i = i + 1;
+    }
+    normalize_limbs(var out);
+    return move out;
+}
+
+/// Computes the exact signed sum a + b.
+pub fn big_add(var r: mem::Region, a: BigInt, b: BigInt) -> BigInt {
+    if big_is_zero(a) {
+        return big_clone(var r, b);
+    }
+    if big_is_zero(b) {
+        return big_clone(var r, a);
+    }
+    if a.neg == b.neg {
+        let limbs = add_abs_limbs(var r, a, b);
+        return make_bigint(var r, a.neg, move limbs);
+    }
+    let c = big_cmp_abs(a, b);
+    if c == 0 {
+        return big_zero(var r);
+    }
+    if c > 0 {
+        let limbs = sub_abs_limbs(var r, a, b);
+        return make_bigint(var r, a.neg, move limbs);
+    }
+    let limbs = sub_abs_limbs(var r, b, a);
+    return make_bigint(var r, b.neg, move limbs);
+}
+
+/// Computes the exact signed difference a - b.
+pub fn big_sub(var r: mem::Region, a: BigInt, b: BigInt) -> BigInt {
+    if big_is_zero(b) {
+        return big_clone(var r, a);
+    }
+    if big_is_zero(a) {
+        return big_neg(var r, b);
+    }
+    if a.neg != b.neg {
+        let limbs = add_abs_limbs(var r, a, b);
+        return make_bigint(var r, a.neg, move limbs);
+    }
+    let c = big_cmp_abs(a, b);
+    if c == 0 {
+        return big_zero(var r);
+    }
+    if c > 0 {
+        let limbs = sub_abs_limbs(var r, a, b);
+        return make_bigint(var r, a.neg, move limbs);
+    }
+    let limbs = sub_abs_limbs(var r, b, a);
+    return make_bigint(var r, !a.neg, move limbs);
+}
+
+fn mul_abs_scalar(var r: mem::Region, a: BigInt, factor: i64) -> BigInt {
+    if big_is_zero(a) or factor == 0 {
+        return big_zero(var r);
+    }
+    if factor == 1 {
+        return big_abs(var r, a);
+    }
+    let la = a.limbs.len();
+    var out = array::with_capacity<i64>(var r, la + 1);
+    let base = limb_base();
+    var carry: i64 = 0;
+    var i: i64 = 0;
+    while i < la {
+        let cur = a.limbs.get_or_panic(i) * factor + carry;
+        out.push(var r, cur % base);
+        carry = cur / base;
+        i = i + 1;
+    }
+    if carry > 0 {
+        out.push(var r, carry);
+    }
+    return make_bigint(var r, false, move out);
+}
+
+struct ScalarDivRem {
+    quot: BigInt,
+    rem: i64,
+}
+
+fn div_abs_scalar_rem(var r: mem::Region, a: BigInt, divisor: i64) -> ScalarDivRem {
+    if big_is_zero(a) {
+        return ScalarDivRem {
+            quot: big_zero(var r),
+            rem: 0,
+        };
+    }
+    let m = a.limbs.len();
+    var q_limbs = zeros_array(var r, m);
+    let base = limb_base();
+    var rem_val: i64 = 0;
+    var i = m - 1;
+    {
+        let q_slice = q_limbs.as_mut_slice();
+        while i >= 0 {
+            let cur = rem_val * base + a.limbs.get_or_panic(i);
+            q_slice[i] = cur / divisor;
+            rem_val = cur % divisor;
+            i = i - 1;
+        }
+    }
+    let q = make_bigint(var r, false, move q_limbs);
+    return ScalarDivRem {
+        quot: move q,
+        rem: rem_val,
+    };
+}
+
+fn div_abs_scalar(var r: mem::Region, a: BigInt, divisor: i64) -> BigDivRem {
+    let dr = div_abs_scalar_rem(var r, a, divisor);
+    let rm = big_from_i64(var r, dr.rem);
+    return BigDivRem {
+        quot: move dr.quot,
+        rem: move rm,
+    };
+}
+
+fn shift_add_limb(var r: mem::Region, a: BigInt, digit: i64) -> BigInt {
+    if big_is_zero(a) {
+        return big_from_i64(var r, digit);
+    }
+    let la = a.limbs.len();
+    var out = array::with_capacity<i64>(var r, la + 1);
+    out.push(var r, digit);
+    var i: i64 = 0;
+    while i < la {
+        out.push(var r, a.limbs.get_or_panic(i));
+        i = i + 1;
+    }
+    return make_bigint(var r, false, move out);
+}
+
+/// Computes the exact signed product a * b.
+pub fn big_mul(var r: mem::Region, a: BigInt, b: BigInt) -> BigInt {
+    if big_is_zero(a) or big_is_zero(b) {
+        return big_zero(var r);
+    }
+    let la = a.limbs.len();
+    let lb = b.limbs.len();
+    let base = limb_base();
+    if la <= 6 and lb <= 6 {
+        var buf = [12]i64{};
+        let sa = a.limbs.as_slice();
+        let sb = b.limbs.as_slice();
+        var i: i64 = 0;
+        while i < la {
+            let ai = sa[i];
+            if ai != 0 {
+                var carry: i64 = 0;
+                var j: i64 = 0;
+                while j < lb {
+                    let cur = buf[i + j] + ai * sb[j] + carry;
+                    buf[i + j] = cur % base;
+                    carry = cur / base;
+                    j = j + 1;
+                }
+                if carry > 0 {
+                    buf[i + lb] = buf[i + lb] + carry;
+                }
+            }
+            i = i + 1;
+        }
+        var top = la + lb;
+        while top > 0 and buf[top - 1] == 0 {
+            top = top - 1;
+        }
+        if top == 0 {
+            return big_zero(var r);
+        }
+        var out_small = array::with_capacity<i64>(var r, top);
+        var k: i64 = 0;
+        while k < top {
+            out_small.push(var r, buf[k]);
+            k = k + 1;
+        }
+        return BigInt {
+            neg: a.neg != b.neg,
+            limbs: move out_small,
+        };
+    }
+    var out = zeros_array(var r, la + lb);
+    {
+        let sa = a.limbs.as_slice();
+        let sb = b.limbs.as_slice();
+        let s = out.as_mut_slice();
+        var i: i64 = 0;
+        while i < la {
+            let ai = sa[i];
+            if ai != 0 {
+                var carry: i64 = 0;
+                var j: i64 = 0;
+                while j < lb {
+                    let cur = s[i + j] + ai * sb[j] + carry;
+                    s[i + j] = cur % base;
+                    carry = cur / base;
+                    j = j + 1;
+                }
+                if carry > 0 {
+                    s[i + lb] = s[i + lb] + carry;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return make_bigint(var r, a.neg != b.neg, move out);
+}
+
+fn count_trailing_zero_limbs(a: BigInt) -> i64 {
+    let la = a.limbs.len();
+    var k: i64 = 0;
+    while k < la {
+        if a.limbs.get_or_panic(k) != 0 {
+            break;
+        }
+        k = k + 1;
+    }
+    return k;
+}
+
+/// Returns the number of trailing zero base-10^9 limbs in a (0 when a == 0).
+pub fn big_trailing_zero_limbs(a: BigInt) -> i64 {
+    return count_trailing_zero_limbs(a);
+}
+
+fn drop_low_limbs_abs(var r: mem::Region, a: BigInt, drop_k: i64) -> BigInt {
+    if drop_k <= 0 {
+        return big_abs(var r, a);
+    }
+    let la = a.limbs.len();
+    if drop_k >= la {
+        return big_zero(var r);
+    }
+    var out = array::with_capacity<i64>(var r, la - drop_k);
+    var i = drop_k;
+    while i < la {
+        out.push(var r, a.limbs.get_or_panic(i));
+        i = i + 1;
+    }
+    return make_bigint(var r, false, move out);
+}
+
+fn div_rem_abs(var r: mem::Region, u: BigInt, v: BigInt) -> BigDivRem {
+    let cmp_uv = big_cmp_abs(u, v);
+    if cmp_uv < 0 {
+        return BigDivRem {
+            quot: big_zero(var r),
+            rem: big_abs(var r, u),
+        };
+    }
+    if cmp_uv == 0 {
+        return BigDivRem {
+            quot: big_from_i64(var r, 1),
+            rem: big_zero(var r),
+        };
+    }
+    let n = v.limbs.len();
+    if n == 1 {
+        return div_abs_scalar(var r, u, v.limbs.get_or_panic(0));
+    }
+    let zv = count_trailing_zero_limbs(v);
+    if zv > 0 {
+        let zu = count_trailing_zero_limbs(u);
+        let common_z = if zu < zv { zu } else { zv };
+        if common_z > 0 {
+            let u_sh = drop_low_limbs_abs(var r, u, common_z);
+            let v_sh = drop_low_limbs_abs(var r, v, common_z);
+            let sub_dr = div_rem_abs(var r, u_sh, v_sh);
+            let true_rem_sh = big_shl_limbs(var r, sub_dr.rem, common_z);
+            return BigDivRem {
+                quot: move sub_dr.quot,
+                rem: move true_rem_sh,
+            };
+        }
+    }
+    let base = limb_base();
+    let v_last = v.limbs.get_or_panic(n - 1);
+    let scale = base / (v_last + 1);
+    let un = mul_abs_scalar(var r, u, scale);
+    let vn = mul_abs_scalar(var r, v, scale);
+    let vn_top = vn.limbs.get_or_panic(n - 1);
+    let um = un.limbs.len();
+    var q_limbs = zeros_array(var r, um);
+    var rem = big_zero(var r);
+    var i = um - 1;
+    while i >= 0 {
+        rem = shift_add_limb(var r, rem, un.limbs.get_or_panic(i));
+        if big_cmp_abs(rem, vn) >= 0 {
+            let hi_limb = if rem.limbs.len() > n { rem.limbs.get_or_panic(n) } else { 0 };
+            let lo_limb = rem.limbs.get_or_panic(n - 1);
+            let rem_top = hi_limb * base + lo_limb;
+            var q_hat = rem_top / vn_top;
+            if q_hat >= base {
+                q_hat = base - 1;
+            }
+            var prod = mul_abs_scalar(var r, vn, q_hat);
+            while big_cmp_abs(rem, prod) < 0 {
+                q_hat = q_hat - 1;
+                let sub_p = sub_abs_limbs(var r, prod, vn);
+                prod = make_bigint(var r, false, move sub_p);
+            }
+            let sub_r = sub_abs_limbs(var r, rem, prod);
+            rem = make_bigint(var r, false, move sub_r);
+            let qs = q_limbs.as_mut_slice();
+            qs[i] = q_hat;
+        }
+        i = i - 1;
+    }
+    var true_rem = move rem;
+    if scale > 1 {
+        let dr = div_abs_scalar(var r, true_rem, scale);
+        true_rem = move dr.quot;
+    }
+    let q_out = make_bigint(var r, false, move q_limbs);
+    return BigDivRem {
+        quot: move q_out,
+        rem: move true_rem,
+    };
+}
+
+/// Computes truncated division a = quot * b + rem with |rem| < |b|, returning null if b == 0.
+pub fn big_div_rem(var r: mem::Region, a: BigInt, b: BigInt) -> ?BigDivRem {
+    if big_is_zero(b) {
+        return null;
+    }
+    if big_is_zero(a) {
+        return BigDivRem {
+            quot: big_zero(var r),
+            rem: big_zero(var r),
+        };
+    }
+    let abs_dr = div_rem_abs(var r, a, b);
+    let q_neg = a.neg != b.neg;
+    let r_neg = a.neg;
+    let q_out = make_bigint(var r, q_neg, move abs_dr.quot.limbs);
+    let r_out = make_bigint(var r, r_neg, move abs_dr.rem.limbs);
+    return BigDivRem {
+        quot: move q_out,
+        rem: move r_out,
+    };
+}
+
+/// Computes exact floor(a / b) toward -infinity, returning null if b == 0.
+pub fn big_div_floor(var r: mem::Region, a: BigInt, b: BigInt) -> ?BigInt {
+    if big_div_rem(var r, a, b) |dr| {
+        if !big_is_zero(dr.rem) and (a.neg != b.neg) {
+            let one = big_from_i64(var r, 1);
+            return big_sub(var r, dr.quot, one);
+        }
+        return move dr.quot;
+    }
+    return null;
+}
+
+/// Computes exact ceil(a / b) toward +infinity, returning null if b == 0.
+pub fn big_div_ceil(var r: mem::Region, a: BigInt, b: BigInt) -> ?BigInt {
+    if big_div_rem(var r, a, b) |dr| {
+        if !big_is_zero(dr.rem) and (a.neg == b.neg) {
+            let one = big_from_i64(var r, 1);
+            return big_add(var r, dr.quot, one);
+        }
+        return move dr.quot;
+    }
+    return null;
+}
+
+/// Multiplies a BigInt by a signed 64-bit integer factor.
+pub fn big_mul_i64(var r: mem::Region, a: BigInt, factor: i64) -> BigInt {
+    if big_is_zero(a) or factor == 0 {
+        return big_zero(var r);
+    }
+    if factor > -1000000000 and factor < 1000000000 {
+        let f_neg = factor < 0;
+        let f_abs = if f_neg { 0 - factor } else { factor };
+        let prod = mul_abs_scalar(var r, a, f_abs);
+        return make_bigint(var r, a.neg != f_neg, move prod.limbs);
+    }
+    let fb = big_from_i64(var r, factor);
+    return big_mul(var r, a, fb);
+}
+
+/// Computes exact floor(a / divisor) for divisor > 0, returning null if divisor <= 0.
+pub fn big_div_floor_pos_i64(var r: mem::Region, a: BigInt, divisor: i64) -> ?BigInt {
+    if divisor <= 0 {
+        return null;
+    }
+    if big_is_zero(a) {
+        return big_zero(var r);
+    }
+    if divisor < 1000000000 {
+        let dr = div_abs_scalar_rem(var r, a, divisor);
+        if !a.neg {
+            return move dr.quot;
+        }
+        if dr.rem == 0 {
+            return make_bigint(var r, true, move dr.quot.limbs);
+        }
+        let one = big_from_i64(var r, 1);
+        let qp1 = big_add(var r, dr.quot, one);
+        return make_bigint(var r, true, move qp1.limbs);
+    }
+    let db = big_from_i64(var r, divisor);
+    return big_div_floor(var r, a, db);
+}
+
+/// Computes exact ceil(a / divisor) for divisor > 0, returning null if divisor <= 0.
+pub fn big_div_ceil_pos_i64(var r: mem::Region, a: BigInt, divisor: i64) -> ?BigInt {
+    if divisor <= 0 {
+        return null;
+    }
+    if big_is_zero(a) {
+        return big_zero(var r);
+    }
+    if divisor < 1000000000 {
+        let dr = div_abs_scalar_rem(var r, a, divisor);
+        if a.neg {
+            return make_bigint(var r, true, move dr.quot.limbs);
+        }
+        if dr.rem == 0 {
+            return move dr.quot;
+        }
+        let one = big_from_i64(var r, 1);
+        return big_add(var r, dr.quot, one);
+    }
+    let db = big_from_i64(var r, divisor);
+    return big_div_ceil(var r, a, db);
+}
+
+/// Converts a BigInt with magnitude < 10^18 to i64, returning null if out of range.
+pub fn big_to_i64_checked(a: BigInt) -> ?i64 {
+    let len = a.limbs.len();
+    if len == 0 {
+        return 0;
+    }
+    if len == 1 {
+        let v = a.limbs.get_or_panic(0);
+        return if a.neg { 0 - v } else { v };
+    }
+    if len == 2 {
+        let v = a.limbs.get_or_panic(1) * 1000000000 + a.limbs.get_or_panic(0);
+        return if a.neg { 0 - v } else { v };
+    }
+    return null;
+}
+
+/// Multiplies a BigInt by 10^(9 * add_limbs) in O(len) by prepending zero limbs.
+pub fn big_shl_limbs(var r: mem::Region, a: BigInt, add_limbs: i64) -> BigInt {
+    if add_limbs <= 0 or big_is_zero(a) {
+        return big_clone(var r, a);
+    }
+    let la = a.limbs.len();
+    var out = array::with_capacity<i64>(var r, la + add_limbs);
+    var i: i64 = 0;
+    while i < add_limbs {
+        out.push(var r, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < la {
+        out.push(var r, a.limbs.get_or_panic(i));
+        i = i + 1;
+    }
+    return make_bigint(var r, a.neg, move out);
+}
+
+/// Computes exact floor(a / 10^(9 * drop_limbs)) in O(len) without multi-limb division.
+pub fn big_shr_limbs_floor(var r: mem::Region, a: BigInt, drop_limbs: i64) -> BigInt {
+    if drop_limbs <= 0 or big_is_zero(a) {
+        return big_clone(var r, a);
+    }
+    let la = a.limbs.len();
+    var has_rem = false;
+    if a.neg {
+        let lim = if drop_limbs < la { drop_limbs } else { la };
+        var k: i64 = 0;
+        while k < lim {
+            if a.limbs.get_or_panic(k) != 0 {
+                has_rem = true;
+                break;
+            }
+            k = k + 1;
+        }
+    }
+    var q_limbs = array::new<i64>(var r);
+    if la > drop_limbs {
+        q_limbs = array::with_capacity<i64>(var r, la - drop_limbs);
+        var i = drop_limbs;
+        while i < la {
+            q_limbs.push(var r, a.limbs.get_or_panic(i));
+            i = i + 1;
+        }
+    }
+    let q_abs = make_bigint(var r, false, move q_limbs);
+    if !a.neg {
+        return move q_abs;
+    }
+    if !has_rem {
+        return make_bigint(var r, true, move q_abs.limbs);
+    }
+    let one = big_from_i64(var r, 1);
+    let qp1 = big_add(var r, q_abs, one);
+    return make_bigint(var r, true, move qp1.limbs);
+}
+
+/// Computes exact ceil(a / 10^(9 * drop_limbs)) in O(len) without multi-limb division.
+pub fn big_shr_limbs_ceil(var r: mem::Region, a: BigInt, drop_limbs: i64) -> BigInt {
+    if drop_limbs <= 0 or big_is_zero(a) {
+        return big_clone(var r, a);
+    }
+    let la = a.limbs.len();
+    var has_rem = false;
+    if !a.neg {
+        let lim = if drop_limbs < la { drop_limbs } else { la };
+        var k: i64 = 0;
+        while k < lim {
+            if a.limbs.get_or_panic(k) != 0 {
+                has_rem = true;
+                break;
+            }
+            k = k + 1;
+        }
+    }
+    var q_limbs = array::new<i64>(var r);
+    if la > drop_limbs {
+        q_limbs = array::with_capacity<i64>(var r, la - drop_limbs);
+        var i = drop_limbs;
+        while i < la {
+            q_limbs.push(var r, a.limbs.get_or_panic(i));
+            i = i + 1;
+        }
+    }
+    let q_abs = make_bigint(var r, false, move q_limbs);
+    if a.neg {
+        return make_bigint(var r, true, move q_abs.limbs);
+    }
+    if !has_rem {
+        return move q_abs;
+    }
+    let one = big_from_i64(var r, 1);
+    return big_add(var r, q_abs, one);
+}
+
+struct StripTwos {
+    odd: BigInt,
+    twos: u64,
+}
+
+struct StripFives {
+    rem: BigInt,
+    fives: i64,
+}
+
+/// Exact 2-adic and 5-adic exponent decomposition for positive integers of the form 2^twos * 5^fives.
+pub struct Factor25 {
+    pub ok: bool,
+    pub twos: i64,
+    pub fives: i64,
+}
+
+fn try_factor_2_5(a: BigInt) -> Factor25 {
+    let la = a.limbs.len();
+    if la == 0 {
+        return Factor25 { ok: false, twos: 0, fives: 0 };
+    }
+    let z = count_trailing_zero_limbs(a);
+    let rem_len = la - z;
+    if rem_len == 1 or rem_len == 2 {
+        var top = a.limbs.get_or_panic(z);
+        if rem_len == 2 {
+            top = a.limbs.get_or_panic(z + 1) * 1000000000 + top;
+        }
+        var p2: i64 = 0;
+        while (top & 1) == 0 {
+            top = top >> 1;
+            p2 = p2 + 1;
+        }
+        var p5: i64 = 0;
+        while (top % 5) == 0 {
+            top = top / 5;
+            p5 = p5 + 1;
+        }
+        if top != 1 {
+            return Factor25 { ok: false, twos: 0, fives: 0 };
+        }
+        return Factor25 {
+            ok: true,
+            twos: 9 * z + p2,
+            fives: 9 * z + p5,
+        };
+    }
+    if rem_len > 12 {
+        return Factor25 { ok: false, twos: 0, fives: 0 };
+    }
+    let sl = a.limbs.as_slice();
+    let low_init = sl[z];
+    if (low_init & 1) != 0 and (low_init % 5) != 0 {
+        return Factor25 { ok: false, twos: 0, fives: 0 };
+    }
+    var buf = [12]i64{};
+    var k: i64 = 0;
+    while k < rem_len {
+        buf[k] = sl[z + k];
+        k = k + 1;
+    }
+    var blen = rem_len;
+    var p2_m: i64 = 0;
+    while blen > 0 {
+        let low0 = buf[0];
+        if (low0 & 1) != 0 {
+            break;
+        }
+        var cap_b: i64 = 9;
+        var v = low0;
+        if blen == 1 {
+            cap_b = 29;
+        } else {
+            v = buf[1] * 1000000000 + low0;
+            cap_b = 18;
+        }
+        var step: i64 = 0;
+        while step < cap_b and (v & 1) == 0 {
+            v = v >> 1;
+            step = step + 1;
+        }
+        let div2 = cast<i64>(cast<u64>(1) << cast<u64>(step));
+        var rem_v: i64 = 0;
+        var idx = blen - 1;
+        while idx >= 0 {
+            let cur = rem_v * 1000000000 + buf[idx];
+            buf[idx] = cur / div2;
+            rem_v = cur % div2;
+            idx = idx - 1;
+        }
+        while blen > 0 and buf[blen - 1] == 0 {
+            blen = blen - 1;
+        }
+        p2_m = p2_m + step;
+    }
+    var p5_m: i64 = 0;
+    while blen > 0 {
+        let low0 = buf[0];
+        if (low0 % 5) != 0 {
+            break;
+        }
+        let cap_b: i64 = if blen == 1 { 13 } else { 9 };
+        var v = low0;
+        var step: i64 = 0;
+        var div5: i64 = 1;
+        while step < cap_b and (v % 5) == 0 {
+            v = v / 5;
+            div5 = div5 * 5;
+            step = step + 1;
+        }
+        var rem_v: i64 = 0;
+        var idx = blen - 1;
+        while idx >= 0 {
+            let cur = rem_v * 1000000000 + buf[idx];
+            buf[idx] = cur / div5;
+            rem_v = cur % div5;
+            idx = idx - 1;
+        }
+        while blen > 0 and buf[blen - 1] == 0 {
+            blen = blen - 1;
+        }
+        p5_m = p5_m + step;
+    }
+    if blen == 1 and buf[0] == 1 {
+        return Factor25 {
+            ok: true,
+            twos: 9 * z + p2_m,
+            fives: 9 * z + p5_m,
+        };
+    }
+    return Factor25 { ok: false, twos: 0, fives: 0 };
+}
+
+/// Checks if |a| is of the form 2^twos * 5^fives (up to 8 active base-10^9 limbs) without allocation.
+pub fn big_try_factor_2_5(a: BigInt) -> Factor25 {
+    return try_factor_2_5(a);
+}
+
+/// Multiplies a BigInt by 2^twos * 5^fives (for twos >= 0, fives >= 0).
+pub fn big_mul_pow2_pow5(var r: mem::Region, a: BigInt, twos: i64, fives: i64) -> BigInt {
+    if big_is_zero(a) {
+        return big_zero(var r);
+    }
+    if twos <= 0 and fives <= 0 {
+        return big_clone(var r, a);
+    }
+    let scale = build_pow2_pow5(var r, twos, fives);
+    return big_mul(var r, a, scale);
+}
+
+fn val2_capped(var r: mem::Region, a: BigInt, cap: i64) -> i64 {
+    if cap <= 0 or big_is_zero(a) {
+        return 0;
+    }
+    let z = count_trailing_zero_limbs(a);
+    let base_twos = 9 * z;
+    if base_twos >= cap {
+        return cap;
+    }
+    var v0 = a.limbs.get_or_panic(z);
+    if (v0 & 1) != 0 {
+        return base_twos;
+    }
+    let rem_after_z = cap - base_twos;
+    let is_single = a.limbs.len() == z + 1;
+    let fast_lim = if is_single { 29 } else { 9 };
+    var p0: i64 = 0;
+    while p0 < fast_lim and p0 < rem_after_z and (v0 & 1) == 0 {
+        v0 = v0 >> 1;
+        p0 = p0 + 1;
+    }
+    if p0 < 9 or is_single or base_twos + p0 >= cap {
+        return base_twos + p0;
+    }
+    var cur = drop_low_limbs_abs(var r, a, z);
+    let dr0 = div_abs_scalar_rem(var r, cur, 512);
+    cur = move dr0.quot;
+    var total = base_twos + 9;
+    while total < cap and !big_is_zero(cur) {
+        let low = cur.limbs.get_or_panic(0);
+        if (low & 1) != 0 {
+            break;
+        }
+        let rem_c = cap - total;
+        let lcap = if cur.limbs.len() == 1 { 29 } else { 9 };
+        let lim = if rem_c < lcap { rem_c } else { lcap };
+        var v = low;
+        var step: i64 = 0;
+        while step < lim and (v & 1) == 0 {
+            v = v >> 1;
+            step = step + 1;
+        }
+        let div2 = cast<i64>(cast<u64>(1) << cast<u64>(step));
+        let dr = div_abs_scalar_rem(var r, cur, div2);
+        cur = move dr.quot;
+        total = total + step;
+    }
+    return total;
+}
+
+fn val5_capped(var r: mem::Region, a: BigInt, cap: i64) -> i64 {
+    if cap <= 0 or big_is_zero(a) {
+        return 0;
+    }
+    let z = count_trailing_zero_limbs(a);
+    let base_fives = 9 * z;
+    if base_fives >= cap {
+        return cap;
+    }
+    var v0 = a.limbs.get_or_panic(z);
+    if (v0 % 5) != 0 {
+        return base_fives;
+    }
+    let rem_after_z = cap - base_fives;
+    let is_single = a.limbs.len() == z + 1;
+    let fast_lim = if is_single { 13 } else { 9 };
+    var p0: i64 = 0;
+    while p0 < fast_lim and p0 < rem_after_z and (v0 % 5) == 0 {
+        v0 = v0 / 5;
+        p0 = p0 + 1;
+    }
+    if p0 < 9 or is_single or base_fives + p0 >= cap {
+        return base_fives + p0;
+    }
+    var cur = drop_low_limbs_abs(var r, a, z);
+    let dr0 = div_abs_scalar_rem(var r, cur, 1953125);
+    cur = move dr0.quot;
+    var total = base_fives + 9;
+    while total < cap and !big_is_zero(cur) {
+        let low = cur.limbs.get_or_panic(0);
+        if (low % 5) != 0 {
+            break;
+        }
+        let rem_c = cap - total;
+        let lim = if rem_c < 9 { rem_c } else { 9 };
+        var v = low;
+        var step: i64 = 0;
+        var div5: i64 = 1;
+        while step < lim and (v % 5) == 0 {
+            v = v / 5;
+            div5 = div5 * 5;
+            step = step + 1;
+        }
+        let dr = div_abs_scalar_rem(var r, cur, div5);
+        cur = move dr.quot;
+        total = total + step;
+    }
+    return total;
+}
+
+fn div_exact_2_5_abs(var r: mem::Region, a: BigInt, twos: i64, fives: i64) -> BigInt {
+    if twos == 0 and fives == 0 {
+        return big_abs(var r, a);
+    }
+    let min10 = if twos < fives { twos } else { fives };
+    let drop_z = min10 / 9;
+    var cur = if drop_z > 0 { drop_low_limbs_abs(var r, a, drop_z) } else { big_abs(var r, a) };
+    var rem2 = twos - 9 * drop_z;
+    var rem5 = fives - 9 * drop_z;
+    while rem2 > 0 {
+        let chunk = if rem2 < 29 { rem2 } else { 29 };
+        let div2 = cast<i64>(cast<u64>(1) << cast<u64>(chunk));
+        let dr = div_abs_scalar_rem(var r, cur, div2);
+        cur = move dr.quot;
+        rem2 = rem2 - chunk;
+    }
+    while rem5 > 0 {
+        let chunk = if rem5 < 9 { rem5 } else { 9 };
+        var p5: i64 = 1;
+        var c: i64 = 0;
+        while c < chunk {
+            p5 = p5 * 5;
+            c = c + 1;
+        }
+        let dr = div_abs_scalar_rem(var r, cur, p5);
+        cur = move dr.quot;
+        rem5 = rem5 - chunk;
+    }
+    return move cur;
+}
+
+fn build_pow2_pow5(var r: mem::Region, twos: i64, fives: i64) -> BigInt {
+    if twos == 0 and fives == 0 {
+        return big_from_i64(var r, 1);
+    }
+    let min10 = if twos < fives { twos } else { fives };
+    var extra2 = twos - min10;
+    var extra5 = fives - min10;
+    let full_limbs = min10 / 9;
+    var rem10 = min10 % 9;
+    if extra2 == 0 and extra5 == 0 and rem10 == 0 {
+        var p10_limbs = array::with_capacity<i64>(var r, full_limbs + 1);
+        var z: i64 = 0;
+        while z < full_limbs {
+            p10_limbs.push(var r, 0);
+            z = z + 1;
+        }
+        p10_limbs.push(var r, 1);
+        return BigInt {
+            neg: false,
+            limbs: move p10_limbs,
+        };
+    }
+    if extra2 + 3 * extra5 <= 300 {
+        var buf = [12]i64{};
+        buf[0] = 1;
+        var blen: i64 = 1;
+        while extra2 > 0 {
+            let chunk = if extra2 < 29 { extra2 } else { 29 };
+            let f2 = cast<i64>(cast<u64>(1) << cast<u64>(chunk));
+            var carry: i64 = 0;
+            var i: i64 = 0;
+            while i < blen {
+                let cur = buf[i] * f2 + carry;
+                buf[i] = cur % 1000000000;
+                carry = cur / 1000000000;
+                i = i + 1;
+            }
+            if carry > 0 {
+                buf[blen] = carry;
+                blen = blen + 1;
+            }
+            extra2 = extra2 - chunk;
+        }
+        while extra5 > 0 {
+            let chunk = if extra5 < 9 { extra5 } else { 9 };
+            var p5: i64 = 1;
+            var c: i64 = 0;
+            while c < chunk {
+                p5 = p5 * 5;
+                c = c + 1;
+            }
+            var carry: i64 = 0;
+            var i: i64 = 0;
+            while i < blen {
+                let cur = buf[i] * p5 + carry;
+                buf[i] = cur % 1000000000;
+                carry = cur / 1000000000;
+                i = i + 1;
+            }
+            if carry > 0 {
+                buf[blen] = carry;
+                blen = blen + 1;
+            }
+            extra5 = extra5 - chunk;
+        }
+        if rem10 > 0 {
+            var p10: i64 = 1;
+            while rem10 > 0 {
+                p10 = p10 * 10;
+                rem10 = rem10 - 1;
+            }
+            var carry: i64 = 0;
+            var i: i64 = 0;
+            while i < blen {
+                let cur = buf[i] * p10 + carry;
+                buf[i] = cur % 1000000000;
+                carry = cur / 1000000000;
+                i = i + 1;
+            }
+            if carry > 0 {
+                buf[blen] = carry;
+                blen = blen + 1;
+            }
+        }
+        var limbs = array::with_capacity<i64>(var r, full_limbs + blen);
+        var z: i64 = 0;
+        while z < full_limbs {
+            limbs.push(var r, 0);
+            z = z + 1;
+        }
+        var k: i64 = 0;
+        while k < blen {
+            limbs.push(var r, buf[k]);
+            k = k + 1;
+        }
+        return BigInt {
+            neg: false,
+            limbs: move limbs,
+        };
+    }
+    var out = big_pow2_u64(var r, cast<u64>(extra2));
+    while extra5 > 0 {
+        let chunk = if extra5 < 9 { extra5 } else { 9 };
+        var p5: i64 = 1;
+        var c: i64 = 0;
+        while c < chunk {
+            p5 = p5 * 5;
+            c = c + 1;
+        }
+        out = mul_abs_scalar(var r, out, p5);
+        extra5 = extra5 - chunk;
+    }
+    if rem10 > 0 {
+        var p10: i64 = 1;
+        while rem10 > 0 {
+            p10 = p10 * 10;
+            rem10 = rem10 - 1;
+        }
+        out = mul_abs_scalar(var r, out, p10);
+    }
+    if full_limbs > 0 {
+        out = big_shl_limbs(var r, out, full_limbs);
+    }
+    return move out;
+}
+
+fn strip_fives_abs(var r: mem::Region, a: BigInt) -> StripFives {
+    var cur = big_abs(var r, a);
+    var count: i64 = 0;
+    while !big_is_zero(cur) {
+        let low0 = cur.limbs.get_or_panic(0);
+        if (low0 % 5) != 0 {
+            break;
+        }
+        let lim: i64 = if cur.limbs.len() == 1 { 13 } else { 9 };
+        var v = low0;
+        var step: i64 = 0;
+        var div5: i64 = 1;
+        while step < lim and (v % 5) == 0 {
+            v = v / 5;
+            div5 = div5 * 5;
+            step = step + 1;
+        }
+        let dr = div_abs_scalar(var r, cur, div5);
+        cur = move dr.quot;
+        count = count + step;
+    }
+    return StripFives {
+        rem: move cur,
+        fives: count,
+    };
+}
+
+fn strip_twos_abs(var r: mem::Region, a: BigInt) -> StripTwos {
+    var cur = big_abs(var r, a);
+    var count: u64 = 0;
+    while !big_is_zero(cur) {
+        let low0 = cur.limbs.get_or_panic(0);
+        if (low0 & 1) != 0 {
+            break;
+        }
+        let clen = cur.limbs.len();
+        var max_b: i64 = 9;
+        var v = low0;
+        if clen == 1 {
+            max_b = 29;
+        } else {
+            v = cur.limbs.get_or_panic(1) * 1000000000 + low0;
+            max_b = 18;
+        }
+        var step: i64 = 0;
+        while step < max_b and (v & 1) == 0 {
+            v = v >> 1;
+            step = step + 1;
+        }
+        let div_p2 = cast<i64>(cast<u64>(1) << cast<u64>(step));
+        let dr = div_abs_scalar(var r, cur, div_p2);
+        cur = move dr.quot;
+        count = count + cast<u64>(step);
+    }
+    return StripTwos {
+        odd: move cur,
+        twos: count,
+    };
+}
+
+fn gcd_i64_pos(a: i64, b: i64) -> i64 {
+    var x = a;
+    var y = b;
+    while y != 0 {
+        let rem = x % y;
+        x = y;
+        y = rem;
+    }
+    return x;
+}
+
+/// Computes exact integer power 2^exp.
+pub fn big_pow2_u64(var r: mem::Region, exp: u64) -> BigInt {
+    if exp <= 62 {
+        return big_from_i64(var r, cast<i64>(cast<u64>(1) << exp));
+    }
+    if exp <= 1100 {
+        var cur = big_from_i64(var r, cast<i64>(cast<u64>(1) << 62));
+        var rem = exp - 62;
+        while rem >= 29 {
+            cur = mul_abs_scalar(var r, cur, 536870912);
+            rem = rem - 29;
+        }
+        if rem > 0 {
+            cur = mul_abs_scalar(var r, cur, cast<i64>(cast<u64>(1) << rem));
+        }
+        return move cur;
+    }
+    var res = big_from_i64(var r, 1);
+    var cur = big_from_i64(var r, 2);
+    var e = exp;
+    while e > 0 {
+        if (e & 1) == 1 {
+            res = big_mul(var r, res, cur);
+        }
+        e = e >> 1;
+        if e > 0 {
+            cur = big_mul(var r, cur, cur);
+        }
+    }
+    return move res;
+}
+
+/// Computes the non-negative greatest common divisor gcd(|a|, |b|).
+pub fn big_gcd(var r: mem::Region, a: BigInt, b: BigInt) -> BigInt {
+    if big_is_zero(a) {
+        return big_abs(var r, b);
+    }
+    if big_is_zero(b) {
+        return big_abs(var r, a);
+    }
+    if (a.limbs.len() == 1 and a.limbs.get_or_panic(0) == 1) or (b.limbs.len() == 1 and b.limbs.get_or_panic(0) == 1) {
+        return big_from_i64(var r, 1);
+    }
+    if a.limbs.len() == 1 and b.limbs.len() == 1 {
+        let g0 = gcd_i64_pos(a.limbs.get_or_panic(0), b.limbs.get_or_panic(0));
+        return big_from_i64(var r, g0);
+    }
+    if big_cmp_abs(a, b) == 0 {
+        return big_abs(var r, a);
+    }
+    let fb = try_factor_2_5(b);
+    if fb.ok {
+        let c2 = val2_capped(var r, a, fb.twos);
+        let c5 = val5_capped(var r, a, fb.fives);
+        return build_pow2_pow5(var r, c2, c5);
+    }
+    let fa = try_factor_2_5(a);
+    if fa.ok {
+        let c2 = val2_capped(var r, b, fa.twos);
+        let c5 = val5_capped(var r, b, fa.fives);
+        return build_pow2_pow5(var r, c2, c5);
+    }
+    let za = count_trailing_zero_limbs(a);
+    if za > 0 {
+        let zb = count_trailing_zero_limbs(b);
+        let common_z = if za < zb { za } else { zb };
+        if common_z > 0 {
+            let a_sh = drop_low_limbs_abs(var r, a, common_z);
+            let b_sh = drop_low_limbs_abs(var r, b, common_z);
+            let g_sh = big_gcd(var r, a_sh, b_sh);
+            return big_shl_limbs(var r, g_sh, common_z);
+        }
+    }
+    let sx = strip_twos_abs(var r, a);
+    let sy = strip_twos_abs(var r, b);
+    let common_twos = cast<i64>(if sx.twos < sy.twos { sx.twos } else { sy.twos });
+    let fx = strip_fives_abs(var r, sx.odd);
+    let fy = strip_fives_abs(var r, sy.odd);
+    let common_fives = if fx.fives < fy.fives { fx.fives } else { fy.fives };
+    var x = move fx.rem;
+    var y = move fy.rem;
+    if big_is_one(x) or big_is_one(y) {
+        return build_pow2_pow5(var r, common_twos, common_fives);
+    }
+    while !big_is_zero(y) {
+        if x.limbs.len() == 1 and y.limbs.len() == 1 {
+            let g1 = gcd_i64_pos(x.limbs.get_or_panic(0), y.limbs.get_or_panic(0));
+            x = big_from_i64(var r, g1);
+            break;
+        }
+        let c = big_cmp_abs(x, y);
+        if c == 0 {
+            break;
+        }
+        if c < 0 {
+            let tmp = move x;
+            x = move y;
+            y = move tmp;
+        }
+        let dr = div_rem_abs(var r, x, y);
+        x = move y;
+        if big_is_zero(dr.rem) {
+            break;
+        }
+        let sr = strip_twos_abs(var r, dr.rem);
+        let fr = strip_fives_abs(var r, sr.odd);
+        y = move fr.rem;
+        if big_is_one(y) {
+            x = move y;
+            break;
+        }
+    }
+    if common_twos == 0 and common_fives == 0 {
+        return move x;
+    }
+    let scale = build_pow2_pow5(var r, common_twos, common_fives);
+    if big_is_one(x) {
+        return move scale;
+    }
+    return big_mul(var r, x, scale);
+}
+
+/// Computes exact integer power base^exp by binary exponentiation (0^0 == 1).
+pub fn big_pow_u64(var r: mem::Region, base: BigInt, exp: u64) -> BigInt {
+    if exp == 0 {
+        return big_from_i64(var r, 1);
+    }
+    if big_is_zero(base) {
+        return big_zero(var r);
+    }
+    if exp == 1 {
+        return big_clone(var r, base);
+    }
+    if exp == 2 {
+        return big_mul(var r, base, base);
+    }
+    if !base.neg and base.limbs.len() == 1 and base.limbs.get_or_panic(0) == 2 {
+        return big_pow2_u64(var r, exp);
+    }
+    var res = big_from_i64(var r, 1);
+    var cur = big_clone(var r, base);
+    var e = exp;
+    while e > 0 {
+        if (e & 1) == 1 {
+            res = big_mul(var r, res, cur);
+        }
+        e = e >> 1;
+        if e > 0 {
+            cur = big_mul(var r, cur, cur);
+        }
+    }
+    return move res;
+}
+
+/// Appends the canonical signed base-10 decimal representation of a BigInt to out.
+pub fn append_big_str(var r: mem::Region, var out: string::String, a: BigInt) -> void {
+    if big_is_zero(a) {
+        out.append_byte(var r, 48);
+        return;
+    }
+    if a.neg {
+        out.append_byte(var r, 45);
+    }
+    let len = a.limbs.len();
+    fmt::append_i64(var r, var out, a.limbs.get_or_panic(len - 1));
+    var idx = len - 2;
+    while idx >= 0 {
+        var val = a.limbs.get_or_panic(idx);
+        var buf = [9]u8{};
+        var k: i64 = 8;
+        while k >= 0 {
+            buf[k] = cast<u8>(48 + (val % 10));
+            val = val / 10;
+            k = k - 1;
+        }
+        out.append_bytes(var r, buf.as_bytes());
+        idx = idx - 1;
+    }
+}
+
+/// Formats a BigInt as a canonical signed base-10 decimal string.
+pub fn big_to_string(var r: mem::Region, a: BigInt) -> string::String {
+    var out = string::new(var r);
+    append_big_str(var r, var out, a);
+    return move out;
+}
+
+fn isqrt_i64(v: i64) -> i64 {
+    if v <= 0 {
+        return 0;
+    }
+    var lo: i64 = 1;
+    var hi: i64 = 31623;
+    var ans: i64 = 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        if mid * mid <= v {
+            ans = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return ans;
+}
+
+/// Computes exact floor(sqrt(n)) for non-negative n (returns 0 if n <= 0), verified by s^2 <= n < (s+1)^2.
+pub fn big_isqrt_floor(var r: mem::Region, n: BigInt) -> BigInt {
+    if n.neg or big_is_zero(n) {
+        return big_zero(var r);
+    }
+    let len = n.limbs.len();
+    let half = len / 2;
+    var init_limbs = zeros_array(var r, half + 1);
+    if (len % 2) == 0 {
+        let s = init_limbs.as_mut_slice();
+        s[half] = 1;
+    } else {
+        let top = n.limbs.get_or_panic(len - 1);
+        let s = init_limbs.as_mut_slice();
+        s[half] = isqrt_i64(top) + 1;
+    }
+    var x = make_bigint(var r, false, move init_limbs);
+    while true {
+        let dr1 = div_rem_abs(var r, n, x);
+        let q = move dr1.quot;
+        let sum = big_add(var r, x, q);
+        let dr2 = div_abs_scalar(var r, sum, 2);
+        let next_x = move dr2.quot;
+        if big_cmp_abs(next_x, x) >= 0 {
+            break;
+        }
+        x = move next_x;
+    }
+    let one = big_from_i64(var r, 1);
+    while big_cmp(big_mul(var r, x, x), n) > 0 {
+        x = big_sub(var r, x, one);
+    }
+    while true {
+        let xp1 = big_add(var r, x, one);
+        if big_cmp(big_mul(var r, xp1, xp1), n) <= 0 {
+            x = move xp1;
+        } else {
+            break;
+        }
+    }
+    return move x;
+}
+
+/// Constructs the canonical rational number 0/1.
+pub fn rat_zero(var r: mem::Region) -> BigRat {
+    return BigRat {
+        num: big_zero(var r),
+        den: big_from_i64(var r, 1),
+    };
+}
+
+/// Constructs the canonical rational number val/1 from an i64.
+pub fn rat_from_i64(var r: mem::Region, val: i64) -> BigRat {
+    return BigRat {
+        num: big_from_i64(var r, val),
+        den: big_from_i64(var r, 1),
+    };
+}
+
+/// Constructs a canonical reduced BigRat num/den (returns 0/1 if den == 0).
+pub fn rat_make(var r: mem::Region, num: BigInt, den: BigInt) -> BigRat {
+    if big_is_zero(den) or big_is_zero(num) {
+        return rat_zero(var r);
+    }
+    let s_neg = num.neg != den.neg;
+    let fd = try_factor_2_5(den);
+    if fd.ok {
+        let c2 = val2_capped(var r, num, fd.twos);
+        let c5 = val5_capped(var r, num, fd.fives);
+        let r_abs = div_exact_2_5_abs(var r, num, c2, c5);
+        let r_num = make_bigint(var r, s_neg, move r_abs.limbs);
+        let r_den = build_pow2_pow5(var r, fd.twos - c2, fd.fives - c5);
+        return BigRat {
+            num: move r_num,
+            den: move r_den,
+        };
+    }
+    let s_num = if den.neg { big_neg(var r, num) } else { big_clone(var r, num) };
+    let s_den = big_abs(var r, den);
+    if big_is_one(s_den) {
+        return BigRat {
+            num: move s_num,
+            den: move s_den,
+        };
+    }
+    let g = big_gcd(var r, s_num, s_den);
+    if big_is_one(g) {
+        return BigRat {
+            num: move s_num,
+            den: move s_den,
+        };
+    }
+    let dr_num = div_rem_abs(var r, s_num, g);
+    let r_num = make_bigint(var r, s_num.neg, move dr_num.quot.limbs);
+    let dr_den = div_rem_abs(var r, s_den, g);
+    let r_den = move dr_den.quot;
+    return BigRat {
+        num: move r_num,
+        den: move r_den,
+    };
+}
+
+/// Constructs a canonical reduced BigRat num / 2^k without general GCD calls.
+pub fn rat_make_pow2(var r: mem::Region, num: BigInt, k: i64) -> BigRat {
+    if big_is_zero(num) {
+        return rat_zero(var r);
+    }
+    if k == 0 {
+        return BigRat {
+            num: big_clone(var r, num),
+            den: big_from_i64(var r, 1),
+        };
+    }
+    if k < 0 {
+        let min_i64: i64 = -9223372036854775807 - 1;
+        let e: u64 = if k == min_i64 { 9223372036854775808 } else { cast<u64>(0 - k) };
+        let scale = big_pow2_u64(var r, e);
+        return BigRat {
+            num: big_mul(var r, num, scale),
+            den: big_from_i64(var r, 1),
+        };
+    }
+    var cur = big_abs(var r, num);
+    var rem_k = k;
+    while rem_k > 0 {
+        let low0 = cur.limbs.get_or_panic(0);
+        if (low0 & 1) != 0 {
+            break;
+        }
+        let clen = cur.limbs.len();
+        var cap_b: i64 = 9;
+        var v = low0;
+        if clen == 1 {
+            cap_b = 29;
+        } else {
+            v = cur.limbs.get_or_panic(1) * 1000000000 + low0;
+            cap_b = 18;
+        }
+        let limit = if rem_k < cap_b { rem_k } else { cap_b };
+        var step: i64 = 0;
+        while step < limit and (v & 1) == 0 {
+            v = v >> 1;
+            step = step + 1;
+        }
+        let div_p2 = cast<i64>(cast<u64>(1) << cast<u64>(step));
+        let dr = div_abs_scalar(var r, cur, div_p2);
+        cur = move dr.quot;
+        rem_k = rem_k - step;
+    }
+    let s_num = make_bigint(var r, num.neg, move cur.limbs);
+    if rem_k == 0 {
+        return BigRat {
+            num: move s_num,
+            den: big_from_i64(var r, 1),
+        };
+    }
+    return BigRat {
+        num: move s_num,
+        den: big_pow2_u64(var r, cast<u64>(rem_k)),
+    };
+}
+
+/// Outward-rounds a rational with denominator 2^fd.twos * 5^fd.fives by dividing num and den by 10^(9*d10_limbs) * 5^d5 * 2^d2.
+pub fn rat_widen_2_5(
+    var r: mem::Region,
+    move x: BigRat,
+    fd: Factor25,
+    d10_limbs: i64,
+    d5: i64,
+    d2: i64,
+    round_up: bool,
+) -> BigRat {
+    if d10_limbs <= 0 and d5 <= 0 and d2 <= 0 {
+        return move x;
+    }
+    var q_num = move x.num;
+    if d10_limbs > 0 {
+        q_num = if round_up {
+            big_shr_limbs_ceil(var r, q_num, d10_limbs)
+        } else {
+            big_shr_limbs_floor(var r, q_num, d10_limbs)
+        };
+    }
+    var rem_d5 = d5;
+    while rem_d5 > 0 and !big_is_zero(q_num) {
+        let chunk = if rem_d5 < 9 { rem_d5 } else { 9 };
+        var p5: i64 = 1;
+        var c: i64 = 0;
+        while c < chunk {
+            p5 = p5 * 5;
+            c = c + 1;
+        }
+        if round_up {
+            if big_div_ceil_pos_i64(var r, q_num, p5) |qn| {
+                q_num = move qn;
+            }
+        } else {
+            if big_div_floor_pos_i64(var r, q_num, p5) |qn| {
+                q_num = move qn;
+            }
+        }
+        rem_d5 = rem_d5 - chunk;
+    }
+    var rem_d2 = d2;
+    while rem_d2 > 0 and !big_is_zero(q_num) {
+        let chunk = if rem_d2 < 29 { rem_d2 } else { 29 };
+        let p2 = cast<i64>(cast<u64>(1) << cast<u64>(chunk));
+        if round_up {
+            if big_div_ceil_pos_i64(var r, q_num, p2) |qn| {
+                q_num = move qn;
+            }
+        } else {
+            if big_div_floor_pos_i64(var r, q_num, p2) |qn| {
+                q_num = move qn;
+            }
+        }
+        rem_d2 = rem_d2 - chunk;
+    }
+    if big_is_zero(q_num) {
+        return rat_zero(var r);
+    }
+    let rem2 = fd.twos - 9 * d10_limbs - d2;
+    let rem5 = fd.fives - 9 * d10_limbs - d5;
+    let c2 = val2_capped(var r, q_num, rem2);
+    let c5 = val5_capped(var r, q_num, rem5);
+    var r_num = big_zero(var r);
+    if c2 == 0 and c5 == 0 {
+        r_num = move q_num;
+    } else {
+        let r_abs = div_exact_2_5_abs(var r, q_num, c2, c5);
+        r_num = make_bigint(var r, q_num.neg, move r_abs.limbs);
+    }
+    let r_den = build_pow2_pow5(var r, rem2 - c2, rem5 - c5);
+    return BigRat {
+        num: move r_num,
+        den: move r_den,
+    };
+}
+
+/// Constructs a canonical reduced BigRat num / 10^(9 * limbs10) without multi-limb division.
+pub fn rat_make_pow10_limbs(var r: mem::Region, num: BigInt, limbs10: i64) -> BigRat {
+    if big_is_zero(num) {
+        return rat_zero(var r);
+    }
+    if limbs10 <= 0 {
+        return BigRat {
+            num: big_shl_limbs(var r, num, 0 - limbs10),
+            den: big_from_i64(var r, 1),
+        };
+    }
+    let z = count_trailing_zero_limbs(num);
+    let drop_z = if z < limbs10 { z } else { limbs10 };
+    var cur = drop_low_limbs_abs(var r, num, drop_z);
+    let rem_limbs = limbs10 - drop_z;
+    if rem_limbs == 0 {
+        return BigRat {
+            num: make_bigint(var r, num.neg, move cur.limbs),
+            den: big_from_i64(var r, 1),
+        };
+    }
+    let max_exp = 9 * rem_limbs;
+    var twos: i64 = 0;
+    while twos < max_exp {
+        let low0 = cur.limbs.get_or_panic(0);
+        if (low0 & 1) != 0 {
+            break;
+        }
+        let rem_cap = max_exp - twos;
+        let limb_cap: i64 = if cur.limbs.len() == 1 { 29 } else { 9 };
+        let lim = if rem_cap < limb_cap { rem_cap } else { limb_cap };
+        var v = low0;
+        var step: i64 = 0;
+        while step < lim and (v & 1) == 0 {
+            v = v >> 1;
+            step = step + 1;
+        }
+        let div2 = cast<i64>(cast<u64>(1) << cast<u64>(step));
+        let dr = div_abs_scalar_rem(var r, cur, div2);
+        cur = move dr.quot;
+        twos = twos + step;
+    }
+    var fives: i64 = 0;
+    while fives < max_exp {
+        let low0 = cur.limbs.get_or_panic(0);
+        if (low0 % 5) != 0 {
+            break;
+        }
+        let rem_cap = max_exp - fives;
+        let lim = if rem_cap < 9 { rem_cap } else { 9 };
+        var v = low0;
+        var step: i64 = 0;
+        var div5: i64 = 1;
+        while step < lim and (v % 5) == 0 {
+            v = v / 5;
+            div5 = div5 * 5;
+            step = step + 1;
+        }
+        let dr = div_abs_scalar_rem(var r, cur, div5);
+        cur = move dr.quot;
+        fives = fives + step;
+    }
+    let s_num = make_bigint(var r, num.neg, move cur.limbs);
+    let den = build_pow2_pow5(var r, max_exp - twos, max_exp - fives);
+    return BigRat {
+        num: move s_num,
+        den: move den,
+    };
+}
+
+/// Constructs a canonical reduced BigRat num/den, returning null when den == 0.
+pub fn rat_try_make(var r: mem::Region, num: BigInt, den: BigInt) -> ?BigRat {
+    if big_is_zero(den) {
+        return null;
+    }
+    return rat_make(var r, num, den);
+}
+
+/// Parses an exact decimal literal (e.g. "0.001", "-3.25", "1e-3", "42") into a reduced BigRat.
+pub fn rat_parse_decimal(var r: mem::Region, s: []u8) -> ?BigRat {
+    let n = mem::len(s);
+    if n == 0 {
+        return null;
+    }
+    var i: i64 = 0;
+    var is_neg = false;
+    if s[0] == 45 {
+        is_neg = true;
+        i = 1;
+    } else if s[0] == 43 {
+        i = 1;
+    }
+    if i >= n {
+        return null;
+    }
+    var digits = string::new(var r);
+    if is_neg {
+        digits.append_byte(var r, 45);
+    }
+    var saw_digit = false;
+    var saw_dot = false;
+    var frac_digits: i64 = 0;
+    while i < n {
+        let ch = s[i];
+        if ch >= 48 and ch <= 57 {
+            digits.append_byte(var r, ch);
+            saw_digit = true;
+            if saw_dot {
+                frac_digits = frac_digits + 1;
+            }
+            i = i + 1;
+        } else if ch == 46 and !saw_dot {
+            saw_dot = true;
+            i = i + 1;
+        } else if ch == 101 or ch == 69 {
+            break;
+        } else {
+            return null;
+        }
+    }
+    if !saw_digit {
+        return null;
+    }
+    var exp10: i64 = 0;
+    if i < n and (s[i] == 101 or s[i] == 69) {
+        i = i + 1;
+        if i >= n {
+            return null;
+        }
+        var exp_neg = false;
+        if s[i] == 45 {
+            exp_neg = true;
+            i = i + 1;
+        } else if s[i] == 43 {
+            i = i + 1;
+        }
+        if i >= n {
+            return null;
+        }
+        var ev: i64 = 0;
+        while i < n {
+            let ch = s[i];
+            if ch < 48 or ch > 57 {
+                return null;
+            }
+            ev = ev * 10 + cast<i64>(ch - 48);
+            if ev > 10000 {
+                return null;
+            }
+            i = i + 1;
+        }
+        exp10 = if exp_neg { 0 - ev } else { ev };
+    }
+    if big_parse(var r, digits.as_bytes()) |num_big| {
+        if big_is_zero(num_big) {
+            return rat_zero(var r);
+        }
+        let shift = exp10 - frac_digits;
+        let ten = big_from_i64(var r, 10);
+        let one = big_from_i64(var r, 1);
+        if shift == 0 {
+            return rat_make(var r, num_big, one);
+        }
+        if shift > 0 {
+            let scale = big_pow_u64(var r, ten, cast<u64>(shift));
+            let scaled = big_mul(var r, num_big, scale);
+            return rat_make(var r, scaled, one);
+        }
+        let den_scale = big_pow_u64(var r, ten, cast<u64>(0 - shift));
+        return rat_make(var r, num_big, den_scale);
+    }
+    return null;
+}
+
+/// Deep-clones a BigRat into Region r.
+pub fn rat_clone(var r: mem::Region, a: BigRat) -> BigRat {
+    return BigRat {
+        num: big_clone(var r, a.num),
+        den: big_clone(var r, a.den),
+    };
+}
+
+/// Reports whether a BigRat equals zero.
+pub fn rat_is_zero(a: BigRat) -> bool {
+    return big_is_zero(a.num);
+}
+
+/// Reports whether two canonical BigRats are equal in O(limbs) without allocation.
+pub fn rat_eq(a: BigRat, b: BigRat) -> bool {
+    if a.num.neg != b.num.neg {
+        return false;
+    }
+    return big_cmp_abs(a.num, b.num) == 0 and big_cmp_abs(a.den, b.den) == 0;
+}
+
+/// Compares BigRats a and b exactly, returning -1, 0, or 1.
+pub fn rat_cmp(var r: mem::Region, a: BigRat, b: BigRat) -> i64 {
+    if a.num.neg and !b.num.neg {
+        return -1;
+    }
+    if !a.num.neg and b.num.neg {
+        return 1;
+    }
+    if big_is_zero(a.num) {
+        if big_is_zero(b.num) {
+            return 0;
+        }
+        return if b.num.neg { 1 } else { -1 };
+    }
+    if big_is_zero(b.num) {
+        return if a.num.neg { -1 } else { 1 };
+    }
+    if big_cmp_abs(a.den, b.den) == 0 {
+        return big_cmp(a.num, b.num);
+    }
+    let lhs = big_mul(var r, a.num, b.den);
+    let rhs = big_mul(var r, b.num, a.den);
+    return big_cmp(lhs, rhs);
+}
+
+fn rat_add_sub(var r: mem::Region, a: BigRat, b: BigRat, sub_b: bool) -> BigRat {
+    if big_is_zero(b.num) {
+        return rat_clone(var r, a);
+    }
+    if big_is_zero(a.num) {
+        return if sub_b { rat_neg(var r, b) } else { rat_clone(var r, b) };
+    }
+    if big_is_one(a.den) and big_is_one(b.den) {
+        let num_int = if sub_b { big_sub(var r, a.num, b.num) } else { big_add(var r, a.num, b.num) };
+        return BigRat {
+            num: move num_int,
+            den: big_from_i64(var r, 1),
+        };
+    }
+    if big_is_one(a.den) {
+        let prod = big_mul(var r, a.num, b.den);
+        let num_a1 = if sub_b { big_sub(var r, prod, b.num) } else { big_add(var r, prod, b.num) };
+        if big_is_zero(num_a1) {
+            return rat_zero(var r);
+        }
+        return BigRat {
+            num: move num_a1,
+            den: big_clone(var r, b.den),
+        };
+    }
+    if big_is_one(b.den) {
+        let prod = big_mul(var r, b.num, a.den);
+        let num_b1 = if sub_b { big_sub(var r, a.num, prod) } else { big_add(var r, a.num, prod) };
+        if big_is_zero(num_b1) {
+            return rat_zero(var r);
+        }
+        return BigRat {
+            num: move num_b1,
+            den: big_clone(var r, a.den),
+        };
+    }
+    if big_cmp(a.den, b.den) == 0 {
+        let same_num = if sub_b { big_sub(var r, a.num, b.num) } else { big_add(var r, a.num, b.num) };
+        let fa_same = try_factor_2_5(a.den);
+        if fa_same.ok {
+            if big_is_zero(same_num) {
+                return rat_zero(var r);
+            }
+            let c2 = val2_capped(var r, same_num, fa_same.twos);
+            let c5 = val5_capped(var r, same_num, fa_same.fives);
+            let r_abs = div_exact_2_5_abs(var r, same_num, c2, c5);
+            let r_num = make_bigint(var r, same_num.neg, move r_abs.limbs);
+            let r_den = build_pow2_pow5(var r, fa_same.twos - c2, fa_same.fives - c5);
+            return BigRat {
+                num: move r_num,
+                den: move r_den,
+            };
+        }
+        return rat_make(var r, same_num, a.den);
+    }
+    let fa = try_factor_2_5(a.den);
+    if fa.ok {
+        let fb = try_factor_2_5(b.den);
+        if fb.ok {
+            let max2 = if fa.twos > fb.twos { fa.twos } else { fb.twos };
+            let max5 = if fa.fives > fb.fives { fa.fives } else { fb.fives };
+            let mul_a = build_pow2_pow5(var r, max2 - fa.twos, max5 - fa.fives);
+            let mul_b = build_pow2_pow5(var r, max2 - fb.twos, max5 - fb.fives);
+            let n1 = if big_is_one(mul_a) { big_clone(var r, a.num) } else { big_mul(var r, a.num, mul_a) };
+            let n2 = if big_is_one(mul_b) { big_clone(var r, b.num) } else { big_mul(var r, b.num, mul_b) };
+            let raw_num = if sub_b { big_sub(var r, n1, n2) } else { big_add(var r, n1, n2) };
+            if big_is_zero(raw_num) {
+                return rat_zero(var r);
+            }
+            let c2 = val2_capped(var r, raw_num, max2);
+            let c5 = val5_capped(var r, raw_num, max5);
+            let r_abs = div_exact_2_5_abs(var r, raw_num, c2, c5);
+            let r_num = make_bigint(var r, raw_num.neg, move r_abs.limbs);
+            let r_den = build_pow2_pow5(var r, max2 - c2, max5 - c5);
+            return BigRat {
+                num: move r_num,
+                den: move r_den,
+            };
+        }
+    }
+    let g = big_gcd(var r, a.den, b.den);
+    if big_is_one(g) {
+        let n1 = big_mul(var r, a.num, b.den);
+        let n2 = big_mul(var r, b.num, a.den);
+        let num_coprime = if sub_b { big_sub(var r, n1, n2) } else { big_add(var r, n1, n2) };
+        if big_is_zero(num_coprime) {
+            return rat_zero(var r);
+        }
+        return BigRat {
+            num: move num_coprime,
+            den: big_mul(var r, a.den, b.den),
+        };
+    }
+    let dr_da = div_rem_abs(var r, a.den, g);
+    let da = move dr_da.quot;
+    let dr_db = div_rem_abs(var r, b.den, g);
+    let db = move dr_db.quot;
+    let n1 = big_mul(var r, a.num, db);
+    let n2 = big_mul(var r, b.num, da);
+    let num = if sub_b { big_sub(var r, n1, n2) } else { big_add(var r, n1, n2) };
+    if big_is_zero(num) {
+        return rat_zero(var r);
+    }
+    let g2 = big_gcd(var r, num, g);
+    if big_is_one(g2) {
+        return BigRat {
+            num: move num,
+            den: big_mul(var r, a.den, db),
+        };
+    }
+    let dr_num = div_rem_abs(var r, num, g2);
+    let r_num = make_bigint(var r, num.neg, move dr_num.quot.limbs);
+    let dr_aden = div_rem_abs(var r, a.den, g2);
+    let r_den = big_mul(var r, dr_aden.quot, db);
+    return BigRat {
+        num: move r_num,
+        den: move r_den,
+    };
+}
+
+/// Computes the exact reduced rational sum a + b.
+pub fn rat_add(var r: mem::Region, a: BigRat, b: BigRat) -> BigRat {
+    return rat_add_sub(var r, a, b, false);
+}
+
+/// Computes the exact reduced rational difference a - b.
+pub fn rat_sub(var r: mem::Region, a: BigRat, b: BigRat) -> BigRat {
+    return rat_add_sub(var r, a, b, true);
+}
+
+/// Computes the exact reduced rational product a * b.
+pub fn rat_mul(var r: mem::Region, a: BigRat, b: BigRat) -> BigRat {
+    if big_is_zero(a.num) or big_is_zero(b.num) {
+        return rat_zero(var r);
+    }
+    if big_is_one(a.den) and big_is_one(b.den) {
+        return BigRat {
+            num: big_mul(var r, a.num, b.num),
+            den: big_from_i64(var r, 1),
+        };
+    }
+    let fa = try_factor_2_5(a.den);
+    let fb = try_factor_2_5(b.den);
+    if fa.ok and fb.ok {
+        let c1_2 = val2_capped(var r, a.num, fb.twos);
+        let c1_5 = val5_capped(var r, a.num, fb.fives);
+        let c2_2 = val2_capped(var r, b.num, fa.twos);
+        let c2_5 = val5_capped(var r, b.num, fa.fives);
+        let a_no_div = c1_2 == 0 and c1_5 == 0;
+        let b_no_div = c2_2 == 0 and c2_5 == 0;
+        var prod_abs = big_zero(var r);
+        if a_no_div and b_no_div {
+            prod_abs = big_mul(var r, a.num, b.num);
+        } else if a_no_div {
+            let bn_abs = div_exact_2_5_abs(var r, b.num, c2_2, c2_5);
+            prod_abs = big_mul(var r, a.num, bn_abs);
+        } else if b_no_div {
+            let an_abs = div_exact_2_5_abs(var r, a.num, c1_2, c1_5);
+            prod_abs = big_mul(var r, an_abs, b.num);
+        } else {
+            let an_abs = div_exact_2_5_abs(var r, a.num, c1_2, c1_5);
+            let bn_abs = div_exact_2_5_abs(var r, b.num, c2_2, c2_5);
+            prod_abs = big_mul(var r, an_abs, bn_abs);
+        }
+        let r_num = make_bigint(var r, a.num.neg != b.num.neg, move prod_abs.limbs);
+        let r_den = build_pow2_pow5(var r, (fa.twos - c2_2) + (fb.twos - c1_2), (fa.fives - c2_5) + (fb.fives - c1_5));
+        return BigRat {
+            num: move r_num,
+            den: move r_den,
+        };
+    }
+    let g1 = big_gcd(var r, a.num, b.den);
+    let g2 = big_gcd(var r, b.num, a.den);
+    var an = big_zero(var r);
+    var bd = big_zero(var r);
+    if big_is_one(g1) {
+        an = big_clone(var r, a.num);
+        bd = big_clone(var r, b.den);
+    } else {
+        let dr_an = div_rem_abs(var r, a.num, g1);
+        an = make_bigint(var r, a.num.neg, move dr_an.quot.limbs);
+        let dr_bd = div_rem_abs(var r, b.den, g1);
+        bd = move dr_bd.quot;
+    }
+    var bn = big_zero(var r);
+    var ad = big_zero(var r);
+    if big_is_one(g2) {
+        bn = big_clone(var r, b.num);
+        ad = big_clone(var r, a.den);
+    } else {
+        let dr_bn = div_rem_abs(var r, b.num, g2);
+        bn = make_bigint(var r, b.num.neg, move dr_bn.quot.limbs);
+        let dr_ad = div_rem_abs(var r, a.den, g2);
+        ad = move dr_ad.quot;
+    }
+    return BigRat {
+        num: big_mul(var r, an, bn),
+        den: big_mul(var r, ad, bd),
+    };
+}
+
+/// Computes the exact reduced rational quotient a / b, returning null when b == 0.
+pub fn rat_div(var r: mem::Region, a: BigRat, b: BigRat) -> ?BigRat {
+    if big_is_zero(b.num) {
+        return null;
+    }
+    if big_is_zero(a.num) {
+        return rat_zero(var r);
+    }
+    let inv_b = BigRat {
+        num: if b.num.neg { big_neg(var r, b.den) } else { big_clone(var r, b.den) },
+        den: big_abs(var r, b.num),
+    };
+    return rat_mul(var r, a, inv_b);
+}
+
+/// Returns the negated rational -a.
+pub fn rat_neg(var r: mem::Region, a: BigRat) -> BigRat {
+    return BigRat {
+        num: big_neg(var r, a.num),
+        den: big_clone(var r, a.den),
+    };
+}
+
+/// Returns the non-negative absolute value |a|.
+pub fn rat_abs(var r: mem::Region, a: BigRat) -> BigRat {
+    return BigRat {
+        num: big_abs(var r, a.num),
+        den: big_clone(var r, a.den),
+    };
+}
+
+/// Returns the minimum of rationals a and b.
+pub fn rat_min(var r: mem::Region, a: BigRat, b: BigRat) -> BigRat {
+    if rat_cmp(var r, a, b) <= 0 {
+        return rat_clone(var r, a);
+    }
+    return rat_clone(var r, b);
+}
+
+/// Returns the maximum of rationals a and b.
+pub fn rat_max(var r: mem::Region, a: BigRat, b: BigRat) -> BigRat {
+    if rat_cmp(var r, a, b) >= 0 {
+        return rat_clone(var r, a);
+    }
+    return rat_clone(var r, b);
+}
+
+/// Computes the exact midpoint (a + b) / 2.
+pub fn rat_midpoint(var r: mem::Region, a: BigRat, b: BigRat) -> BigRat {
+    let sum = rat_add(var r, a, b);
+    if big_is_zero(sum.num) {
+        return move sum;
+    }
+    let low = sum.num.limbs.get_or_panic(0);
+    if (low % 2) == 0 {
+        let dr_half = div_abs_scalar(var r, sum.num, 2);
+        let half_num = make_bigint(var r, sum.num.neg, move dr_half.quot.limbs);
+        return BigRat {
+            num: move half_num,
+            den: move sum.den,
+        };
+    }
+    let new_den = mul_abs_scalar(var r, sum.den, 2);
+    return BigRat {
+        num: move sum.num,
+        den: move new_den,
+    };
+}
+
+/// Computes the exact integer power a^exp, returning null only when a == 0 and exp < 0.
+pub fn rat_pow_i64(var r: mem::Region, a: BigRat, exp: i64) -> ?BigRat {
+    if exp == 0 {
+        return rat_from_i64(var r, 1);
+    }
+    if exp > 0 {
+        if big_is_zero(a.num) {
+            return rat_zero(var r);
+        }
+        if exp == 1 {
+            return rat_clone(var r, a);
+        }
+        let fa = try_factor_2_5(a.den);
+        if fa.ok {
+            let e_u64 = cast<u64>(exp);
+            return BigRat {
+                num: big_pow_u64(var r, a.num, e_u64),
+                den: build_pow2_pow5(var r, fa.twos * exp, fa.fives * exp),
+            };
+        }
+        let e = cast<u64>(exp);
+        return BigRat {
+            num: big_pow_u64(var r, a.num, e),
+            den: big_pow_u64(var r, a.den, e),
+        };
+    }
+    if big_is_zero(a.num) {
+        return null;
+    }
+    let min_i64: i64 = -9223372036854775807 - 1;
+    let e: u64 = if exp == min_i64 { 9223372036854775808 } else { cast<u64>(0 - exp) };
+    let res_neg = a.num.neg and ((e & 1) == 1);
+    let p = big_pow_u64(var r, a.den, e);
+    let abs_num = big_abs(var r, a.num);
+    let q = big_pow_u64(var r, abs_num, e);
+    let signed_p = make_bigint(var r, res_neg, move p.limbs);
+    return BigRat {
+        num: move signed_p,
+        den: move q,
+    };
+}
+
+/// Appends the canonical representation of a BigRat ("num" or "num/den") to out.
+pub fn append_rat_str(var r: mem::Region, var out: string::String, a: BigRat) -> void {
+    append_big_str(var r, var out, a.num);
+    if !big_is_one(a.den) {
+        out.append_byte(var r, 47);
+        append_big_str(var r, var out, a.den);
+    }
+}
+
+/// Formats a canonical BigRat as "num" when den == 1 or "num/den" otherwise.
+pub fn rat_to_string(var r: mem::Region, a: BigRat) -> string::String {
+    var out = string::new(var r);
+    append_rat_str(var r, var out, a);
+    return move out;
+}
+
+/// Computes the exact dyadic rational 2^(-k) for any signed integer k.
+pub fn rat_pow2_neg(var r: mem::Region, k: i64) -> BigRat {
+    if k == 0 {
+        return rat_from_i64(var r, 1);
+    }
+    if k > 0 {
+        return BigRat {
+            num: big_from_i64(var r, 1),
+            den: big_pow2_u64(var r, cast<u64>(k)),
+        };
+    }
+    let min_i64: i64 = -9223372036854775807 - 1;
+    let e: u64 = if k == min_i64 { 9223372036854775808 } else { cast<u64>(0 - k) };
+    return BigRat {
+        num: big_pow2_u64(var r, e),
+        den: big_from_i64(var r, 1),
+    };
+}
+
+/// Computes exact floor(a) as an arbitrary-precision BigInt.
+pub fn rat_floor_int(var r: mem::Region, a: BigRat) -> BigInt {
+    if big_div_floor(var r, a.num, a.den) |q| {
+        return move q;
+    }
+    return big_zero(var r);
+}

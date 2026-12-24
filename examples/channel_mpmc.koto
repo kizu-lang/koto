@@ -1,0 +1,89 @@
+spec ChannelMpmc
+
+enum RxState { Ready, Parked, Done }
+
+const Capacity: int
+
+var ring: [2]int
+var head: int
+var tail: int
+var count: int
+var closed: bool
+var rx: RxState
+var delivered: int
+
+init {
+    forall i in 0..1: ring[i] == 0
+    head == 0
+    tail == 0
+    count == 0
+    closed == false
+    rx == RxState::Ready
+    delivered == 0
+}
+
+action send(msg: int) {
+    require !closed and count < Capacity and msg == 1
+    ring'[tail] = msg
+    tail' = (tail + 1) % Capacity
+    count' = count + 1
+    if rx == RxState::Parked {
+        rx' = RxState::Ready
+    }
+}
+
+action rx_park {
+    require !closed and count == 0 and rx == RxState::Ready
+    rx' = RxState::Parked
+}
+
+fair action rx_recv {
+    require rx == RxState::Ready and count > 0
+    head' = (head + 1) % Capacity
+    count' = count - 1
+    if delivered < 2 {
+        delivered' = delivered + 1
+    }
+}
+
+fair action close_channel {
+    require !closed
+    closed' = true
+    if rx == RxState::Parked {
+        rx' = RxState::Done
+    }
+}
+
+fair action rx_finish_closed {
+    require closed and count == 0 and rx == RxState::Ready
+    rx' = RxState::Done
+}
+
+invariant count_bounds {
+    count >= 0 and count <= Capacity
+}
+
+invariant no_parked_after_close {
+    closed => rx != RxState::Parked
+}
+
+reach can_fill_ring { count == Capacity }
+reach can_park_and_close { closed and rx == RxState::Done }
+
+liveness parked_eventually_wakes {
+    rx == RxState::Parked ~> rx != RxState::Parked
+}
+
+explore {
+    Capacity = 2
+    msg in 1..1
+    max_states = 2000
+}
+
+mutant forget_wake_on_close {
+    override fair action close_channel {
+        require !closed
+        closed' = true
+    }
+    expect_fail no_parked_after_close
+}

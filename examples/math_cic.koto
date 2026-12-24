@@ -1,0 +1,108 @@
+module MathCic
+
+inductive Nat : Type {
+    zero : Nat,
+    succ : Nat -> Nat
+}
+
+inductive Eq (A : Type) (x : A) : A -> Prop {
+    refl : Eq A x x
+}
+
+inductive Vec (A : Type) : Nat -> Type {
+    vnil : Vec A Nat.zero,
+    vcons : (n : Nat) -> A -> Vec A n -> Vec A (Nat.succ n)
+}
+
+inductive Acc (A : Type) (R : A -> A -> Prop) : A -> Prop {
+    intro : (x : A) -> ((y : A) -> R y x -> Acc A R y) -> Acc A R x
+}
+
+def add (m : Nat) (n : Nat) : Nat :=
+    Nat.rec (fun (k : Nat) => Nat) n (fun (k : Nat) (ih : Nat) => Nat.succ ih) m
+
+def vhead (A : Type) (n : Nat) (v : Vec A (Nat.succ n)) : A :=
+    Vec.rec A (fun (k : Nat) (w : Vec A k) =>
+        Nat.rec (fun (j : Nat) => Type) Nat (fun (j : Nat) (u : Type) => A) k)
+        Nat.zero
+        (fun (k : Nat) (x : A) (xs : Vec A k) (ih : Nat.rec (fun (j : Nat) => Type) Nat (fun (j : Nat) (u : Type) => A) k) => x)
+        (Nat.succ n) v
+
+def vappend (A : Type) (m : Nat) (n : Nat) (xs : Vec A m) (ys : Vec A n) : Vec A (add m n) :=
+    Vec.rec A (fun (k : Nat) (w : Vec A k) => Vec A (add k n))
+        ys
+        (fun (k : Nat) (x : A) (tl : Vec A k) (ih : Vec A (add k n)) => Vec.vcons A (add k n) x ih)
+        m xs
+
+theorem eq_symm (A : Type) (x : A) (y : A) (h : Eq A x y) : Eq A y x {
+    rewrite h;
+    rfl
+}
+
+theorem eq_trans (A : Type) (x : A) (y : A) (z : A) (h1 : Eq A x y) (h2 : Eq A y z) : Eq A x z {
+    rewrite h1;
+    exact h2
+}
+
+theorem eq_cong (A : Type) (B : Type) (f : A -> B) (x : A) (y : A) (h : Eq A x y) : Eq B (f x) (f y) {
+    rewrite h;
+    rfl
+}
+
+theorem vhead_vcons (A : Type) (n : Nat) (x : A) (xs : Vec A n) : Eq A (vhead A n (Vec.vcons A n x xs)) x {
+    rfl
+}
+
+theorem add_zero_right (n : Nat) : Eq Nat (add n Nat.zero) n {
+    induction n;
+    { rfl }
+    { intros k ih; rewrite ih; rfl }
+}
+
+theorem add_succ_right (m : Nat) (n : Nat) : Eq Nat (add m (Nat.succ n)) (Nat.succ (add m n)) {
+    induction m;
+    { rfl }
+    { intros k ih; rewrite ih; rfl }
+}
+
+theorem add_comm (m : Nat) (n : Nat) : Eq Nat (add m n) (add n m) {
+    induction m;
+    { have h0 : Eq Nat (add n Nat.zero) n := add_zero_right n; rewrite h0; rfl }
+    { intros k ih; have hs : Eq Nat (add n (Nat.succ k)) (Nat.succ (add n k)) := add_succ_right n k; rewrite hs; rewrite ih; rfl }
+}
+
+theorem add_assoc (a : Nat) (b : Nat) (c : Nat) : Eq Nat (add (add a b) c) (add a (add b c)) {
+    induction a;
+    { rfl }
+    { intros k ih; rewrite ih; rfl }
+}
+
+theorem group_inv_unique
+    (G : Type) (mul : G -> G -> G) (one : G)
+    (mul_assoc : (x : G) -> (y : G) -> (z : G) -> Eq G (mul (mul x y) z) (mul x (mul y z)))
+    (one_mul : (x : G) -> Eq G (mul one x) x)
+    (mul_one : (x : G) -> Eq G (mul x one) x)
+    (a : G) (b : G) (c : G)
+    (hab : Eq G (mul a b) one)
+    (hca : Eq G (mul c a) one)
+    : Eq G b c
+{
+    have h1 : Eq G (mul one b) b := one_mul b;
+    have h2 : Eq G (mul (mul c a) b) (mul c (mul a b)) := mul_assoc c a b;
+    have h3 : Eq G (mul c one) c := mul_one c;
+    rewrite <- h1;
+    rewrite <- hca;
+    rewrite h2;
+    rewrite hab;
+    exact h3
+}
+
+theorem wf_induction
+    (A : Type) (R : A -> A -> Prop) (P : A -> Prop)
+    (step : (x : A) -> ((y : A) -> R y x -> P y) -> P x)
+    (x : A) (hacc : Acc A R x)
+    : P x
+:=
+    Acc.rec A R (fun (z : A) (h : Acc A R z) => P z)
+        (fun (z : A) (f : (y : A) -> R y z -> Acc A R y) (ih : (y : A) -> R y z -> P y) => step z ih)
+        x hacc

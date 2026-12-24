@@ -1,0 +1,3569 @@
+import koto::ast;
+import koto::check;
+import std::array;
+import std::fmt;
+import std::mem;
+import std::string;
+
+/// Logical inference rule kind for a proof certificate node.
+pub enum CertKind {
+    Refl,
+    Assumption,
+    OmegaFarkas,
+    BoolTaut,
+    CtorDisjoint,
+    Rewrite,
+    CaseSplit,
+    Induction,
+    HaveCut,
+    SimpStep,
+}
+
+/// Reduced rational multiplier num/den used in Farkas certificates.
+pub struct FarkasRat {
+    pub num: i64,
+    pub den: i64,
+}
+
+/// One linear inequality row sum(coeffs[j] * x_j) <= rhs.
+pub struct FarkasRow {
+    pub coeffs: array::Array<i64>,
+    pub rhs: i64,
+}
+
+/// Exact Farkas refutation certificate for an infeasible linear system A x <= b.
+pub struct FarkasCert {
+    pub nvars: i64,
+    pub var_names: array::Array<string::String>,
+    pub rows: array::Array<FarkasRow>,
+    pub lambdas: array::Array<FarkasRat>,
+}
+
+/// One node in an LCF proof certificate tree.
+pub struct CertNode {
+    pub kind: CertKind,
+    pub goal_text: string::String,
+    pub rule_detail: string::String,
+    pub child_start: i64,
+    pub child_len: i64,
+    pub label_start: i64,
+    pub label_len: i64,
+    pub has_farkas: bool,
+    pub farkas: FarkasCert,
+}
+
+/// Arena storing proof certificate nodes, child links, and branch labels.
+pub struct CertArena {
+    pub nodes: array::Array<CertNode>,
+    pub child_ids: array::Array<i64>,
+    pub labels: array::Array<string::String>,
+}
+
+/// Complete proof certificate for a single theorem.
+pub struct TheoremCert {
+    pub name: string::String,
+    pub requires_text: array::Array<string::String>,
+    pub ensures_text: string::String,
+    pub root_goal_text: string::String,
+    pub root_id: i64,
+    pub arena: CertArena,
+}
+
+/// Verification summary returned by the trusted proof kernel.
+pub struct KernelReport {
+    pub ok: bool,
+    pub certs_checked: i64,
+    pub farkas_checked: i64,
+    pub error_msg: string::String,
+}
+
+/// Named theorem verification outcome paired with its kernel report.
+pub struct KernelCheckResult {
+    pub theorem_name: string::String,
+    pub report: KernelReport,
+}
+
+struct ParsedSequent {
+    ok: bool,
+    hyps: array::Array<string::String>,
+    concl: string::String,
+}
+
+struct KernLin {
+    ok: bool,
+    coeffs: array::Array<i64>,
+    constant: i64,
+}
+
+/// Creates an empty FarkasCert placeholder.
+pub fn empty_farkas(var r: mem::Region) -> FarkasCert {
+    return FarkasCert {
+        nvars: 0,
+        var_names: array::new<string::String>(var r),
+        rows: array::new<FarkasRow>(var r),
+        lambdas: array::new<FarkasRat>(var r),
+    };
+}
+
+/// Creates an empty proof certificate arena.
+pub fn new_cert_arena(var r: mem::Region) -> CertArena {
+    return CertArena {
+        nodes: array::new<CertNode>(var r),
+        child_ids: array::new<i64>(var r),
+        labels: array::new<string::String>(var r),
+    };
+}
+
+/// Appends a non-Farkas proof certificate node into arena and returns its node ID.
+pub fn push_cert_node(
+    var r: mem::Region,
+    var arena: CertArena,
+    kind: CertKind,
+    goal_text: []u8,
+    rule_detail: []u8,
+    children: array::Array<i64>,
+    branch_labels: array::Array<string::String>,
+) -> i64 {
+    let cstart = arena.child_ids.len();
+    var i: i64 = 0;
+    while children.get(i) |cid| {
+        arena.child_ids.push(var r, cid);
+        i = i + 1;
+    }
+    let lstart = arena.labels.len();
+    i = 0;
+    while branch_labels.at(i) |lbl| {
+        let cp = string::from_bytes(var r, lbl.as_bytes());
+        arena.labels.push(var r, move cp);
+        i = i + 1;
+    }
+    let nid = arena.nodes.len();
+    let node = CertNode {
+        kind: kind,
+        goal_text: string::from_bytes(var r, goal_text),
+        rule_detail: string::from_bytes(var r, rule_detail),
+        child_start: cstart,
+        child_len: children.len(),
+        label_start: lstart,
+        label_len: branch_labels.len(),
+        has_farkas: false,
+        farkas: empty_farkas(var r),
+    };
+    arena.nodes.push(var r, move node);
+    return nid;
+}
+
+/// Appends an OmegaFarkas leaf certificate node into arena and returns its node ID.
+pub fn push_farkas_node(
+    var r: mem::Region,
+    var arena: CertArena,
+    goal_text: []u8,
+    rule_detail: []u8,
+    move cert: FarkasCert,
+) -> i64 {
+    let nid = arena.nodes.len();
+    let node = CertNode {
+        kind: CertKind::OmegaFarkas,
+        goal_text: string::from_bytes(var r, goal_text),
+        rule_detail: string::from_bytes(var r, rule_detail),
+        child_start: arena.child_ids.len(),
+        child_len: 0,
+        label_start: arena.labels.len(),
+        label_len: 0,
+        has_farkas: true,
+        farkas: move cert,
+    };
+    arena.nodes.push(var r, move node);
+    return nid;
+}
+
+fn append_spec_bin_sexpr(var r: mem::Region, spec: ast::Spec, op: []u8, a: i64, b: i64, var out: string::String) -> void {
+    out.append_byte(var r, 40);
+    out.append_bytes(var r, op);
+    out.append_byte(var r, 32);
+    append_spec_sexpr(var r, spec, a, var out);
+    out.append_byte(var r, 32);
+    append_spec_sexpr(var r, spec, b, var out);
+    out.append_byte(var r, 41);
+}
+
+fn append_spec_sexpr(var r: mem::Region, spec: ast::Spec, eid: i64, var out: string::String) -> void {
+    if eid < 0 {
+        out.append_bytes(var r, "_");
+        return;
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => fmt::append_i64(var r, var out, nd.int_val),
+            BoolLit => out.append_bytes(var r, if nd.int_val != 0 { "true" } else { "false" }),
+            EnumLit => {
+                out.append_bytes(var r, nd.name.as_bytes());
+                out.append_bytes(var r, "::");
+                out.append_bytes(var r, nd.enum_variant.as_bytes());
+            },
+            VarRef => out.append_bytes(var r, nd.name.as_bytes()),
+            PrimeRef => {
+                out.append_bytes(var r, nd.name.as_bytes());
+                out.append_byte(var r, 39);
+            },
+            Index => {
+                out.append_bytes(var r, "(index ");
+                out.append_bytes(var r, nd.name.as_bytes());
+                out.append_byte(var r, 32);
+                append_spec_sexpr(var r, spec, nd.a, var out);
+                out.append_byte(var r, 41);
+            },
+            PrimeIndex => {
+                out.append_bytes(var r, "(prime_index ");
+                out.append_bytes(var r, nd.name.as_bytes());
+                out.append_byte(var r, 32);
+                append_spec_sexpr(var r, spec, nd.a, var out);
+                out.append_byte(var r, 41);
+            },
+            Sum => {
+                out.append_bytes(var r, if nd.int_val != 0 { "(sum_prime " } else { "(sum " });
+                out.append_bytes(var r, nd.name.as_bytes());
+                out.append_byte(var r, 41);
+            },
+            CtorApp => {
+                if nd.b == 0 {
+                    out.append_bytes(var r, nd.name.as_bytes());
+                    out.append_bytes(var r, "::");
+                    out.append_bytes(var r, nd.enum_variant.as_bytes());
+                } else {
+                    out.append_byte(var r, 40);
+                    out.append_bytes(var r, nd.name.as_bytes());
+                    out.append_bytes(var r, "::");
+                    out.append_bytes(var r, nd.enum_variant.as_bytes());
+                    var k: i64 = 0;
+                    while k < nd.b {
+                        out.append_byte(var r, 32);
+                        if spec.expr_lists.get(nd.a + k) |aid| {
+                            append_spec_sexpr(var r, spec, aid, var out);
+                        }
+                        k = k + 1;
+                    }
+                    out.append_byte(var r, 41);
+                }
+            },
+            Call => {
+                out.append_byte(var r, 40);
+                out.append_bytes(var r, nd.name.as_bytes());
+                var k: i64 = 0;
+                while k < nd.b {
+                    out.append_byte(var r, 32);
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        append_spec_sexpr(var r, spec, aid, var out);
+                    }
+                    k = k + 1;
+                }
+                out.append_byte(var r, 41);
+            },
+            Not => {
+                out.append_bytes(var r, "(not ");
+                append_spec_sexpr(var r, spec, nd.a, var out);
+                out.append_byte(var r, 41);
+            },
+            Neg => {
+                out.append_bytes(var r, "(- ");
+                append_spec_sexpr(var r, spec, nd.a, var out);
+                out.append_byte(var r, 41);
+            },
+            Add => append_spec_bin_sexpr(var r, spec, "+", nd.a, nd.b, var out),
+            Sub => append_spec_bin_sexpr(var r, spec, "-", nd.a, nd.b, var out),
+            Mul => append_spec_bin_sexpr(var r, spec, "*", nd.a, nd.b, var out),
+            Div => append_spec_bin_sexpr(var r, spec, "/", nd.a, nd.b, var out),
+            Mod => append_spec_bin_sexpr(var r, spec, "%", nd.a, nd.b, var out),
+            Eq => append_spec_bin_sexpr(var r, spec, "=", nd.a, nd.b, var out),
+            Ne => append_spec_bin_sexpr(var r, spec, "!=", nd.a, nd.b, var out),
+            Lt => append_spec_bin_sexpr(var r, spec, "<", nd.a, nd.b, var out),
+            Le => append_spec_bin_sexpr(var r, spec, "<=", nd.a, nd.b, var out),
+            Gt => append_spec_bin_sexpr(var r, spec, ">", nd.a, nd.b, var out),
+            Ge => append_spec_bin_sexpr(var r, spec, ">=", nd.a, nd.b, var out),
+            And => append_spec_bin_sexpr(var r, spec, "and", nd.a, nd.b, var out),
+            Or => append_spec_bin_sexpr(var r, spec, "or", nd.a, nd.b, var out),
+            Implies => append_spec_bin_sexpr(var r, spec, "=>", nd.a, nd.b, var out),
+            Ite => {
+                out.append_bytes(var r, "(ite ");
+                append_spec_sexpr(var r, spec, nd.a, var out);
+                out.append_byte(var r, 32);
+                append_spec_sexpr(var r, spec, nd.b, var out);
+                out.append_byte(var r, 32);
+                append_spec_sexpr(var r, spec, nd.c, var out);
+                out.append_byte(var r, 41);
+            },
+            MapEmpty => {
+                out.append_bytes(var r, "(map_empty ");
+                append_spec_sexpr(var r, spec, nd.a, var out);
+                out.append_byte(var r, 41);
+            },
+            MapGet => append_spec_bin_sexpr(var r, spec, "map_get", nd.a, nd.b, var out),
+            MapSet => {
+                out.append_bytes(var r, "(map_set ");
+                append_spec_sexpr(var r, spec, nd.a, var out);
+                out.append_byte(var r, 32);
+                append_spec_sexpr(var r, spec, nd.b, var out);
+                out.append_byte(var r, 32);
+                append_spec_sexpr(var r, spec, nd.c, var out);
+                out.append_byte(var r, 41);
+            },
+            SetEmpty => out.append_bytes(var r, "(set_empty)"),
+            SetHas => append_spec_bin_sexpr(var r, spec, "set_has", nd.a, nd.b, var out),
+            SetAdd => append_spec_bin_sexpr(var r, spec, "set_add", nd.a, nd.b, var out),
+            Forall => {
+                out.append_bytes(var r, "(forall ");
+                out.append_bytes(var r, nd.name.as_bytes());
+                out.append_byte(var r, 32);
+                fmt::append_i64(var r, var out, nd.a);
+                out.append_byte(var r, 32);
+                fmt::append_i64(var r, var out, nd.b);
+                out.append_byte(var r, 32);
+                append_spec_sexpr(var r, spec, nd.c, var out);
+                out.append_byte(var r, 41);
+            },
+            Exists => {
+                out.append_bytes(var r, "(exists ");
+                out.append_bytes(var r, nd.name.as_bytes());
+                out.append_byte(var r, 32);
+                fmt::append_i64(var r, var out, nd.a);
+                out.append_byte(var r, 32);
+                fmt::append_i64(var r, var out, nd.b);
+                out.append_byte(var r, 32);
+                append_spec_sexpr(var r, spec, nd.c, var out);
+                out.append_byte(var r, 41);
+            },
+            Match => {
+                out.append_bytes(var r, "(match ");
+                append_spec_sexpr(var r, spec, nd.a, var out);
+                var k: i64 = 0;
+                while k < nd.c {
+                    if spec.match_arms.get(nd.b + k) |arm| {
+                        out.append_bytes(var r, " (arm ");
+                        if arm.is_wildcard {
+                            out.append_byte(var r, 95);
+                        } else if arm.is_ctor_pat {
+                            out.append_bytes(var r, "(ctor ");
+                            if spec.datas.at(arm.data_idx) |dd| {
+                                out.append_bytes(var r, dd.name.as_bytes());
+                                out.append_bytes(var r, "::");
+                                if dd.ctors.at(arm.ctor_idx) |ct| {
+                                    out.append_bytes(var r, ct.name.as_bytes());
+                                }
+                            }
+                            var bi: i64 = 0;
+                            while bi < arm.bind_len {
+                                out.append_byte(var r, 32);
+                                if spec.name_lists.at(arm.bind_start + bi) |bn| {
+                                    out.append_bytes(var r, bn.as_bytes());
+                                }
+                                bi = bi + 1;
+                            }
+                            out.append_byte(var r, 41);
+                        } else {
+                            out.append_bytes(var r, "(pat ");
+                            append_spec_sexpr(var r, spec, arm.pat_expr, var out);
+                            out.append_byte(var r, 41);
+                        }
+                        out.append_byte(var r, 32);
+                        append_spec_sexpr(var r, spec, arm.body_expr, var out);
+                        out.append_byte(var r, 41);
+                    }
+                    k = k + 1;
+                }
+                out.append_byte(var r, 41);
+            },
+        }
+    }
+}
+
+/// Serializes an AST expression from spec into its canonical injective S-expression.
+pub fn spec_expr_to_sexpr(var r: mem::Region, spec: ast::Spec, eid: i64) -> string::String {
+    var out = string::new(var r);
+    append_spec_sexpr(var r, spec, eid, var out);
+    return move out;
+}
+
+/// Computes the canonical expected root sequent string directly from a TheoremDecl.
+pub fn format_theorem_root_sequent(var r: mem::Region, spec: ast::Spec, th: ast::TheoremDecl) -> string::String {
+    var out = string::new(var r);
+    var i: i64 = 0;
+    while th.requires.get(i) |re| {
+        if i > 0 {
+            out.append_bytes(var r, "; ");
+        }
+        append_spec_sexpr(var r, spec, re, var out);
+        i = i + 1;
+    }
+    if th.requires.len() > 0 {
+        out.append_bytes(var r, " |- ");
+    } else {
+        out.append_bytes(var r, "|- ");
+    }
+    append_spec_sexpr(var r, spec, th.ensures, var out);
+    return move out;
+}
+
+fn i64_in_lim(x: i64) -> bool {
+    return x >= -1000000000000 and x <= 1000000000000;
+}
+
+fn abs_i64(x: i64) -> i64 {
+    return if x < 0 { -x } else { x };
+}
+
+fn gcd_i64(a_in: i64, b_in: i64) -> i64 {
+    var a = abs_i64(a_in);
+    var b = abs_i64(b_in);
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    return if a == 0 { 1 } else { a };
+}
+
+fn rat_norm(n_in: i64, d_in: i64, var overflow: bool) -> FarkasRat {
+    if d_in <= 0 or n_in < -9000000000000000000 or n_in > 9000000000000000000 or d_in > 9000000000000000000 {
+        overflow = true;
+        return FarkasRat { num: 0, den: 1 };
+    }
+    var n = n_in;
+    var d = d_in;
+    if n == 0 {
+        return FarkasRat { num: 0, den: 1 };
+    }
+    let g = gcd_i64(n, d);
+    n = n / g;
+    d = d / g;
+    if !i64_in_lim(n) or d <= 0 or d > 1000000000000 {
+        overflow = true;
+    }
+    return FarkasRat { num: n, den: d };
+}
+
+fn rat_add(a: FarkasRat, b: FarkasRat, var overflow: bool) -> FarkasRat {
+    if a.den <= 0 or b.den <= 0 or !i64_in_lim(a.num) or !i64_in_lim(b.num) or a.den > 1000000000000 or b.den > 1000000000000 {
+        overflow = true;
+        return FarkasRat { num: 0, den: 1 };
+    }
+    if a.num == 0 { return b; }
+    if b.num == 0 { return a; }
+    let g = gcd_i64(a.den, b.den);
+    let ad = a.den / g;
+    let bd = b.den / g;
+    if abs_i64(a.num) > 1000000000 or abs_i64(b.num) > 1000000000 or ad <= 0 or bd <= 0 or ad > 1000000000 or bd > 1000000000 or ad > 1000000000000 / b.den {
+        overflow = true;
+        return FarkasRat { num: 0, den: 1 };
+    }
+    return rat_norm(a.num * bd + b.num * ad, ad * b.den, var overflow);
+}
+
+fn rat_mul_int(a: FarkasRat, k: i64, var overflow: bool) -> FarkasRat {
+    if a.den <= 0 or !i64_in_lim(a.num) or a.den > 1000000000000 or !i64_in_lim(k) {
+        overflow = true;
+        return FarkasRat { num: 0, den: 1 };
+    }
+    if a.num == 0 or k == 0 {
+        return FarkasRat { num: 0, den: 1 };
+    }
+    let g = gcd_i64(k, a.den);
+    let kg = k / g;
+    let dg = a.den / g;
+    if abs_i64(a.num) > 1000000000 or abs_i64(kg) > 1000000000 or dg <= 0 or dg > 1000000000000 {
+        overflow = true;
+        return FarkasRat { num: 0, den: 1 };
+    }
+    return rat_norm(a.num * kg, dg, var overflow);
+}
+
+fn verify_farkas_cert(fc: FarkasCert) -> bool {
+    if fc.nvars < 0 or fc.rows.len() <= 0 or fc.rows.len() != fc.lambdas.len() {
+        return false;
+    }
+    var overflow = false;
+    let limit: i64 = 1000000000000;
+    var i: i64 = 0;
+    while fc.lambdas.get(i) |lam| {
+        if lam.den <= 0 or lam.num < 0 or lam.num > limit or lam.den > limit {
+            return false;
+        }
+        if fc.rows.at(i) |row| {
+            if row.coeffs.len() != fc.nvars or row.rhs < -limit or row.rhs > limit {
+                return false;
+            }
+            var cj: i64 = 0;
+            while row.coeffs.get(cj) |cv| {
+                if cv < -limit or cv > limit {
+                    return false;
+                }
+                cj = cj + 1;
+            }
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    var j: i64 = 0;
+    while j < fc.nvars {
+        var acc = FarkasRat { num: 0, den: 1 };
+        i = 0;
+        while fc.rows.at(i) |row| {
+            var lam = FarkasRat { num: 0, den: 1 };
+            if fc.lambdas.get(i) |lv| { lam = lv; }
+            var c: i64 = 0;
+            if row.coeffs.get(j) |cv| { c = cv; }
+            if lam.num != 0 and c != 0 {
+                let norm_lam = rat_norm(lam.num, lam.den, var overflow);
+                let prod = rat_mul_int(norm_lam, c, var overflow);
+                acc = rat_add(acc, prod, var overflow);
+            }
+            if overflow {
+                return false;
+            }
+            i = i + 1;
+        }
+        if overflow or acc.num != 0 {
+            return false;
+        }
+        j = j + 1;
+    }
+    var rhs_sum = FarkasRat { num: 0, den: 1 };
+    i = 0;
+    while fc.rows.at(i) |row| {
+        var lam = FarkasRat { num: 0, den: 1 };
+        if fc.lambdas.get(i) |lv| { lam = lv; }
+        if lam.num != 0 and row.rhs != 0 {
+            let norm_lam = rat_norm(lam.num, lam.den, var overflow);
+            let prod = rat_mul_int(norm_lam, row.rhs, var overflow);
+            rhs_sum = rat_add(rhs_sum, prod, var overflow);
+        }
+        if overflow {
+            return false;
+        }
+        i = i + 1;
+    }
+    if overflow {
+        return false;
+    }
+    return rhs_sum.num < 0;
+}
+
+fn trim_spaces(s: []u8) -> []u8 {
+    let n = mem::len(s);
+    var lo: i64 = 0;
+    while lo < n and (s[lo] == 32 or s[lo] == 9 or s[lo] == 10 or s[lo] == 13) {
+        lo = lo + 1;
+    }
+    var hi = n;
+    while hi > lo and (s[hi - 1] == 32 or s[hi - 1] == 9 or s[hi - 1] == 10 or s[hi - 1] == 13) {
+        hi = hi - 1;
+    }
+    if mem::slice(s, lo, hi) |sub| {
+        return sub;
+    }
+    return "";
+}
+
+fn starts_with(s: []u8, prefix: []u8) -> bool {
+    let sn = mem::len(s);
+    let pn = mem::len(prefix);
+    if sn < pn {
+        return false;
+    }
+    if mem::slice(s, 0, pn) |head| {
+        return mem::equal_bytes(head, prefix);
+    }
+    return false;
+}
+
+fn slice_range(s: []u8, lo: i64, hi: i64) -> []u8 {
+    if lo < 0 or hi < lo or hi > mem::len(s) {
+        return "";
+    }
+    if mem::slice(s, lo, hi) |sub| {
+        return sub;
+    }
+    return "";
+}
+
+fn slice_from(s: []u8, start: i64) -> []u8 {
+    let n = mem::len(s);
+    if start < 0 or start > n {
+        return "";
+    }
+    return slice_range(s, start, n);
+}
+
+fn find_byte_from(s: []u8, ch: u8, start: i64) -> i64 {
+    let n = mem::len(s);
+    var i = start;
+    while i < n {
+        if s[i] == ch {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn find_turnstile(s: []u8) -> i64 {
+    let n = mem::len(s);
+    var depth: i64 = 0;
+    var i: i64 = 0;
+    while i + 1 < n {
+        let ch = s[i];
+        if ch == 40 {
+            depth = depth + 1;
+        } else if ch == 41 {
+            if depth == 0 { return -1; }
+            depth = depth - 1;
+        } else if depth == 0 and ch == 124 and s[i + 1] == 45 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn parse_sexpr_end(s: []u8, start: i64) -> i64 {
+    let n = mem::len(s);
+    var i = start;
+    while i < n and s[i] == 32 {
+        i = i + 1;
+    }
+    if i >= n {
+        return -1;
+    }
+    if s[i] == 40 {
+        var depth: i64 = 0;
+        while i < n {
+            if s[i] == 40 {
+                depth = depth + 1;
+            } else if s[i] == 41 {
+                depth = depth - 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+    if s[i] == 41 {
+        return -1;
+    }
+    while i < n and s[i] != 32 and s[i] != 40 and s[i] != 41 {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn is_valid_single_sexpr(s: []u8) -> bool {
+    let t = trim_spaces(s);
+    let n = mem::len(t);
+    if n == 0 { return false; }
+    return parse_sexpr_end(t, 0) == n;
+}
+
+fn skip_spaces_idx(s: []u8, start: i64) -> i64 {
+    let n = mem::len(s);
+    var i = start;
+    while i < n and s[i] == 32 {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn split_sexpr_elements(var r: mem::Region, s: []u8) -> array::Array<string::String> {
+    var out = array::new<string::String>(var r);
+    let t = trim_spaces(s);
+    let n = mem::len(t);
+    if n < 2 or t[0] != 40 or t[n - 1] != 41 {
+        return move out;
+    }
+    if parse_sexpr_end(t, 0) != n {
+        return move out;
+    }
+    var pos: i64 = 1;
+    let end_inner = n - 1;
+    while pos < end_inner {
+        pos = skip_spaces_idx(t, pos);
+        if pos >= end_inner {
+            return move out;
+        }
+        let e = parse_sexpr_end(t, pos);
+        if e < 0 or e > end_inner {
+            return array::new<string::String>(var r);
+        }
+        let elem = string::from_bytes(var r, slice_range(t, pos, e));
+        out.push(var r, move elem);
+        pos = e;
+    }
+    return move out;
+}
+
+fn unwrap_unary_sexpr(s: []u8, prefix: []u8) -> ?[]u8 {
+    let t = trim_spaces(s);
+    let n = mem::len(t);
+    let pn = mem::len(prefix);
+    if n <= pn + 1 or t[n - 1] != 41 or !starts_with(t, prefix) {
+        return null;
+    }
+    if parse_sexpr_end(t, 0) != n {
+        return null;
+    }
+    let a0 = skip_spaces_idx(t, pn);
+    let a1 = parse_sexpr_end(t, a0);
+    if a1 < 0 {
+        return null;
+    }
+    let tail = skip_spaces_idx(t, a1);
+    if tail != n - 1 {
+        return null;
+    }
+    if mem::slice(t, a0, a1) |inner| {
+        return inner;
+    }
+    return null;
+}
+
+fn check_binary_sexpr_eq(s: []u8, prefix: []u8) -> bool {
+    let t = trim_spaces(s);
+    let n = mem::len(t);
+    let pn = mem::len(prefix);
+    if n <= pn + 1 or t[n - 1] != 41 or !starts_with(t, prefix) {
+        return false;
+    }
+    if parse_sexpr_end(t, 0) != n {
+        return false;
+    }
+    let a0 = skip_spaces_idx(t, pn);
+    let a1 = parse_sexpr_end(t, a0);
+    if a1 < 0 {
+        return false;
+    }
+    let b0 = skip_spaces_idx(t, a1);
+    let b1 = parse_sexpr_end(t, b0);
+    if b1 < 0 {
+        return false;
+    }
+    let tail = skip_spaces_idx(t, b1);
+    if tail != n - 1 {
+        return false;
+    }
+    if mem::slice(t, a0, a1) |lhs| {
+        if mem::slice(t, b0, b1) |rhs| {
+            return mem::equal_bytes(lhs, rhs);
+        }
+    }
+    return false;
+}
+
+fn parse_sequent(var r: mem::Region, goal_text: []u8) -> ParsedSequent {
+    var hyps = array::new<string::String>(var r);
+    let ts = find_turnstile(goal_text);
+    if ts < 0 {
+        return ParsedSequent { ok: false, hyps: move hyps, concl: string::new(var r) };
+    }
+    let hyps_raw = trim_spaces(slice_range(goal_text, 0, ts));
+    let concl_raw = trim_spaces(slice_from(goal_text, ts + 2));
+    if !is_valid_single_sexpr(concl_raw) {
+        return ParsedSequent { ok: false, hyps: move hyps, concl: string::new(var r) };
+    }
+    let hn = mem::len(hyps_raw);
+    if hn > 0 {
+        var depth: i64 = 0;
+        var seg_start: i64 = 0;
+        var i: i64 = 0;
+        while i < hn {
+            let ch = hyps_raw[i];
+            if ch == 40 {
+                depth = depth + 1;
+            } else if ch == 41 {
+                if depth == 0 {
+                    return ParsedSequent { ok: false, hyps: array::new<string::String>(var r), concl: string::new(var r) };
+                }
+                depth = depth - 1;
+            } else if depth == 0 and ch == 59 {
+                let seg = trim_spaces(slice_range(hyps_raw, seg_start, i));
+                if !is_valid_single_sexpr(seg) {
+                    return ParsedSequent { ok: false, hyps: array::new<string::String>(var r), concl: string::new(var r) };
+                }
+                let hs = string::from_bytes(var r, seg);
+                hyps.push(var r, move hs);
+                seg_start = i + 1;
+            }
+            i = i + 1;
+        }
+        if depth != 0 {
+            return ParsedSequent { ok: false, hyps: array::new<string::String>(var r), concl: string::new(var r) };
+        }
+        let last_seg = trim_spaces(slice_range(hyps_raw, seg_start, hn));
+        if !is_valid_single_sexpr(last_seg) {
+            return ParsedSequent { ok: false, hyps: array::new<string::String>(var r), concl: string::new(var r) };
+        }
+        let lhs = string::from_bytes(var r, last_seg);
+        hyps.push(var r, move lhs);
+    }
+    return ParsedSequent {
+        ok: true,
+        hyps: move hyps,
+        concl: string::from_bytes(var r, concl_raw),
+    };
+}
+
+fn parse_i64_strict(s: []u8, var out_val: i64) -> bool {
+    let t = trim_spaces(s);
+    let n = mem::len(t);
+    if n == 0 { return false; }
+    var neg = false;
+    var i: i64 = 0;
+    if t[0] == 45 {
+        neg = true;
+        i = 1;
+    }
+    if i >= n { return false; }
+    var val: i64 = 0;
+    while i < n {
+        let ch = t[i];
+        if ch < 48 or ch > 57 { return false; }
+        let d = cast<i64>(ch - 48);
+        if val > 100000000000 {
+            return false;
+        }
+        val = val * 10 + d;
+        if val > 1000000000000 {
+            return false;
+        }
+        i = i + 1;
+    }
+    out_val = if neg { -val } else { val };
+    return true;
+}
+
+fn parse_nonneg_idx(s: []u8, var out_idx: i64) -> bool {
+    var v: i64 = 0;
+    if !parse_i64_strict(s, var v) { return false; }
+    if v < 0 { return false; }
+    out_idx = v;
+    return true;
+}
+
+fn is_valid_var_ident(s: []u8) -> bool {
+    let n = mem::len(s);
+    if n == 0 { return false; }
+    if mem::equal_bytes(s, "true") or mem::equal_bytes(s, "false") or mem::equal_bytes(s, "_") {
+        return false;
+    }
+    let c0 = s[0];
+    let ok0 = (c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122) or c0 == 95;
+    if !ok0 { return false; }
+    var i: i64 = 1;
+    while i < n {
+        let c = s[i];
+        let oki = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95;
+        if !oki { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn split_by_pipe(var r: mem::Region, s: []u8) -> array::Array<string::String> {
+    var out = array::new<string::String>(var r);
+    let n = mem::len(s);
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        if s[i] == 124 {
+            let seg = string::from_bytes(var r, slice_range(s, start, i));
+            out.push(var r, move seg);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    let tail = string::from_bytes(var r, slice_range(s, start, n));
+    out.push(var r, move tail);
+    return move out;
+}
+
+fn is_refl_conclusion(concl: []u8) -> bool {
+    let t = trim_spaces(concl);
+    if mem::equal_bytes(t, "true") {
+        return true;
+    }
+    return check_binary_sexpr_eq(t, "(= ");
+}
+
+fn is_taut_conclusion(concl: []u8) -> bool {
+    let t = trim_spaces(concl);
+    if is_refl_conclusion(t) {
+        return true;
+    }
+    if check_binary_sexpr_eq(t, "(=> ") {
+        return true;
+    }
+    let n = mem::len(t);
+    if n > 5 and t[n - 1] == 41 and starts_with(t, "(or ") and parse_sexpr_end(t, 0) == n {
+        let a0 = skip_spaces_idx(t, 4);
+        let a1 = parse_sexpr_end(t, a0);
+        if a1 > 0 {
+            let b0 = skip_spaces_idx(t, a1);
+            let b1 = parse_sexpr_end(t, b0);
+            if b1 > 0 and skip_spaces_idx(t, b1) == n - 1 {
+                if mem::slice(t, a0, a1) |lhs| {
+                    if mem::slice(t, b0, b1) |rhs| {
+                        if unwrap_unary_sexpr(lhs, "(not ") |nl| {
+                            if mem::equal_bytes(nl, rhs) { return true; }
+                        }
+                        if unwrap_unary_sexpr(rhs, "(not ") |nr| {
+                            if mem::equal_bytes(nr, lhs) { return true; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn hyps_close_parsed(hyps: array::Array<string::String>, concl: []u8) -> bool {
+    let ctrim = trim_spaces(concl);
+    let count = hyps.len();
+    var hi: i64 = 0;
+    while hi < count {
+        if hyps.at(hi) |hs| {
+            let h = hs.as_bytes();
+            if mem::equal_bytes(h, "false") or mem::equal_bytes(h, "(not true)") {
+                return true;
+            }
+            if check_binary_sexpr_eq(h, "(!= ") {
+                return true;
+            }
+            if unwrap_unary_sexpr(h, "(not ") |nh0| {
+                if check_binary_sexpr_eq(nh0, "(= ") {
+                    return true;
+                }
+            }
+            if mem::len(ctrim) > 0 and mem::equal_bytes(h, ctrim) {
+                return true;
+            }
+            var hj = hi + 1;
+            while hj < count {
+                if hyps.at(hj) |hs2| {
+                    let h2 = hs2.as_bytes();
+                    if unwrap_unary_sexpr(h, "(not ") |nh| {
+                        if mem::equal_bytes(nh, h2) { return true; }
+                    }
+                    if unwrap_unary_sexpr(h2, "(not ") |nh2| {
+                        if mem::equal_bytes(nh2, h) { return true; }
+                    }
+                }
+                hj = hj + 1;
+            }
+        }
+        hi = hi + 1;
+    }
+    return false;
+}
+
+fn hyps_equal(a: array::Array<string::String>, b: array::Array<string::String>) -> bool {
+    if a.len() != b.len() { return false; }
+    var i: i64 = 0;
+    while i < a.len() {
+        var same = false;
+        if a.at(i) |sa| {
+            if b.at(i) |sb| {
+                same = mem::equal_bytes(sa.as_bytes(), sb.as_bytes());
+            }
+        }
+        if !same { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn hyps_drop_idx(var r: mem::Region, src: array::Array<string::String>, skip: i64) -> array::Array<string::String> {
+    var out = array::new<string::String>(var r);
+    var i: i64 = 0;
+    while src.at(i) |s| {
+        if i != skip {
+            let cp = string::from_bytes(var r, s.as_bytes());
+            out.push(var r, move cp);
+        }
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn hyps_append_one(var r: mem::Region, src: array::Array<string::String>, extra: []u8) -> array::Array<string::String> {
+    var out = array::new<string::String>(var r);
+    var i: i64 = 0;
+    while src.at(i) |s| {
+        let cp = string::from_bytes(var r, s.as_bytes());
+        out.push(var r, move cp);
+        i = i + 1;
+    }
+    let e = string::from_bytes(var r, extra);
+    out.push(var r, move e);
+    return move out;
+}
+
+fn make_not_sexpr(var r: mem::Region, s: []u8) -> string::String {
+    var out = string::from_bytes(var r, "(not ");
+    out.append_bytes(var r, s);
+    out.append_byte(var r, 41);
+    return move out;
+}
+
+fn make_eq_sexpr(var r: mem::Region, a: []u8, b: []u8) -> string::String {
+    var out = string::from_bytes(var r, "(= ");
+    out.append_bytes(var r, a);
+    out.append_byte(var r, 32);
+    out.append_bytes(var r, b);
+    out.append_byte(var r, 41);
+    return move out;
+}
+
+fn sexpr_contains_ident(var r: mem::Region, s: []u8, cand: []u8) -> bool {
+    let t = trim_spaces(s);
+    if mem::len(t) == 0 { return false; }
+    if t[0] != 40 {
+        return mem::equal_bytes(t, cand);
+    }
+    let elems = split_sexpr_elements(var r, t);
+    if elems.len() == 0 { return false; }
+    var hbytes = string::new(var r);
+    if elems.at(0) |h| { hbytes.append_bytes(var r, h.as_bytes()); }
+    let hb = hbytes.as_bytes();
+    if (mem::equal_bytes(hb, "forall") or mem::equal_bytes(hb, "exists")) and elems.len() == 5 {
+        if elems.at(1) |qv| {
+            if mem::equal_bytes(qv.as_bytes(), cand) { return true; }
+        }
+        if elems.at(4) |bd| {
+            return sexpr_contains_ident(var r, bd.as_bytes(), cand);
+        }
+        return false;
+    }
+    if mem::equal_bytes(hb, "match") and elems.len() >= 2 {
+        if elems.at(1) |sc| {
+            if sexpr_contains_ident(var r, sc.as_bytes(), cand) { return true; }
+        }
+        var k: i64 = 2;
+        while elems.at(k) |arm_s| {
+            let ael = split_sexpr_elements(var r, arm_s.as_bytes());
+            if ael.len() == 3 {
+                if ael.at(1) |pat| {
+                    let pel = split_sexpr_elements(var r, pat.as_bytes());
+                    if pel.len() >= 2 {
+                        var phead = string::new(var r);
+                        if pel.at(0) |ph| { phead.append_bytes(var r, ph.as_bytes()); }
+                        if mem::equal_bytes(phead.as_bytes(), "ctor") {
+                            var bi: i64 = 2;
+                            while pel.at(bi) |bn| {
+                                if mem::equal_bytes(bn.as_bytes(), cand) { return true; }
+                                bi = bi + 1;
+                            }
+                        } else if mem::equal_bytes(phead.as_bytes(), "pat") and pel.len() == 2 {
+                            if pel.at(1) |pe| {
+                                if sexpr_contains_ident(var r, pe.as_bytes(), cand) { return true; }
+                            }
+                        }
+                    }
+                }
+                if ael.at(2) |bd| {
+                    if sexpr_contains_ident(var r, bd.as_bytes(), cand) { return true; }
+                }
+            }
+            k = k + 1;
+        }
+        return false;
+    }
+    if (mem::equal_bytes(hb, "index") or mem::equal_bytes(hb, "prime_index")) and elems.len() == 3 {
+        if elems.at(1) |an| { if mem::equal_bytes(an.as_bytes(), cand) { return true; } }
+        if elems.at(2) |ix| { return sexpr_contains_ident(var r, ix.as_bytes(), cand); }
+        return false;
+    }
+    if (mem::equal_bytes(hb, "sum") or mem::equal_bytes(hb, "sum_prime")) and elems.len() == 2 {
+        if elems.at(1) |an| { return mem::equal_bytes(an.as_bytes(), cand); }
+        return false;
+    }
+    if mem::equal_bytes(hb, cand) { return true; }
+    var i: i64 = 1;
+    while elems.at(i) |el| {
+        if sexpr_contains_ident(var r, el.as_bytes(), cand) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sexpr_mentions_free_var(var r: mem::Region, s: []u8, cand: []u8) -> bool {
+    let t = trim_spaces(s);
+    if mem::len(t) == 0 { return false; }
+    if t[0] != 40 {
+        return mem::equal_bytes(t, cand);
+    }
+    let elems = split_sexpr_elements(var r, t);
+    if elems.len() == 0 { return false; }
+    var hbytes = string::new(var r);
+    if elems.at(0) |h| { hbytes.append_bytes(var r, h.as_bytes()); }
+    let hb = hbytes.as_bytes();
+    if (mem::equal_bytes(hb, "forall") or mem::equal_bytes(hb, "exists")) and elems.len() == 5 {
+        if elems.at(1) |qv| {
+            if mem::equal_bytes(qv.as_bytes(), cand) { return false; }
+        }
+        if elems.at(4) |bd| {
+            return sexpr_mentions_free_var(var r, bd.as_bytes(), cand);
+        }
+        return false;
+    }
+    if mem::equal_bytes(hb, "match") and elems.len() >= 2 {
+        if elems.at(1) |sc| {
+            if sexpr_mentions_free_var(var r, sc.as_bytes(), cand) { return true; }
+        }
+        var k: i64 = 2;
+        while elems.at(k) |arm_s| {
+            let ael = split_sexpr_elements(var r, arm_s.as_bytes());
+            if ael.len() == 3 {
+                var shadowed = false;
+                if ael.at(1) |pat| {
+                    let pel = split_sexpr_elements(var r, pat.as_bytes());
+                    if pel.len() >= 2 {
+                        var phead = string::new(var r);
+                        if pel.at(0) |ph| { phead.append_bytes(var r, ph.as_bytes()); }
+                        if mem::equal_bytes(phead.as_bytes(), "ctor") {
+                            var bi: i64 = 2;
+                            while pel.at(bi) |bn| {
+                                if mem::equal_bytes(bn.as_bytes(), cand) { shadowed = true; }
+                                bi = bi + 1;
+                            }
+                        } else if mem::equal_bytes(phead.as_bytes(), "pat") and pel.len() == 2 {
+                            if pel.at(1) |pe| {
+                                if sexpr_mentions_free_var(var r, pe.as_bytes(), cand) { return true; }
+                            }
+                        }
+                    }
+                }
+                if !shadowed {
+                    if ael.at(2) |bd| {
+                        if sexpr_mentions_free_var(var r, bd.as_bytes(), cand) { return true; }
+                    }
+                }
+            }
+            k = k + 1;
+        }
+        return false;
+    }
+    if (mem::equal_bytes(hb, "index") or mem::equal_bytes(hb, "prime_index")) and elems.len() == 3 {
+        if elems.at(2) |ix| { return sexpr_mentions_free_var(var r, ix.as_bytes(), cand); }
+        return false;
+    }
+    if (mem::equal_bytes(hb, "sum") or mem::equal_bytes(hb, "sum_prime")) and elems.len() == 2 {
+        return false;
+    }
+    var i: i64 = 1;
+    while elems.at(i) |el| {
+        if sexpr_mentions_free_var(var r, el.as_bytes(), cand) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn subst_sexpr_var(var r: mem::Region, s: []u8, vname: []u8, repl: []u8) -> string::String {
+    let t = trim_spaces(s);
+    if mem::len(t) == 0 { return string::new(var r); }
+    if t[0] != 40 {
+        if mem::equal_bytes(t, vname) {
+            return string::from_bytes(var r, repl);
+        }
+        return string::from_bytes(var r, t);
+    }
+    let elems = split_sexpr_elements(var r, t);
+    if elems.len() == 0 {
+        return string::from_bytes(var r, t);
+    }
+    var hbytes = string::new(var r);
+    if elems.at(0) |h| { hbytes.append_bytes(var r, h.as_bytes()); }
+    let hb = hbytes.as_bytes();
+    if (mem::equal_bytes(hb, "forall") or mem::equal_bytes(hb, "exists")) and elems.len() == 5 {
+        var shadowed = false;
+        if elems.at(1) |qv| {
+            if mem::equal_bytes(qv.as_bytes(), vname) { shadowed = true; }
+        }
+        if shadowed { return string::from_bytes(var r, t); }
+        var out = string::from_bytes(var r, "(");
+        out.append_bytes(var r, hb);
+        if elems.at(1) |qv| { out.append_byte(var r, 32); out.append_bytes(var r, qv.as_bytes()); }
+        if elems.at(2) |lo| { out.append_byte(var r, 32); out.append_bytes(var r, lo.as_bytes()); }
+        if elems.at(3) |hi| { out.append_byte(var r, 32); out.append_bytes(var r, hi.as_bytes()); }
+        if elems.at(4) |bd| {
+            let nb = subst_sexpr_var(var r, bd.as_bytes(), vname, repl);
+            out.append_byte(var r, 32);
+            out.append_bytes(var r, nb.as_bytes());
+        }
+        out.append_byte(var r, 41);
+        return move out;
+    }
+    if mem::equal_bytes(hb, "match") and elems.len() >= 2 {
+        var out = string::from_bytes(var r, "(match ");
+        if elems.at(1) |sc| {
+            let ns = subst_sexpr_var(var r, sc.as_bytes(), vname, repl);
+            out.append_bytes(var r, ns.as_bytes());
+        }
+        var k: i64 = 2;
+        while elems.at(k) |arm_s| {
+            let ael = split_sexpr_elements(var r, arm_s.as_bytes());
+            if ael.len() == 3 {
+                var shadowed = false;
+                var pat_out = string::new(var r);
+                if ael.at(1) |pat| {
+                    let pel = split_sexpr_elements(var r, pat.as_bytes());
+                    if pel.len() >= 2 {
+                        var phead = string::new(var r);
+                        if pel.at(0) |ph| { phead.append_bytes(var r, ph.as_bytes()); }
+                        if mem::equal_bytes(phead.as_bytes(), "ctor") {
+                            var bi: i64 = 2;
+                            while pel.at(bi) |bn| {
+                                if mem::equal_bytes(bn.as_bytes(), vname) { shadowed = true; }
+                                bi = bi + 1;
+                            }
+                            pat_out.append_bytes(var r, pat.as_bytes());
+                        } else if mem::equal_bytes(phead.as_bytes(), "pat") and pel.len() == 2 {
+                            pat_out.append_bytes(var r, "(pat ");
+                            if pel.at(1) |pe| {
+                                let npe = subst_sexpr_var(var r, pe.as_bytes(), vname, repl);
+                                pat_out.append_bytes(var r, npe.as_bytes());
+                            }
+                            pat_out.append_byte(var r, 41);
+                        } else {
+                            pat_out.append_bytes(var r, pat.as_bytes());
+                        }
+                    } else {
+                        pat_out.append_bytes(var r, pat.as_bytes());
+                    }
+                }
+                out.append_bytes(var r, " (arm ");
+                out.append_bytes(var r, pat_out.as_bytes());
+                out.append_byte(var r, 32);
+                if ael.at(2) |bd| {
+                    if shadowed {
+                        out.append_bytes(var r, bd.as_bytes());
+                    } else {
+                        let nb = subst_sexpr_var(var r, bd.as_bytes(), vname, repl);
+                        out.append_bytes(var r, nb.as_bytes());
+                    }
+                }
+                out.append_byte(var r, 41);
+            }
+            k = k + 1;
+        }
+        out.append_byte(var r, 41);
+        return move out;
+    }
+    if (mem::equal_bytes(hb, "index") or mem::equal_bytes(hb, "prime_index")) and elems.len() == 3 {
+        var out = string::from_bytes(var r, "(");
+        out.append_bytes(var r, hb);
+        if elems.at(1) |an| { out.append_byte(var r, 32); out.append_bytes(var r, an.as_bytes()); }
+        if elems.at(2) |ix| {
+            let nix = subst_sexpr_var(var r, ix.as_bytes(), vname, repl);
+            out.append_byte(var r, 32);
+            out.append_bytes(var r, nix.as_bytes());
+        }
+        out.append_byte(var r, 41);
+        return move out;
+    }
+    if (mem::equal_bytes(hb, "sum") or mem::equal_bytes(hb, "sum_prime")) and elems.len() == 2 {
+        return string::from_bytes(var r, t);
+    }
+    var out = string::from_bytes(var r, "(");
+    out.append_bytes(var r, hb);
+    var i: i64 = 1;
+    while elems.at(i) |el| {
+        let sub = subst_sexpr_var(var r, el.as_bytes(), vname, repl);
+        out.append_byte(var r, 32);
+        out.append_bytes(var r, sub.as_bytes());
+        i = i + 1;
+    }
+    out.append_byte(var r, 41);
+    return move out;
+}
+
+fn subst_sexpr_subexpr(var r: mem::Region, s: []u8, from_s: []u8, to_s: []u8) -> string::String {
+    let t = trim_spaces(s);
+    if mem::equal_bytes(t, from_s) {
+        return string::from_bytes(var r, to_s);
+    }
+    if mem::len(t) == 0 or t[0] != 40 {
+        return string::from_bytes(var r, t);
+    }
+    let elems = split_sexpr_elements(var r, t);
+    if elems.len() == 0 {
+        return string::from_bytes(var r, t);
+    }
+    var hbytes = string::new(var r);
+    if elems.at(0) |h| { hbytes.append_bytes(var r, h.as_bytes()); }
+    let hb = hbytes.as_bytes();
+    if (mem::equal_bytes(hb, "forall") or mem::equal_bytes(hb, "exists")) and elems.len() == 5 {
+        var blocked = false;
+        if elems.at(1) |qv| {
+            if sexpr_mentions_free_var(var r, from_s, qv.as_bytes()) or sexpr_mentions_free_var(var r, to_s, qv.as_bytes()) {
+                blocked = true;
+            }
+        }
+        if blocked { return string::from_bytes(var r, t); }
+        var out = string::from_bytes(var r, "(");
+        out.append_bytes(var r, hb);
+        if elems.at(1) |qv| { out.append_byte(var r, 32); out.append_bytes(var r, qv.as_bytes()); }
+        if elems.at(2) |lo| { out.append_byte(var r, 32); out.append_bytes(var r, lo.as_bytes()); }
+        if elems.at(3) |hi| { out.append_byte(var r, 32); out.append_bytes(var r, hi.as_bytes()); }
+        if elems.at(4) |bd| {
+            let nb = subst_sexpr_subexpr(var r, bd.as_bytes(), from_s, to_s);
+            out.append_byte(var r, 32);
+            out.append_bytes(var r, nb.as_bytes());
+        }
+        out.append_byte(var r, 41);
+        return move out;
+    }
+    if mem::equal_bytes(hb, "match") and elems.len() >= 2 {
+        var out = string::from_bytes(var r, "(match ");
+        if elems.at(1) |sc| {
+            let ns = subst_sexpr_subexpr(var r, sc.as_bytes(), from_s, to_s);
+            out.append_bytes(var r, ns.as_bytes());
+        }
+        var k: i64 = 2;
+        while elems.at(k) |arm_s| {
+            let ael = split_sexpr_elements(var r, arm_s.as_bytes());
+            if ael.len() == 3 {
+                var blocked = false;
+                if ael.at(1) |pat| {
+                    let pel = split_sexpr_elements(var r, pat.as_bytes());
+                    if pel.len() >= 2 {
+                        var phead = string::new(var r);
+                        if pel.at(0) |ph| { phead.append_bytes(var r, ph.as_bytes()); }
+                        if mem::equal_bytes(phead.as_bytes(), "ctor") {
+                            var bi: i64 = 2;
+                            while pel.at(bi) |bn| {
+                                if sexpr_mentions_free_var(var r, from_s, bn.as_bytes()) or sexpr_mentions_free_var(var r, to_s, bn.as_bytes()) {
+                                    blocked = true;
+                                }
+                                bi = bi + 1;
+                            }
+                        }
+                    }
+                    out.append_bytes(var r, " (arm ");
+                    out.append_bytes(var r, pat.as_bytes());
+                    out.append_byte(var r, 32);
+                }
+                if ael.at(2) |bd| {
+                    if blocked {
+                        out.append_bytes(var r, bd.as_bytes());
+                    } else {
+                        let nb = subst_sexpr_subexpr(var r, bd.as_bytes(), from_s, to_s);
+                        out.append_bytes(var r, nb.as_bytes());
+                    }
+                }
+                out.append_byte(var r, 41);
+            }
+            k = k + 1;
+        }
+        out.append_byte(var r, 41);
+        return move out;
+    }
+    if (mem::equal_bytes(hb, "index") or mem::equal_bytes(hb, "prime_index")) and elems.len() == 3 {
+        var out = string::from_bytes(var r, "(");
+        out.append_bytes(var r, hb);
+        if elems.at(1) |an| { out.append_byte(var r, 32); out.append_bytes(var r, an.as_bytes()); }
+        if elems.at(2) |ix| {
+            let nix = subst_sexpr_subexpr(var r, ix.as_bytes(), from_s, to_s);
+            out.append_byte(var r, 32);
+            out.append_bytes(var r, nix.as_bytes());
+        }
+        out.append_byte(var r, 41);
+        return move out;
+    }
+    if (mem::equal_bytes(hb, "sum") or mem::equal_bytes(hb, "sum_prime")) and elems.len() == 2 {
+        return string::from_bytes(var r, t);
+    }
+    var out = string::from_bytes(var r, "(");
+    out.append_bytes(var r, hb);
+    var i: i64 = 1;
+    while elems.at(i) |el| {
+        let sub = subst_sexpr_subexpr(var r, el.as_bytes(), from_s, to_s);
+        out.append_byte(var r, 32);
+        out.append_bytes(var r, sub.as_bytes());
+        i = i + 1;
+    }
+    out.append_byte(var r, 41);
+    return move out;
+}
+
+fn subst_hyps_var(var r: mem::Region, hyps: array::Array<string::String>, vname: []u8, repl: []u8) -> array::Array<string::String> {
+    var out = array::new<string::String>(var r);
+    var i: i64 = 0;
+    while hyps.at(i) |h| {
+        let sh = subst_sexpr_var(var r, h.as_bytes(), vname, repl);
+        out.push(var r, move sh);
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn subst_hyps_subexpr(var r: mem::Region, hyps: array::Array<string::String>, from_s: []u8, to_s: []u8) -> array::Array<string::String> {
+    var out = array::new<string::String>(var r);
+    var i: i64 = 0;
+    while hyps.at(i) |h| {
+        let sh = subst_sexpr_subexpr(var r, h.as_bytes(), from_s, to_s);
+        out.push(var r, move sh);
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn check_labels_distinct(arena: CertArena, start: i64, len: i64) -> bool {
+    var i: i64 = 0;
+    while i < len {
+        if arena.labels.at(start + i) |li| {
+            var j = i + 1;
+            while j < len {
+                if arena.labels.at(start + j) |lj| {
+                    if mem::equal_bytes(li.as_bytes(), lj.as_bytes()) {
+                        return false;
+                    }
+                }
+                j = j + 1;
+            }
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn labels_has(arena: CertArena, start: i64, len: i64, target: []u8) -> bool {
+    var i: i64 = 0;
+    while i < len {
+        if arena.labels.at(start + i) |lbl| {
+            if mem::equal_bytes(lbl.as_bytes(), target) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn find_label_pos(arena: CertArena, start: i64, len: i64, target: []u8) -> i64 {
+    var i: i64 = 0;
+    while i < len {
+        if arena.labels.at(start + i) |lbl| {
+            if mem::equal_bytes(lbl.as_bytes(), target) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn expr_collect_other_calls(
+    var r: mem::Region,
+    spec: ast::Spec,
+    eid: i64,
+    self_idx: i64,
+    allow_self: bool,
+    var out_callees: array::Array<i64>,
+) -> void {
+    if eid < 0 {
+        return;
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            Call => {
+                let di = ast::find_def(spec, nd.name.as_bytes());
+                if di >= 0 and (di != self_idx or !allow_self) {
+                    out_callees.push(var r, di);
+                }
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        expr_collect_other_calls(var r, spec, aid, self_idx, allow_self, var out_callees);
+                    }
+                    k = k + 1;
+                }
+            },
+            CtorApp => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        expr_collect_other_calls(var r, spec, aid, self_idx, allow_self, var out_callees);
+                    }
+                    k = k + 1;
+                }
+            },
+            Match => {
+                expr_collect_other_calls(var r, spec, nd.a, self_idx, allow_self, var out_callees);
+                var k: i64 = 0;
+                while k < nd.c {
+                    if spec.match_arms.at(nd.b + k) |arm| {
+                        if !arm.is_wildcard and !arm.is_ctor_pat {
+                            expr_collect_other_calls(var r, spec, arm.pat_expr, self_idx, allow_self, var out_callees);
+                        }
+                        expr_collect_other_calls(var r, spec, arm.body_expr, self_idx, allow_self, var out_callees);
+                    }
+                    k = k + 1;
+                }
+            },
+            MapEmpty => expr_collect_other_calls(var r, spec, nd.a, self_idx, allow_self, var out_callees),
+            Forall => expr_collect_other_calls(var r, spec, nd.c, self_idx, allow_self, var out_callees),
+            Exists => expr_collect_other_calls(var r, spec, nd.c, self_idx, allow_self, var out_callees),
+            IntLit => return,
+            BoolLit => return,
+            EnumLit => return,
+            VarRef => return,
+            PrimeRef => return,
+            Sum => return,
+            SetEmpty => return,
+            _ => {
+                expr_collect_other_calls(var r, spec, nd.a, self_idx, allow_self, var out_callees);
+                expr_collect_other_calls(var r, spec, nd.b, self_idx, allow_self, var out_callees);
+                expr_collect_other_calls(var r, spec, nd.c, self_idx, allow_self, var out_callees);
+            },
+        }
+    }
+}
+
+fn def_cycle_dfs(var r: mem::Region, spec: ast::Spec, idx: i64, var color: array::Array<i64>) -> bool {
+    var cur: i64 = 0;
+    if color.get(idx) |c| { cur = c; }
+    if cur == 1 { return true; }
+    if cur == 2 { return false; }
+    if color.at_mut(idx) |var slot| { slot = 1; }
+    var callees = array::new<i64>(var r);
+    if spec.defs.at(idx) |dd| {
+        expr_collect_other_calls(var r, spec, dd.body_expr, idx, dd.is_rec, var callees);
+    }
+    var k: i64 = 0;
+    while callees.get(k) |ci| {
+        if def_cycle_dfs(var r, spec, ci, var color) {
+            return true;
+        }
+        k = k + 1;
+    }
+    if color.at_mut(idx) |var slot| { slot = 2; }
+    return false;
+}
+
+fn verify_all_rec_defs_terminating(var r: mem::Region, spec: ast::Spec) -> bool {
+    var color = array::new<i64>(var r);
+    var i: i64 = 0;
+    while spec.defs.at(i) |dd| {
+        color.push(var r, 0);
+        if dd.is_rec {
+            if check::find_decreasing_param(var r, spec, dd) < 0 {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < spec.defs.len() {
+        if def_cycle_dfs(var r, spec, i, var color) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn checked_neg_i64(a: i64, var ok: bool) -> i64 {
+    if !i64_in_lim(a) { ok = false; return 0; }
+    let res = -a;
+    if !i64_in_lim(res) { ok = false; return 0; }
+    return res;
+}
+
+fn checked_add_i64(a: i64, b: i64, var ok: bool) -> i64 {
+    if !i64_in_lim(a) or !i64_in_lim(b) { ok = false; return 0; }
+    let res = a + b;
+    if !i64_in_lim(res) { ok = false; return 0; }
+    return res;
+}
+
+fn checked_sub_i64(a: i64, b: i64, var ok: bool) -> i64 {
+    if !i64_in_lim(a) or !i64_in_lim(b) { ok = false; return 0; }
+    let res = a - b;
+    if !i64_in_lim(res) { ok = false; return 0; }
+    return res;
+}
+
+fn checked_mul_i64(a: i64, b: i64, var ok: bool) -> i64 {
+    if !i64_in_lim(a) or !i64_in_lim(b) { ok = false; return 0; }
+    if a == 0 or b == 0 { return 0; }
+    let aa = abs_i64(a);
+    let bb = abs_i64(b);
+    if aa > 1000000000000 / bb { ok = false; return 0; }
+    let res = a * b;
+    if !i64_in_lim(res) { ok = false; return 0; }
+    return res;
+}
+
+fn kern_lin_zero(var r: mem::Region, n: i64, c: i64) -> KernLin {
+    var cs = array::new<i64>(var r);
+    var i: i64 = 0;
+    while i < n {
+        cs.push(var r, 0);
+        i = i + 1;
+    }
+    return KernLin { ok: i64_in_lim(c), coeffs: move cs, constant: c };
+}
+
+fn extract_sexpr_lin(var r: mem::Region, s: []u8, var_names: array::Array<string::String>) -> KernLin {
+    let n = var_names.len();
+    let t = trim_spaces(s);
+    if mem::len(t) == 0 {
+        return KernLin { ok: false, coeffs: array::new<i64>(var r), constant: 0 };
+    }
+    var vi: i64 = 0;
+    while var_names.at(vi) |vn| {
+        if mem::equal_bytes(t, vn.as_bytes()) {
+            var le = kern_lin_zero(var r, n, 0);
+            if le.coeffs.at_mut(vi) |var slot| { slot = 1; }
+            return move le;
+        }
+        vi = vi + 1;
+    }
+    var ival: i64 = 0;
+    if parse_i64_strict(t, var ival) {
+        return kern_lin_zero(var r, n, ival);
+    }
+    if t[0] != 40 {
+        return KernLin { ok: false, coeffs: array::new<i64>(var r), constant: 0 };
+    }
+    let elems = split_sexpr_elements(var r, t);
+    if elems.len() == 2 {
+        var is_neg = false;
+        if elems.at(0) |op| { is_neg = mem::equal_bytes(op.as_bytes(), "-"); }
+        if is_neg {
+            var arg_s = string::new(var r);
+            if elems.at(1) |a| { arg_s.append_bytes(var r, a.as_bytes()); }
+            var inner = extract_sexpr_lin(var r, arg_s.as_bytes(), var_names);
+            if !inner.ok { return move inner; }
+            var ok = true;
+            var i: i64 = 0;
+            while i < n {
+                if inner.coeffs.at_mut(i) |var slot| { slot = checked_neg_i64(slot, var ok); }
+                i = i + 1;
+            }
+            inner.constant = checked_neg_i64(inner.constant, var ok);
+            inner.ok = ok;
+            return move inner;
+        }
+        return KernLin { ok: false, coeffs: array::new<i64>(var r), constant: 0 };
+    }
+    if elems.len() == 3 {
+        var op_s = string::new(var r);
+        var a_s = string::new(var r);
+        var b_s = string::new(var r);
+        if elems.at(0) |op| { op_s.append_bytes(var r, op.as_bytes()); }
+        if elems.at(1) |a| { a_s.append_bytes(var r, a.as_bytes()); }
+        if elems.at(2) |b| { b_s.append_bytes(var r, b.as_bytes()); }
+        let opb = op_s.as_bytes();
+        if mem::equal_bytes(opb, "+") {
+            var l = extract_sexpr_lin(var r, a_s.as_bytes(), var_names);
+            let rhs = extract_sexpr_lin(var r, b_s.as_bytes(), var_names);
+            if !l.ok or !rhs.ok {
+                return KernLin { ok: false, coeffs: array::new<i64>(var r), constant: 0 };
+            }
+            var ok = true;
+            var i: i64 = 0;
+            while i < n {
+                var rv: i64 = 0;
+                if rhs.coeffs.get(i) |v| { rv = v; }
+                if l.coeffs.at_mut(i) |var slot| { slot = checked_add_i64(slot, rv, var ok); }
+                i = i + 1;
+            }
+            l.constant = checked_add_i64(l.constant, rhs.constant, var ok);
+            l.ok = ok;
+            return move l;
+        }
+        if mem::equal_bytes(opb, "-") {
+            var l = extract_sexpr_lin(var r, a_s.as_bytes(), var_names);
+            let rhs = extract_sexpr_lin(var r, b_s.as_bytes(), var_names);
+            if !l.ok or !rhs.ok {
+                return KernLin { ok: false, coeffs: array::new<i64>(var r), constant: 0 };
+            }
+            var ok = true;
+            var i: i64 = 0;
+            while i < n {
+                var rv: i64 = 0;
+                if rhs.coeffs.get(i) |v| { rv = v; }
+                if l.coeffs.at_mut(i) |var slot| { slot = checked_sub_i64(slot, rv, var ok); }
+                i = i + 1;
+            }
+            l.constant = checked_sub_i64(l.constant, rhs.constant, var ok);
+            l.ok = ok;
+            return move l;
+        }
+        if mem::equal_bytes(opb, "*") {
+            let l = extract_sexpr_lin(var r, a_s.as_bytes(), var_names);
+            let rhs = extract_sexpr_lin(var r, b_s.as_bytes(), var_names);
+            if !l.ok or !rhs.ok {
+                return KernLin { ok: false, coeffs: array::new<i64>(var r), constant: 0 };
+            }
+            var l_const = true;
+            var r_const = true;
+            var i: i64 = 0;
+            while i < n {
+                if l.coeffs.get(i) |v| { if v != 0 { l_const = false; } }
+                if rhs.coeffs.get(i) |v| { if v != 0 { r_const = false; } }
+                i = i + 1;
+            }
+            if l_const {
+                var ok = true;
+                let c0 = checked_mul_i64(l.constant, rhs.constant, var ok);
+                var out = kern_lin_zero(var r, n, c0);
+                i = 0;
+                while i < n {
+                    var rv: i64 = 0;
+                    if rhs.coeffs.get(i) |v| { rv = v; }
+                    if out.coeffs.at_mut(i) |var slot| { slot = checked_mul_i64(l.constant, rv, var ok); }
+                    i = i + 1;
+                }
+                out.ok = ok;
+                return move out;
+            }
+            if r_const {
+                var ok = true;
+                let c0 = checked_mul_i64(l.constant, rhs.constant, var ok);
+                var out = kern_lin_zero(var r, n, c0);
+                i = 0;
+                while i < n {
+                    var lv: i64 = 0;
+                    if l.coeffs.get(i) |v| { lv = v; }
+                    if out.coeffs.at_mut(i) |var slot| { slot = checked_mul_i64(lv, rhs.constant, var ok); }
+                    i = i + 1;
+                }
+                out.ok = ok;
+                return move out;
+            }
+        }
+    }
+    return KernLin { ok: false, coeffs: array::new<i64>(var r), constant: 0 };
+}
+
+fn push_kern_le_row(var r: mem::Region, lhs: KernLin, rhs: KernLin, slack: i64, var out: array::Array<FarkasRow>) -> void {
+    if !lhs.ok or !rhs.ok { return; }
+    var ok = true;
+    var cs = array::new<i64>(var r);
+    var i: i64 = 0;
+    while lhs.coeffs.get(i) |lc| {
+        var rc: i64 = 0;
+        if rhs.coeffs.get(i) |v| { rc = v; }
+        cs.push(var r, checked_sub_i64(lc, rc, var ok));
+        i = i + 1;
+    }
+    let d1 = checked_sub_i64(rhs.constant, lhs.constant, var ok);
+    let d2 = checked_sub_i64(d1, slack, var ok);
+    if ok {
+        let row = FarkasRow { coeffs: move cs, rhs: d2 };
+        out.push(var r, move row);
+    }
+}
+
+fn collect_allowed_farkas_rows(
+    var r: mem::Region,
+    sexpr: []u8,
+    want_true: bool,
+    var_names: array::Array<string::String>,
+    var out: array::Array<FarkasRow>,
+) -> void {
+    let t = trim_spaces(sexpr);
+    if unwrap_unary_sexpr(t, "(not ") |inner| {
+        collect_allowed_farkas_rows(var r, inner, !want_true, var_names, var out);
+        return;
+    }
+    let elems = split_sexpr_elements(var r, t);
+    if elems.len() != 3 { return; }
+    var op_s = string::new(var r);
+    var a_s = string::new(var r);
+    var b_s = string::new(var r);
+    if elems.at(0) |op| { op_s.append_bytes(var r, op.as_bytes()); }
+    if elems.at(1) |a| { a_s.append_bytes(var r, a.as_bytes()); }
+    if elems.at(2) |b| { b_s.append_bytes(var r, b.as_bytes()); }
+    let opb = op_s.as_bytes();
+    if mem::equal_bytes(opb, "and") and want_true {
+        collect_allowed_farkas_rows(var r, a_s.as_bytes(), true, var_names, var out);
+        collect_allowed_farkas_rows(var r, b_s.as_bytes(), true, var_names, var out);
+        return;
+    }
+    if mem::equal_bytes(opb, "or") and !want_true {
+        collect_allowed_farkas_rows(var r, a_s.as_bytes(), false, var_names, var out);
+        collect_allowed_farkas_rows(var r, b_s.as_bytes(), false, var_names, var out);
+        return;
+    }
+    if mem::equal_bytes(opb, "=>") and !want_true {
+        collect_allowed_farkas_rows(var r, a_s.as_bytes(), true, var_names, var out);
+        collect_allowed_farkas_rows(var r, b_s.as_bytes(), false, var_names, var out);
+        return;
+    }
+    let is_lt = mem::equal_bytes(opb, "<");
+    let is_le = mem::equal_bytes(opb, "<=");
+    let is_gt = mem::equal_bytes(opb, ">");
+    let is_ge = mem::equal_bytes(opb, ">=");
+    let is_eq = mem::equal_bytes(opb, "=");
+    let is_ne = mem::equal_bytes(opb, "!=");
+    if !is_lt and !is_le and !is_gt and !is_ge and !is_eq and !is_ne {
+        return;
+    }
+    let la = extract_sexpr_lin(var r, a_s.as_bytes(), var_names);
+    let lb = extract_sexpr_lin(var r, b_s.as_bytes(), var_names);
+    if !la.ok or !lb.ok { return; }
+    if is_lt {
+        if want_true { push_kern_le_row(var r, la, lb, 1, var out); } else { push_kern_le_row(var r, lb, la, 0, var out); }
+    } else if is_le {
+        if want_true { push_kern_le_row(var r, la, lb, 0, var out); } else { push_kern_le_row(var r, lb, la, 1, var out); }
+    } else if is_gt {
+        if want_true { push_kern_le_row(var r, lb, la, 1, var out); } else { push_kern_le_row(var r, la, lb, 0, var out); }
+    } else if is_ge {
+        if want_true { push_kern_le_row(var r, lb, la, 0, var out); } else { push_kern_le_row(var r, la, lb, 1, var out); }
+    } else if (is_eq and want_true) or (is_ne and !want_true) {
+        push_kern_le_row(var r, la, lb, 0, var out);
+        push_kern_le_row(var r, lb, la, 0, var out);
+    }
+}
+
+fn farkas_row_eq(a: FarkasRow, b: FarkasRow) -> bool {
+    if a.rhs != b.rhs or a.coeffs.len() != b.coeffs.len() { return false; }
+    var j: i64 = 0;
+    while j < a.coeffs.len() {
+        var ca: i64 = 0;
+        var cb: i64 = 0;
+        if a.coeffs.get(j) |v| { ca = v; }
+        if b.coeffs.get(j) |v| { cb = v; }
+        if ca != cb { return false; }
+        j = j + 1;
+    }
+    return true;
+}
+
+fn verify_farkas_bound_to_goal(var r: mem::Region, seq: ParsedSequent, fc: FarkasCert) -> bool {
+    if !seq.ok or fc.var_names.len() != fc.nvars {
+        return false;
+    }
+    var i: i64 = 0;
+    while fc.var_names.at(i) |vn| {
+        let vb = vn.as_bytes();
+        if !is_valid_single_sexpr(vb) or !mem::equal_bytes(vb, trim_spaces(vb)) {
+            return false;
+        }
+        var dummy: i64 = 0;
+        if parse_i64_strict(vb, var dummy) {
+            return false;
+        }
+        if starts_with(vb, "(+ ") or starts_with(vb, "(- ") or starts_with(vb, "(* ") {
+            return false;
+        }
+        var j = i + 1;
+        while fc.var_names.at(j) |vn2| {
+            if mem::equal_bytes(vb, vn2.as_bytes()) {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var allowed = array::new<FarkasRow>(var r);
+    i = 0;
+    while seq.hyps.at(i) |h| {
+        collect_allowed_farkas_rows(var r, h.as_bytes(), true, fc.var_names, var allowed);
+        i = i + 1;
+    }
+    collect_allowed_farkas_rows(var r, seq.concl.as_bytes(), false, fc.var_names, var allowed);
+    i = 0;
+    while fc.rows.at(i) |row| {
+        var matched = false;
+        var ai: i64 = 0;
+        while allowed.at(ai) |arow| {
+            if farkas_row_eq(row, arow) {
+                matched = true;
+            }
+            ai = ai + 1;
+        }
+        if !matched {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn matches_data_ctor_expr(var r: mem::Region, spec: ast::Spec, didx: i64, cidx: i64, s: []u8) -> bool {
+    var expected = string::new(var r);
+    var arity: i64 = -1;
+    if spec.datas.at(didx) |dd| {
+        expected.append_bytes(var r, dd.name.as_bytes());
+        expected.append_bytes(var r, "::");
+        if dd.ctors.at(cidx) |ct| {
+            expected.append_bytes(var r, ct.name.as_bytes());
+            arity = ct.fields.len();
+        }
+    }
+    if arity < 0 { return false; }
+    let t = trim_spaces(s);
+    if arity == 0 {
+        return mem::equal_bytes(t, expected.as_bytes());
+    }
+    let elems = split_sexpr_elements(var r, t);
+    if elems.len() != arity + 1 { return false; }
+    if elems.at(0) |hd| {
+        return mem::equal_bytes(hd.as_bytes(), expected.as_bytes());
+    }
+    return false;
+}
+
+fn verify_ctor_disjoint_node(var r: mem::Region, spec: ast::Spec, seq: ParsedSequent, detail: []u8) -> bool {
+    if !seq.ok { return false; }
+    let is_data = starts_with(detail, "data:");
+    let is_enum = starts_with(detail, "enum:");
+    if !is_data and !is_enum {
+        return false;
+    }
+    let rest = slice_from(detail, 5);
+    let colon = find_byte_from(rest, 58, 0);
+    if colon <= 0 {
+        return false;
+    }
+    let tname = slice_range(rest, 0, colon);
+    let pair = slice_from(rest, colon + 1);
+    let bang = find_byte_from(pair, 33, 0);
+    if bang <= 0 or bang + 2 >= mem::len(pair) or pair[bang + 1] != 61 {
+        return false;
+    }
+    let lhs = slice_range(pair, 0, bang);
+    let rhs = slice_from(pair, bang + 2);
+    if mem::len(lhs) == 0 or mem::len(rhs) == 0 {
+        return false;
+    }
+    if is_data {
+        let di = ast::find_data(spec, tname);
+        if di < 0 { return false; }
+        let c1 = ast::find_data_ctor(spec, di, lhs);
+        let c2 = ast::find_data_ctor(spec, di, rhs);
+        if c1 < 0 or c2 < 0 or c1 == c2 { return false; }
+        var hi: i64 = 0;
+        while seq.hyps.at(hi) |h| {
+            let els = split_sexpr_elements(var r, h.as_bytes());
+            if els.len() == 3 {
+                var is_eq = false;
+                if els.at(0) |op| { is_eq = mem::equal_bytes(op.as_bytes(), "="); }
+                if is_eq {
+                    var a_s = string::new(var r);
+                    var b_s = string::new(var r);
+                    if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+                    if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+                    let m12 = matches_data_ctor_expr(var r, spec, di, c1, a_s.as_bytes())
+                        and matches_data_ctor_expr(var r, spec, di, c2, b_s.as_bytes());
+                    let m21 = matches_data_ctor_expr(var r, spec, di, c2, a_s.as_bytes())
+                        and matches_data_ctor_expr(var r, spec, di, c1, b_s.as_bytes());
+                    if m12 or m21 { return true; }
+                }
+            }
+            hi = hi + 1;
+        }
+        return false;
+    }
+    let ei = ast::find_enum(spec, tname);
+    if ei < 0 { return false; }
+    let v1 = ast::find_enum_variant(spec, ei, lhs);
+    let v2 = ast::find_enum_variant(spec, ei, rhs);
+    if v1 < 0 or v2 < 0 or v1 == v2 { return false; }
+    var ev1 = string::from_bytes(var r, tname);
+    ev1.append_bytes(var r, "::");
+    ev1.append_bytes(var r, lhs);
+    var ev2 = string::from_bytes(var r, tname);
+    ev2.append_bytes(var r, "::");
+    ev2.append_bytes(var r, rhs);
+    var hi: i64 = 0;
+    while seq.hyps.at(hi) |h| {
+        let els = split_sexpr_elements(var r, h.as_bytes());
+        if els.len() == 3 {
+            var is_eq = false;
+            if els.at(0) |op| { is_eq = mem::equal_bytes(op.as_bytes(), "="); }
+            if is_eq {
+                var a_s = string::new(var r);
+                var b_s = string::new(var r);
+                if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+                if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+                let m12 = mem::equal_bytes(a_s.as_bytes(), ev1.as_bytes()) and mem::equal_bytes(b_s.as_bytes(), ev2.as_bytes());
+                let m21 = mem::equal_bytes(a_s.as_bytes(), ev2.as_bytes()) and mem::equal_bytes(b_s.as_bytes(), ev1.as_bytes());
+                if m12 or m21 { return true; }
+            }
+        }
+        hi = hi + 1;
+    }
+    return false;
+}
+
+fn get_child_sequent(var r: mem::Region, arena: CertArena, nd: CertNode, k: i64) -> ParsedSequent {
+    if k < 0 or k >= nd.child_len {
+        return ParsedSequent { ok: false, hyps: array::new<string::String>(var r), concl: string::new(var r) };
+    }
+    if arena.child_ids.get(nd.child_start + k) |cid| {
+        if arena.nodes.at(cid) |cnd| {
+            return parse_sequent(var r, cnd.goal_text.as_bytes());
+        }
+    }
+    return ParsedSequent { ok: false, hyps: array::new<string::String>(var r), concl: string::new(var r) };
+}
+
+fn verify_ctor_pattern_term(
+    var r: mem::Region,
+    spec: ast::Spec,
+    didx: i64,
+    cname: []u8,
+    term_s: []u8,
+    parent_seq: ParsedSequent,
+    extra_forbid: []u8,
+) -> bool {
+    let cidx = ast::find_data_ctor(spec, didx, cname);
+    if cidx < 0 { return false; }
+    var expected_head = string::new(var r);
+    var arity: i64 = -1;
+    if spec.datas.at(didx) |dd| {
+        expected_head.append_bytes(var r, dd.name.as_bytes());
+        expected_head.append_bytes(var r, "::");
+        if dd.ctors.at(cidx) |ct| {
+            expected_head.append_bytes(var r, ct.name.as_bytes());
+            arity = ct.fields.len();
+        }
+    }
+    if arity < 0 { return false; }
+    let t = trim_spaces(term_s);
+    if arity == 0 {
+        return mem::equal_bytes(t, expected_head.as_bytes());
+    }
+    let elems = split_sexpr_elements(var r, t);
+    if elems.len() != arity + 1 { return false; }
+    if elems.at(0) |hd| {
+        if !mem::equal_bytes(hd.as_bytes(), expected_head.as_bytes()) { return false; }
+    } else {
+        return false;
+    }
+    var i: i64 = 1;
+    while i <= arity {
+        if elems.at(i) |bn| {
+            let bb = bn.as_bytes();
+            if !is_valid_var_ident(bb) { return false; }
+            if ast::find_var(spec, bb) >= 0 or ast::find_const(spec, bb) >= 0 or ast::find_def(spec, bb) >= 0 {
+                return false;
+            }
+            if mem::len(extra_forbid) > 0 and sexpr_contains_ident(var r, extra_forbid, bb) {
+                return false;
+            }
+            if sexpr_contains_ident(var r, parent_seq.concl.as_bytes(), bb) {
+                return false;
+            }
+            var hi: i64 = 0;
+            while parent_seq.hyps.at(hi) |h| {
+                if sexpr_contains_ident(var r, h.as_bytes(), bb) {
+                    return false;
+                }
+                hi = hi + 1;
+            }
+            var j = i + 1;
+            while j <= arity {
+                if elems.at(j) |bn2| {
+                    if mem::equal_bytes(bb, bn2.as_bytes()) {
+                        return false;
+                    }
+                }
+                j = j + 1;
+            }
+        } else {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn verify_have_cut_node(var r: mem::Region, arena: CertArena, nd: CertNode, seq: ParsedSequent) -> bool {
+    if !seq.ok or nd.child_len != 2 { return false; }
+    let det = nd.rule_detail.as_bytes();
+    if !starts_with(det, "have:") { return false; }
+    let after = slice_from(det, 5);
+    let colon = find_byte_from(after, 58, 0);
+    if colon <= 0 { return false; }
+    let prop_s = trim_spaces(slice_from(after, colon + 1));
+    if !is_valid_single_sexpr(prop_s) { return false; }
+    let c0 = get_child_sequent(var r, arena, nd, 0);
+    let c1 = get_child_sequent(var r, arena, nd, 1);
+    if !c0.ok or !c1.ok { return false; }
+    if !hyps_equal(c0.hyps, seq.hyps) or !mem::equal_bytes(c0.concl.as_bytes(), prop_s) {
+        return false;
+    }
+    let exp_h1 = hyps_append_one(var r, seq.hyps, prop_s);
+    if !hyps_equal(c1.hyps, exp_h1) or !mem::equal_bytes(c1.concl.as_bytes(), seq.concl.as_bytes()) {
+        return false;
+    }
+    return true;
+}
+
+fn flatten_and_sexpr(var r: mem::Region, s: []u8, var out: array::Array<string::String>) -> void {
+    let els = split_sexpr_elements(var r, s);
+    if els.len() == 3 {
+        var is_and = false;
+        if els.at(0) |op| { is_and = mem::equal_bytes(op.as_bytes(), "and"); }
+        if is_and {
+            var a_s = string::new(var r);
+            var b_s = string::new(var r);
+            if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+            if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+            flatten_and_sexpr(var r, a_s.as_bytes(), var out);
+            flatten_and_sexpr(var r, b_s.as_bytes(), var out);
+            return;
+        }
+    }
+    let cp = string::from_bytes(var r, trim_spaces(s));
+    out.push(var r, move cp);
+}
+
+fn list_has_eq_pair(var r: mem::Region, list: array::Array<string::String>, a: []u8, b: []u8) -> bool {
+    let eq1 = make_eq_sexpr(var r, a, b);
+    let eq2 = make_eq_sexpr(var r, b, a);
+    var i: i64 = 0;
+    while list.at(i) |s| {
+        if mem::equal_bytes(s.as_bytes(), eq1.as_bytes()) or mem::equal_bytes(s.as_bytes(), eq2.as_bytes()) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn looks_non_bool_term(s: []u8) -> bool {
+    let t = trim_spaces(s);
+    var dummy: i64 = 0;
+    if parse_i64_strict(t, var dummy) { return true; }
+    if starts_with(t, "(+ ") or starts_with(t, "(- ") or starts_with(t, "(* ") or starts_with(t, "(/ ") or starts_with(t, "(% ") {
+        return true;
+    }
+    if mem::len(t) > 0 and t[0] != 40 and find_byte_from(t, 58, 0) >= 0 {
+        return true;
+    }
+    if mem::len(t) > 2 and t[0] == 40 {
+        let h_end = parse_sexpr_end(t, 1);
+        if h_end > 1 and find_byte_from(slice_range(t, 1, h_end), 58, 0) >= 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn verify_ctor_head_arity(spec: ast::Spec, head_bytes: []u8, arg_count: i64) -> bool {
+    let cc = find_byte_from(head_bytes, 58, 0);
+    if cc <= 0 or cc + 2 >= mem::len(head_bytes) or head_bytes[cc + 1] != 58 {
+        return false;
+    }
+    let dn = slice_range(head_bytes, 0, cc);
+    let cn = slice_from(head_bytes, cc + 2);
+    let di = ast::find_data(spec, dn);
+    if di < 0 { return false; }
+    let ci = ast::find_data_ctor(spec, di, cn);
+    if ci < 0 { return false; }
+    if spec.datas.at(di) |dd| {
+        if dd.ctors.at(ci) |ct| {
+            return ct.fields.len() == arg_count;
+        }
+    }
+    return false;
+}
+
+fn verify_bool_taut_left(var r: mem::Region, spec: ast::Spec, arena: CertArena, nd: CertNode, seq: ParsedSequent) -> bool {
+    let det = nd.rule_detail.as_bytes();
+    let concl = seq.concl.as_bytes();
+    let colon = find_byte_from(det, 58, 0);
+    if colon <= 0 { return false; }
+    let rkind = slice_range(det, 0, colon);
+    var hidx: i64 = -1;
+    if !parse_nonneg_idx(slice_from(det, colon + 1), var hidx) { return false; }
+    if hidx < 0 or hidx >= seq.hyps.len() { return false; }
+    var target_h = string::new(var r);
+    if seq.hyps.at(hidx) |h| { target_h.append_bytes(var r, h.as_bytes()); }
+    let thb = target_h.as_bytes();
+    let h_drop = hyps_drop_idx(var r, seq.hyps, hidx);
+
+    if mem::equal_bytes(rkind, "drop_true_left") {
+        if nd.child_len != 1 { return false; }
+        if !mem::equal_bytes(thb, "true") and !mem::equal_bytes(thb, "(not false)") { return false; }
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        return c0.ok and hyps_equal(c0.hyps, h_drop) and mem::equal_bytes(c0.concl.as_bytes(), concl);
+    }
+    if mem::equal_bytes(rkind, "and_left") {
+        if nd.child_len != 1 { return false; }
+        let els = split_sexpr_elements(var r, thb);
+        if els.len() != 3 { return false; }
+        var is_and = false;
+        var a_s = string::new(var r);
+        var b_s = string::new(var r);
+        if els.at(0) |op| { is_and = mem::equal_bytes(op.as_bytes(), "and"); }
+        if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+        if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+        if !is_and { return false; }
+        let h1 = hyps_append_one(var r, h_drop, a_s.as_bytes());
+        let h2 = hyps_append_one(var r, h1, b_s.as_bytes());
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        return c0.ok and hyps_equal(c0.hyps, h2) and mem::equal_bytes(c0.concl.as_bytes(), concl);
+    }
+    if mem::equal_bytes(rkind, "or_left") {
+        if nd.child_len != 2 { return false; }
+        let els = split_sexpr_elements(var r, thb);
+        if els.len() != 3 { return false; }
+        var is_or = false;
+        var a_s = string::new(var r);
+        var b_s = string::new(var r);
+        if els.at(0) |op| { is_or = mem::equal_bytes(op.as_bytes(), "or"); }
+        if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+        if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+        if !is_or { return false; }
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        let c1 = get_child_sequent(var r, arena, nd, 1);
+        let h0 = hyps_append_one(var r, h_drop, a_s.as_bytes());
+        let h1 = hyps_append_one(var r, h_drop, b_s.as_bytes());
+        return c0.ok and c1.ok
+            and hyps_equal(c0.hyps, h0) and mem::equal_bytes(c0.concl.as_bytes(), concl)
+            and hyps_equal(c1.hyps, h1) and mem::equal_bytes(c1.concl.as_bytes(), concl);
+    }
+    if mem::equal_bytes(rkind, "imp_left") {
+        if nd.child_len != 2 { return false; }
+        let els = split_sexpr_elements(var r, thb);
+        if els.len() != 3 { return false; }
+        var is_imp = false;
+        var a_s = string::new(var r);
+        var b_s = string::new(var r);
+        if els.at(0) |op| { is_imp = mem::equal_bytes(op.as_bytes(), "=>"); }
+        if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+        if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+        if !is_imp { return false; }
+        let na = make_not_sexpr(var r, a_s.as_bytes());
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        let c1 = get_child_sequent(var r, arena, nd, 1);
+        let h0 = hyps_append_one(var r, h_drop, na.as_bytes());
+        let h1 = hyps_append_one(var r, h_drop, b_s.as_bytes());
+        return c0.ok and c1.ok
+            and hyps_equal(c0.hyps, h0) and mem::equal_bytes(c0.concl.as_bytes(), concl)
+            and hyps_equal(c1.hyps, h1) and mem::equal_bytes(c1.concl.as_bytes(), concl);
+    }
+    if mem::equal_bytes(rkind, "not_not_left") {
+        if nd.child_len != 1 { return false; }
+        if unwrap_unary_sexpr(thb, "(not ") |mid| {
+            if unwrap_unary_sexpr(mid, "(not ") |inner| {
+                let h0 = hyps_append_one(var r, h_drop, inner);
+                let c0 = get_child_sequent(var r, arena, nd, 0);
+                return c0.ok and hyps_equal(c0.hyps, h0) and mem::equal_bytes(c0.concl.as_bytes(), concl);
+            }
+        }
+        return false;
+    }
+    if mem::equal_bytes(rkind, "not_and_left") {
+        if nd.child_len != 2 { return false; }
+        if unwrap_unary_sexpr(thb, "(not ") |inner| {
+            let els = split_sexpr_elements(var r, inner);
+            if els.len() != 3 { return false; }
+            var is_and = false;
+            var a_s = string::new(var r);
+            var b_s = string::new(var r);
+            if els.at(0) |op| { is_and = mem::equal_bytes(op.as_bytes(), "and"); }
+            if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+            if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+            if !is_and { return false; }
+            let na = make_not_sexpr(var r, a_s.as_bytes());
+            let nb = make_not_sexpr(var r, b_s.as_bytes());
+            let c0 = get_child_sequent(var r, arena, nd, 0);
+            let c1 = get_child_sequent(var r, arena, nd, 1);
+            let h0 = hyps_append_one(var r, h_drop, na.as_bytes());
+            let h1 = hyps_append_one(var r, h_drop, nb.as_bytes());
+            return c0.ok and c1.ok
+                and hyps_equal(c0.hyps, h0) and mem::equal_bytes(c0.concl.as_bytes(), concl)
+                and hyps_equal(c1.hyps, h1) and mem::equal_bytes(c1.concl.as_bytes(), concl);
+        }
+        return false;
+    }
+    if mem::equal_bytes(rkind, "not_or_left") {
+        if nd.child_len != 1 { return false; }
+        if unwrap_unary_sexpr(thb, "(not ") |inner| {
+            let els = split_sexpr_elements(var r, inner);
+            if els.len() != 3 { return false; }
+            var is_or = false;
+            var a_s = string::new(var r);
+            var b_s = string::new(var r);
+            if els.at(0) |op| { is_or = mem::equal_bytes(op.as_bytes(), "or"); }
+            if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+            if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+            if !is_or { return false; }
+            let na = make_not_sexpr(var r, a_s.as_bytes());
+            let nb = make_not_sexpr(var r, b_s.as_bytes());
+            let h1 = hyps_append_one(var r, h_drop, na.as_bytes());
+            let h2 = hyps_append_one(var r, h1, nb.as_bytes());
+            let c0 = get_child_sequent(var r, arena, nd, 0);
+            return c0.ok and hyps_equal(c0.hyps, h2) and mem::equal_bytes(c0.concl.as_bytes(), concl);
+        }
+        return false;
+    }
+    if mem::equal_bytes(rkind, "not_imp_left") {
+        if nd.child_len != 1 { return false; }
+        if unwrap_unary_sexpr(thb, "(not ") |inner| {
+            let els = split_sexpr_elements(var r, inner);
+            if els.len() != 3 { return false; }
+            var is_imp = false;
+            var a_s = string::new(var r);
+            var b_s = string::new(var r);
+            if els.at(0) |op| { is_imp = mem::equal_bytes(op.as_bytes(), "=>"); }
+            if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+            if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+            if !is_imp { return false; }
+            let nb = make_not_sexpr(var r, b_s.as_bytes());
+            let h1 = hyps_append_one(var r, h_drop, a_s.as_bytes());
+            let h2 = hyps_append_one(var r, h1, nb.as_bytes());
+            let c0 = get_child_sequent(var r, arena, nd, 0);
+            return c0.ok and hyps_equal(c0.hyps, h2) and mem::equal_bytes(c0.concl.as_bytes(), concl);
+        }
+        return false;
+    }
+    if mem::equal_bytes(rkind, "not_ne_left") {
+        if nd.child_len != 1 { return false; }
+        if unwrap_unary_sexpr(thb, "(not ") |inner| {
+            let els = split_sexpr_elements(var r, inner);
+            if els.len() != 3 { return false; }
+            var is_ne = false;
+            var a_s = string::new(var r);
+            var b_s = string::new(var r);
+            if els.at(0) |op| { is_ne = mem::equal_bytes(op.as_bytes(), "!="); }
+            if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+            if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+            if !is_ne { return false; }
+            let eq = make_eq_sexpr(var r, a_s.as_bytes(), b_s.as_bytes());
+            let h0 = hyps_append_one(var r, h_drop, eq.as_bytes());
+            let c0 = get_child_sequent(var r, arena, nd, 0);
+            return c0.ok and hyps_equal(c0.hyps, h0) and mem::equal_bytes(c0.concl.as_bytes(), concl);
+        }
+        return false;
+    }
+    if mem::equal_bytes(rkind, "bool_eq_left") {
+        if nd.child_len != 2 { return false; }
+        let els = split_sexpr_elements(var r, thb);
+        if els.len() != 3 { return false; }
+        var is_eq = false;
+        var a_s = string::new(var r);
+        var b_s = string::new(var r);
+        if els.at(0) |op| { is_eq = mem::equal_bytes(op.as_bytes(), "="); }
+        if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+        if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+        if !is_eq or looks_non_bool_term(a_s.as_bytes()) or looks_non_bool_term(b_s.as_bytes()) { return false; }
+        let na = make_not_sexpr(var r, a_s.as_bytes());
+        let nb = make_not_sexpr(var r, b_s.as_bytes());
+        let h0a = hyps_append_one(var r, h_drop, a_s.as_bytes());
+        let h0 = hyps_append_one(var r, h0a, b_s.as_bytes());
+        let h1a = hyps_append_one(var r, h_drop, na.as_bytes());
+        let h1 = hyps_append_one(var r, h1a, nb.as_bytes());
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        let c1 = get_child_sequent(var r, arena, nd, 1);
+        return c0.ok and c1.ok
+            and hyps_equal(c0.hyps, h0) and mem::equal_bytes(c0.concl.as_bytes(), concl)
+            and hyps_equal(c1.hyps, h1) and mem::equal_bytes(c1.concl.as_bytes(), concl);
+    }
+    if mem::equal_bytes(rkind, "bool_ne_left") {
+        if nd.child_len != 2 { return false; }
+        var a_s = string::new(var r);
+        var b_s = string::new(var r);
+        var matched = false;
+        if unwrap_unary_sexpr(thb, "(not ") |inner| {
+            let els = split_sexpr_elements(var r, inner);
+            if els.len() == 3 {
+                var is_eq = false;
+                if els.at(0) |op| { is_eq = mem::equal_bytes(op.as_bytes(), "="); }
+                if is_eq {
+                    matched = true;
+                    if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+                    if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+                }
+            }
+        } else {
+            let els = split_sexpr_elements(var r, thb);
+            if els.len() == 3 {
+                var is_ne = false;
+                if els.at(0) |op| { is_ne = mem::equal_bytes(op.as_bytes(), "!="); }
+                if is_ne {
+                    matched = true;
+                    if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+                    if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+                }
+            }
+        }
+        if !matched or looks_non_bool_term(a_s.as_bytes()) or looks_non_bool_term(b_s.as_bytes()) { return false; }
+        let na = make_not_sexpr(var r, a_s.as_bytes());
+        let nb = make_not_sexpr(var r, b_s.as_bytes());
+        let h0a = hyps_append_one(var r, h_drop, a_s.as_bytes());
+        let h0 = hyps_append_one(var r, h0a, nb.as_bytes());
+        let h1a = hyps_append_one(var r, h_drop, na.as_bytes());
+        let h1 = hyps_append_one(var r, h1a, b_s.as_bytes());
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        let c1 = get_child_sequent(var r, arena, nd, 1);
+        return c0.ok and c1.ok
+            and hyps_equal(c0.hyps, h0) and mem::equal_bytes(c0.concl.as_bytes(), concl)
+            and hyps_equal(c1.hyps, h1) and mem::equal_bytes(c1.concl.as_bytes(), concl);
+    }
+    if mem::equal_bytes(rkind, "ctor_inj_left") {
+        if nd.child_len != 1 { return false; }
+        let els = split_sexpr_elements(var r, thb);
+        if els.len() != 3 { return false; }
+        var is_eq = false;
+        var a_s = string::new(var r);
+        var b_s = string::new(var r);
+        if els.at(0) |op| { is_eq = mem::equal_bytes(op.as_bytes(), "="); }
+        if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+        if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+        if !is_eq { return false; }
+        let la = split_sexpr_elements(var r, a_s.as_bytes());
+        let lb = split_sexpr_elements(var r, b_s.as_bytes());
+        if la.len() < 2 or la.len() != lb.len() { return false; }
+        var ha = string::new(var r);
+        var hb = string::new(var r);
+        if la.at(0) |h| { ha.append_bytes(var r, h.as_bytes()); }
+        if lb.at(0) |h| { hb.append_bytes(var r, h.as_bytes()); }
+        if !mem::equal_bytes(ha.as_bytes(), hb.as_bytes()) { return false; }
+        if !verify_ctor_head_arity(spec, ha.as_bytes(), la.len() - 1) { return false; }
+        var exp_h = move h_drop;
+        var k: i64 = 1;
+        while k < la.len() {
+            var fa = string::new(var r);
+            var fb = string::new(var r);
+            if la.at(k) |v| { fa.append_bytes(var r, v.as_bytes()); }
+            if lb.at(k) |v| { fb.append_bytes(var r, v.as_bytes()); }
+            let eq = make_eq_sexpr(var r, fa.as_bytes(), fb.as_bytes());
+            exp_h = hyps_append_one(var r, exp_h, eq.as_bytes());
+            k = k + 1;
+        }
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        return c0.ok and hyps_equal(c0.hyps, exp_h) and mem::equal_bytes(c0.concl.as_bytes(), concl);
+    }
+    return false;
+}
+
+fn verify_bool_taut_split(var r: mem::Region, spec: ast::Spec, arena: CertArena, nd: CertNode, seq: ParsedSequent) -> bool {
+    if !seq.ok or nd.child_len <= 0 { return false; }
+    let det = nd.rule_detail.as_bytes();
+    let concl = seq.concl.as_bytes();
+
+    if mem::equal_bytes(det, "and_right") {
+        if nd.child_len != 2 { return false; }
+        let els = split_sexpr_elements(var r, concl);
+        if els.len() != 3 { return false; }
+        var is_and = false;
+        var a_s = string::new(var r);
+        var b_s = string::new(var r);
+        if els.at(0) |op| { is_and = mem::equal_bytes(op.as_bytes(), "and"); }
+        if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+        if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+        if !is_and { return false; }
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        let c1 = get_child_sequent(var r, arena, nd, 1);
+        return c0.ok and c1.ok
+            and hyps_equal(c0.hyps, seq.hyps) and mem::equal_bytes(c0.concl.as_bytes(), a_s.as_bytes())
+            and hyps_equal(c1.hyps, seq.hyps) and mem::equal_bytes(c1.concl.as_bytes(), b_s.as_bytes());
+    }
+    if mem::equal_bytes(det, "imp_right") {
+        if nd.child_len != 1 { return false; }
+        let els = split_sexpr_elements(var r, concl);
+        if els.len() != 3 { return false; }
+        var is_imp = false;
+        var a_s = string::new(var r);
+        var b_s = string::new(var r);
+        if els.at(0) |op| { is_imp = mem::equal_bytes(op.as_bytes(), "=>"); }
+        if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+        if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+        if !is_imp { return false; }
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        let exp_h = hyps_append_one(var r, seq.hyps, a_s.as_bytes());
+        return c0.ok and hyps_equal(c0.hyps, exp_h) and mem::equal_bytes(c0.concl.as_bytes(), b_s.as_bytes());
+    }
+    if mem::equal_bytes(det, "or_right") {
+        if nd.child_len != 1 { return false; }
+        let els = split_sexpr_elements(var r, concl);
+        if els.len() != 3 { return false; }
+        var is_or = false;
+        var a_s = string::new(var r);
+        var b_s = string::new(var r);
+        if els.at(0) |op| { is_or = mem::equal_bytes(op.as_bytes(), "or"); }
+        if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+        if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+        if !is_or { return false; }
+        let na = make_not_sexpr(var r, a_s.as_bytes());
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        let exp_h = hyps_append_one(var r, seq.hyps, na.as_bytes());
+        return c0.ok and hyps_equal(c0.hyps, exp_h) and mem::equal_bytes(c0.concl.as_bytes(), b_s.as_bytes());
+    }
+    if mem::equal_bytes(det, "not_right") {
+        if nd.child_len != 1 { return false; }
+        if unwrap_unary_sexpr(concl, "(not ") |inner| {
+            let c0 = get_child_sequent(var r, arena, nd, 0);
+            let exp_h = hyps_append_one(var r, seq.hyps, inner);
+            return c0.ok and hyps_equal(c0.hyps, exp_h) and mem::equal_bytes(c0.concl.as_bytes(), "false");
+        }
+        return false;
+    }
+    if mem::equal_bytes(det, "ne_right") {
+        if nd.child_len != 1 { return false; }
+        let els = split_sexpr_elements(var r, concl);
+        if els.len() != 3 { return false; }
+        var is_ne = false;
+        var a_s = string::new(var r);
+        var b_s = string::new(var r);
+        if els.at(0) |op| { is_ne = mem::equal_bytes(op.as_bytes(), "!="); }
+        if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+        if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+        if !is_ne { return false; }
+        let eq = make_eq_sexpr(var r, a_s.as_bytes(), b_s.as_bytes());
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        let exp_h = hyps_append_one(var r, seq.hyps, eq.as_bytes());
+        return c0.ok and hyps_equal(c0.hyps, exp_h) and mem::equal_bytes(c0.concl.as_bytes(), "false");
+    }
+    if mem::equal_bytes(det, "bool_eq_right") {
+        if nd.child_len != 2 { return false; }
+        let els = split_sexpr_elements(var r, concl);
+        if els.len() != 3 { return false; }
+        var is_eq = false;
+        var a_s = string::new(var r);
+        var b_s = string::new(var r);
+        if els.at(0) |op| { is_eq = mem::equal_bytes(op.as_bytes(), "="); }
+        if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+        if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+        if !is_eq or looks_non_bool_term(a_s.as_bytes()) or looks_non_bool_term(b_s.as_bytes()) { return false; }
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        let c1 = get_child_sequent(var r, arena, nd, 1);
+        let h0 = hyps_append_one(var r, seq.hyps, a_s.as_bytes());
+        let h1 = hyps_append_one(var r, seq.hyps, b_s.as_bytes());
+        return c0.ok and c1.ok
+            and hyps_equal(c0.hyps, h0) and mem::equal_bytes(c0.concl.as_bytes(), b_s.as_bytes())
+            and hyps_equal(c1.hyps, h1) and mem::equal_bytes(c1.concl.as_bytes(), a_s.as_bytes());
+    }
+    if mem::equal_bytes(det, "ctor_eq_right") {
+        if nd.child_len != 1 { return false; }
+        let els = split_sexpr_elements(var r, concl);
+        if els.len() != 3 { return false; }
+        var is_eq = false;
+        var a_s = string::new(var r);
+        var b_s = string::new(var r);
+        if els.at(0) |op| { is_eq = mem::equal_bytes(op.as_bytes(), "="); }
+        if els.at(1) |ea| { a_s.append_bytes(var r, ea.as_bytes()); }
+        if els.at(2) |eb| { b_s.append_bytes(var r, eb.as_bytes()); }
+        if !is_eq { return false; }
+        let la = split_sexpr_elements(var r, a_s.as_bytes());
+        let lb = split_sexpr_elements(var r, b_s.as_bytes());
+        if la.len() < 2 or la.len() != lb.len() { return false; }
+        var ha = string::new(var r);
+        var hb = string::new(var r);
+        if la.at(0) |h| { ha.append_bytes(var r, h.as_bytes()); }
+        if lb.at(0) |h| { hb.append_bytes(var r, h.as_bytes()); }
+        if !mem::equal_bytes(ha.as_bytes(), hb.as_bytes()) { return false; }
+        if !verify_ctor_head_arity(spec, ha.as_bytes(), la.len() - 1) { return false; }
+        var expected = string::new(var r);
+        var k: i64 = 1;
+        while k < la.len() {
+            var fa = string::new(var r);
+            var fb = string::new(var r);
+            if la.at(k) |v| { fa.append_bytes(var r, v.as_bytes()); }
+            if lb.at(k) |v| { fb.append_bytes(var r, v.as_bytes()); }
+            let eq = make_eq_sexpr(var r, fa.as_bytes(), fb.as_bytes());
+            if k == 1 {
+                expected = move eq;
+            } else {
+                var next = string::from_bytes(var r, "(and ");
+                next.append_bytes(var r, expected.as_bytes());
+                next.append_byte(var r, 32);
+                next.append_bytes(var r, eq.as_bytes());
+                next.append_byte(var r, 41);
+                expected = move next;
+            }
+            k = k + 1;
+        }
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        return c0.ok and hyps_equal(c0.hyps, seq.hyps) and mem::equal_bytes(c0.concl.as_bytes(), expected.as_bytes());
+    }
+    if mem::equal_bytes(det, "congruence") {
+        if nd.child_len != 1 { return false; }
+        let c0 = get_child_sequent(var r, arena, nd, 0);
+        if !c0.ok or !mem::equal_bytes(c0.concl.as_bytes(), concl) or c0.hyps.len() != seq.hyps.len() + 1 {
+            return false;
+        }
+        var i: i64 = 0;
+        while i < seq.hyps.len() {
+            var ok_h = false;
+            if seq.hyps.at(i) |ph| {
+                if c0.hyps.at(i) |ch| { ok_h = mem::equal_bytes(ph.as_bytes(), ch.as_bytes()); }
+            }
+            if !ok_h { return false; }
+            i = i + 1;
+        }
+        var ax = string::new(var r);
+        if c0.hyps.at(seq.hyps.len()) |a| { ax.append_bytes(var r, a.as_bytes()); }
+        let els = split_sexpr_elements(var r, ax.as_bytes());
+        if els.len() != 3 { return false; }
+        var is_imp = false;
+        var ant_s = string::new(var r);
+        var con_s = string::new(var r);
+        if els.at(0) |op| { is_imp = mem::equal_bytes(op.as_bytes(), "=>"); }
+        if els.at(1) |ea| { ant_s.append_bytes(var r, ea.as_bytes()); }
+        if els.at(2) |eb| { con_s.append_bytes(var r, eb.as_bytes()); }
+        if !is_imp { return false; }
+        let ce = split_sexpr_elements(var r, con_s.as_bytes());
+        if ce.len() != 3 { return false; }
+        var is_eq = false;
+        var l_s = string::new(var r);
+        var r_s = string::new(var r);
+        if ce.at(0) |op| { is_eq = mem::equal_bytes(op.as_bytes(), "="); }
+        if ce.at(1) |ea| { l_s.append_bytes(var r, ea.as_bytes()); }
+        if ce.at(2) |eb| { r_s.append_bytes(var r, eb.as_bytes()); }
+        if !is_eq { return false; }
+        let la = split_sexpr_elements(var r, l_s.as_bytes());
+        let lb = split_sexpr_elements(var r, r_s.as_bytes());
+        if la.len() < 2 or la.len() != lb.len() { return false; }
+        var fn_a = string::new(var r);
+        var fn_b = string::new(var r);
+        if la.at(0) |h| { fn_a.append_bytes(var r, h.as_bytes()); }
+        if lb.at(0) |h| { fn_b.append_bytes(var r, h.as_bytes()); }
+        let fnb = fn_a.as_bytes();
+        if !mem::equal_bytes(fnb, fn_b.as_bytes()) { return false; }
+        if mem::equal_bytes(fnb, "forall") or mem::equal_bytes(fnb, "exists") or mem::equal_bytes(fnb, "match")
+            or mem::equal_bytes(fnb, "arm") or mem::equal_bytes(fnb, "ctor") or mem::equal_bytes(fnb, "pat") {
+            return false;
+        }
+        var conjuncts = array::new<string::String>(var r);
+        flatten_and_sexpr(var r, ant_s.as_bytes(), var conjuncts);
+        var k: i64 = 1;
+        while k < la.len() {
+            var fa = string::new(var r);
+            var fb = string::new(var r);
+            if la.at(k) |v| { fa.append_bytes(var r, v.as_bytes()); }
+            if lb.at(k) |v| { fb.append_bytes(var r, v.as_bytes()); }
+            if !mem::equal_bytes(fa.as_bytes(), fb.as_bytes()) {
+                if !list_has_eq_pair(var r, conjuncts, fa.as_bytes(), fb.as_bytes()) {
+                    return false;
+                }
+            }
+            k = k + 1;
+        }
+        return true;
+    }
+
+    return verify_bool_taut_left(var r, spec, arena, nd, seq);
+}
+
+fn verify_lia_ne_split(var r: mem::Region, arena: CertArena, nd: CertNode, seq: ParsedSequent) -> bool {
+    let lt_pos = find_label_pos(arena, nd.label_start, nd.label_len, "lt");
+    let gt_pos = find_label_pos(arena, nd.label_start, nd.label_len, "gt");
+    if lt_pos < 0 or gt_pos < 0 { return false; }
+    let clt = get_child_sequent(var r, arena, nd, lt_pos);
+    let cgt = get_child_sequent(var r, arena, nd, gt_pos);
+    if !clt.ok or !cgt.ok { return false; }
+    if !mem::equal_bytes(clt.concl.as_bytes(), seq.concl.as_bytes()) or !mem::equal_bytes(cgt.concl.as_bytes(), seq.concl.as_bytes()) {
+        return false;
+    }
+    if clt.hyps.len() == 0 or clt.hyps.len() != cgt.hyps.len() { return false; }
+    let base_len = clt.hyps.len() - 1;
+    var lt_last = string::new(var r);
+    var gt_last = string::new(var r);
+    if clt.hyps.at(base_len) |s| { lt_last.append_bytes(var r, s.as_bytes()); }
+    if cgt.hyps.at(base_len) |s| { gt_last.append_bytes(var r, s.as_bytes()); }
+    let lt_el = split_sexpr_elements(var r, lt_last.as_bytes());
+    let gt_el = split_sexpr_elements(var r, gt_last.as_bytes());
+    if lt_el.len() != 3 or gt_el.len() != 3 { return false; }
+    var ok_ops = false;
+    if lt_el.at(0) |o1| {
+        if gt_el.at(0) |o2| {
+            ok_ops = mem::equal_bytes(o1.as_bytes(), "<") and mem::equal_bytes(o2.as_bytes(), ">");
+        }
+    }
+    if !ok_ops { return false; }
+    var a_s = string::new(var r);
+    var b_s = string::new(var r);
+    var same_ab = false;
+    if lt_el.at(1) |la| {
+        if lt_el.at(2) |lb| {
+            if gt_el.at(1) |ga| {
+                if gt_el.at(2) |gb| {
+                    same_ab = mem::equal_bytes(la.as_bytes(), ga.as_bytes()) and mem::equal_bytes(lb.as_bytes(), gb.as_bytes());
+                    a_s.append_bytes(var r, la.as_bytes());
+                    b_s.append_bytes(var r, lb.as_bytes());
+                }
+            }
+        }
+    }
+    if !same_ab { return false; }
+
+    var base_lt = array::new<string::String>(var r);
+    var base_gt = array::new<string::String>(var r);
+    var i: i64 = 0;
+    while i < base_len {
+        if clt.hyps.at(i) |s| { let cp = string::from_bytes(var r, s.as_bytes()); base_lt.push(var r, move cp); }
+        if cgt.hyps.at(i) |s| { let cp = string::from_bytes(var r, s.as_bytes()); base_gt.push(var r, move cp); }
+        i = i + 1;
+    }
+    if !hyps_equal(base_lt, base_gt) { return false; }
+
+    let eq_ab = make_eq_sexpr(var r, a_s.as_bytes(), b_s.as_bytes());
+    let eq_ba = make_eq_sexpr(var r, b_s.as_bytes(), a_s.as_bytes());
+    var ne_ab = string::from_bytes(var r, "(!= ");
+    ne_ab.append_bytes(var r, a_s.as_bytes());
+    ne_ab.append_byte(var r, 32);
+    ne_ab.append_bytes(var r, b_s.as_bytes());
+    ne_ab.append_byte(var r, 41);
+    var ne_ba = string::from_bytes(var r, "(!= ");
+    ne_ba.append_bytes(var r, b_s.as_bytes());
+    ne_ba.append_byte(var r, 32);
+    ne_ba.append_bytes(var r, a_s.as_bytes());
+    ne_ba.append_byte(var r, 41);
+    let not_eq_ab = make_not_sexpr(var r, eq_ab.as_bytes());
+    let not_eq_ba = make_not_sexpr(var r, eq_ba.as_bytes());
+
+    if hyps_equal(base_lt, seq.hyps) {
+        if mem::equal_bytes(seq.concl.as_bytes(), eq_ab.as_bytes()) or mem::equal_bytes(seq.concl.as_bytes(), eq_ba.as_bytes()) {
+            return true;
+        }
+        i = 0;
+        while seq.hyps.at(i) |h| {
+            let hb = h.as_bytes();
+            if mem::equal_bytes(hb, ne_ab.as_bytes()) or mem::equal_bytes(hb, ne_ba.as_bytes())
+                or mem::equal_bytes(hb, not_eq_ab.as_bytes()) or mem::equal_bytes(hb, not_eq_ba.as_bytes()) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    if base_len == seq.hyps.len() - 1 {
+        i = 0;
+        while seq.hyps.at(i) |h| {
+            let hb = h.as_bytes();
+            if mem::equal_bytes(hb, ne_ab.as_bytes()) or mem::equal_bytes(hb, ne_ba.as_bytes())
+                or mem::equal_bytes(hb, not_eq_ab.as_bytes()) or mem::equal_bytes(hb, not_eq_ba.as_bytes()) {
+                let dropped = hyps_drop_idx(var r, seq.hyps, i);
+                if hyps_equal(base_lt, dropped) {
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return false;
+}
+
+fn verify_lia_bb_split(var r: mem::Region, arena: CertArena, nd: CertNode, seq: ParsedSequent) -> bool {
+    let le_pos = find_label_pos(arena, nd.label_start, nd.label_len, "le");
+    let ge_pos = find_label_pos(arena, nd.label_start, nd.label_len, "ge");
+    if le_pos < 0 or ge_pos < 0 { return false; }
+    let cle = get_child_sequent(var r, arena, nd, le_pos);
+    let cge = get_child_sequent(var r, arena, nd, ge_pos);
+    if !cle.ok or !cge.ok { return false; }
+    if !mem::equal_bytes(cle.concl.as_bytes(), seq.concl.as_bytes()) or !mem::equal_bytes(cge.concl.as_bytes(), seq.concl.as_bytes()) {
+        return false;
+    }
+    if cle.hyps.len() != seq.hyps.len() + 1 or cge.hyps.len() != seq.hyps.len() + 1 { return false; }
+    var i: i64 = 0;
+    while i < seq.hyps.len() {
+        var ok_h = false;
+        if seq.hyps.at(i) |ph| {
+            if cle.hyps.at(i) |lh| {
+                if cge.hyps.at(i) |gh| {
+                    ok_h = mem::equal_bytes(ph.as_bytes(), lh.as_bytes()) and mem::equal_bytes(ph.as_bytes(), gh.as_bytes());
+                }
+            }
+        }
+        if !ok_h { return false; }
+        i = i + 1;
+    }
+    var le_s = string::new(var r);
+    var ge_s = string::new(var r);
+    if cle.hyps.at(seq.hyps.len()) |s| { le_s.append_bytes(var r, s.as_bytes()); }
+    if cge.hyps.at(seq.hyps.len()) |s| { ge_s.append_bytes(var r, s.as_bytes()); }
+    let le_el = split_sexpr_elements(var r, le_s.as_bytes());
+    let ge_el = split_sexpr_elements(var r, ge_s.as_bytes());
+    if le_el.len() != 3 or ge_el.len() != 3 { return false; }
+    var ok_ops = false;
+    if le_el.at(0) |o1| {
+        if ge_el.at(0) |o2| {
+            ok_ops = mem::equal_bytes(o1.as_bytes(), "<=") and mem::equal_bytes(o2.as_bytes(), ">=");
+        }
+    }
+    if !ok_ops { return false; }
+    var same_x = false;
+    if le_el.at(1) |x1| {
+        if ge_el.at(1) |x2| {
+            same_x = mem::equal_bytes(x1.as_bytes(), x2.as_bytes());
+        }
+    }
+    if !same_x { return false; }
+    var k0: i64 = 0;
+    var k1: i64 = 0;
+    var ok_k = false;
+    if le_el.at(2) |ks0| {
+        if ge_el.at(2) |ks1| {
+            if parse_i64_strict(ks0.as_bytes(), var k0) and parse_i64_strict(ks1.as_bytes(), var k1) {
+                ok_k = k0 < 1000000000000 and k1 == k0 + 1;
+            }
+        }
+    }
+    return ok_k;
+}
+
+fn verify_case_split_node(var r: mem::Region, spec: ast::Spec, arena: CertArena, nd: CertNode, seq: ParsedSequent) -> bool {
+    if !seq.ok or nd.child_len <= 0 or nd.label_len != nd.child_len {
+        return false;
+    }
+    if !check_labels_distinct(arena, nd.label_start, nd.label_len) {
+        return false;
+    }
+    let detail = nd.rule_detail.as_bytes();
+    if mem::equal_bytes(detail, "lia_ne") {
+        if nd.child_len != 2 or !labels_has(arena, nd.label_start, nd.label_len, "lt") or !labels_has(arena, nd.label_start, nd.label_len, "gt") {
+            return false;
+        }
+        return verify_lia_ne_split(var r, arena, nd, seq);
+    }
+    if mem::equal_bytes(detail, "lia_bb") {
+        if nd.child_len != 2 or !labels_has(arena, nd.label_start, nd.label_len, "le") or !labels_has(arena, nd.label_start, nd.label_len, "ge") {
+            return false;
+        }
+        return verify_lia_bb_split(var r, arena, nd, seq);
+    }
+    if mem::equal_bytes(detail, "bool") {
+        if nd.child_len != 2 { return false; }
+        let t_pos = find_label_pos(arena, nd.label_start, nd.label_len, "true");
+        let f_pos = find_label_pos(arena, nd.label_start, nd.label_len, "false");
+        if t_pos < 0 or f_pos < 0 { return false; }
+        let ct = get_child_sequent(var r, arena, nd, t_pos);
+        let cf = get_child_sequent(var r, arena, nd, f_pos);
+        if !ct.ok or !cf.ok { return false; }
+        if !mem::equal_bytes(ct.concl.as_bytes(), seq.concl.as_bytes()) or !mem::equal_bytes(cf.concl.as_bytes(), seq.concl.as_bytes()) {
+            return false;
+        }
+        if ct.hyps.len() != seq.hyps.len() + 1 or cf.hyps.len() != seq.hyps.len() + 1 { return false; }
+        var cond = string::new(var r);
+        if ct.hyps.at(seq.hyps.len()) |c| { cond.append_bytes(var r, c.as_bytes()); }
+        let ncond = make_not_sexpr(var r, cond.as_bytes());
+        let exp_t = hyps_append_one(var r, seq.hyps, cond.as_bytes());
+        let exp_f = hyps_append_one(var r, seq.hyps, ncond.as_bytes());
+        return hyps_equal(ct.hyps, exp_t) and hyps_equal(cf.hyps, exp_f);
+    }
+    if starts_with(detail, "bool:var:") {
+        if nd.child_len != 2 { return false; }
+        let vname = slice_from(detail, 9);
+        if !is_valid_var_ident(vname) { return false; }
+        let t_pos = find_label_pos(arena, nd.label_start, nd.label_len, "true");
+        let f_pos = find_label_pos(arena, nd.label_start, nd.label_len, "false");
+        if t_pos < 0 or f_pos < 0 { return false; }
+        let ct = get_child_sequent(var r, arena, nd, t_pos);
+        let cf = get_child_sequent(var r, arena, nd, f_pos);
+        if !ct.ok or !cf.ok { return false; }
+        let exp_ht = subst_hyps_var(var r, seq.hyps, vname, "true");
+        let exp_ct = subst_sexpr_var(var r, seq.concl.as_bytes(), vname, "true");
+        let exp_hf = subst_hyps_var(var r, seq.hyps, vname, "false");
+        let exp_cf = subst_sexpr_var(var r, seq.concl.as_bytes(), vname, "false");
+        return hyps_equal(ct.hyps, exp_ht) and mem::equal_bytes(ct.concl.as_bytes(), exp_ct.as_bytes())
+            and hyps_equal(cf.hyps, exp_hf) and mem::equal_bytes(cf.concl.as_bytes(), exp_cf.as_bytes());
+    }
+    if starts_with(detail, "bool:ite:") {
+        if nd.child_len != 2 { return false; }
+        let ite_s = slice_from(detail, 9);
+        let els = split_sexpr_elements(var r, ite_s);
+        if els.len() != 4 { return false; }
+        var is_ite = false;
+        var cond_s = string::new(var r);
+        var then_s = string::new(var r);
+        var else_s = string::new(var r);
+        if els.at(0) |op| { is_ite = mem::equal_bytes(op.as_bytes(), "ite"); }
+        if els.at(1) |ec| { cond_s.append_bytes(var r, ec.as_bytes()); }
+        if els.at(2) |et| { then_s.append_bytes(var r, et.as_bytes()); }
+        if els.at(3) |ee| { else_s.append_bytes(var r, ee.as_bytes()); }
+        if !is_ite { return false; }
+        let t_pos = find_label_pos(arena, nd.label_start, nd.label_len, "true");
+        let f_pos = find_label_pos(arena, nd.label_start, nd.label_len, "false");
+        if t_pos < 0 or f_pos < 0 { return false; }
+        let ct = get_child_sequent(var r, arena, nd, t_pos);
+        let cf = get_child_sequent(var r, arena, nd, f_pos);
+        if !ct.ok or !cf.ok { return false; }
+        let ht0 = subst_hyps_subexpr(var r, seq.hyps, ite_s, then_s.as_bytes());
+        let exp_ht = hyps_append_one(var r, ht0, cond_s.as_bytes());
+        let exp_ct = subst_sexpr_subexpr(var r, seq.concl.as_bytes(), ite_s, then_s.as_bytes());
+        let ncond = make_not_sexpr(var r, cond_s.as_bytes());
+        let hf0 = subst_hyps_subexpr(var r, seq.hyps, ite_s, else_s.as_bytes());
+        let exp_hf = hyps_append_one(var r, hf0, ncond.as_bytes());
+        let exp_cf = subst_sexpr_subexpr(var r, seq.concl.as_bytes(), ite_s, else_s.as_bytes());
+        return hyps_equal(ct.hyps, exp_ht) and mem::equal_bytes(ct.concl.as_bytes(), exp_ct.as_bytes())
+            and hyps_equal(cf.hyps, exp_hf) and mem::equal_bytes(cf.concl.as_bytes(), exp_cf.as_bytes());
+    }
+    if starts_with(detail, "enum:") {
+        let rest = slice_from(detail, 5);
+        let parts = split_by_pipe(var r, rest);
+        if parts.len() != 3 { return false; }
+        var ename = string::new(var r);
+        var mode = string::new(var r);
+        var scrut_s = string::new(var r);
+        if parts.at(0) |p| { ename.append_bytes(var r, p.as_bytes()); }
+        if parts.at(1) |p| { mode.append_bytes(var r, p.as_bytes()); }
+        if parts.at(2) |p| { scrut_s.append_bytes(var r, p.as_bytes()); }
+        let is_var = mem::equal_bytes(mode.as_bytes(), "var");
+        let is_expr = mem::equal_bytes(mode.as_bytes(), "expr");
+        if !is_var and !is_expr { return false; }
+        if is_var and !is_valid_var_ident(scrut_s.as_bytes()) { return false; }
+        if is_expr and !is_valid_single_sexpr(scrut_s.as_bytes()) { return false; }
+        let ei = ast::find_enum(spec, ename.as_bytes());
+        if ei < 0 { return false; }
+        var nvars_e: i64 = 0;
+        if spec.enums.at(ei) |ed| {
+            nvars_e = ed.variants.len();
+            if nd.child_len != nvars_e { return false; }
+            var vi: i64 = 0;
+            while ed.variants.at(vi) |v| {
+                if !labels_has(arena, nd.label_start, nd.label_len, v.as_bytes()) {
+                    return false;
+                }
+                vi = vi + 1;
+            }
+        } else {
+            return false;
+        }
+        var ci: i64 = 0;
+        while ci < nd.child_len {
+            var vname = string::new(var r);
+            if arena.labels.at(nd.label_start + ci) |lbl| { vname.append_bytes(var r, lbl.as_bytes()); }
+            var elit = string::from_bytes(var r, ename.as_bytes());
+            elit.append_bytes(var r, "::");
+            elit.append_bytes(var r, vname.as_bytes());
+            let cseq = get_child_sequent(var r, arena, nd, ci);
+            if !cseq.ok { return false; }
+            if is_var {
+                let exp_h = subst_hyps_var(var r, seq.hyps, scrut_s.as_bytes(), elit.as_bytes());
+                let exp_c = subst_sexpr_var(var r, seq.concl.as_bytes(), scrut_s.as_bytes(), elit.as_bytes());
+                if !hyps_equal(cseq.hyps, exp_h) or !mem::equal_bytes(cseq.concl.as_bytes(), exp_c.as_bytes()) {
+                    return false;
+                }
+            } else {
+                let h0 = subst_hyps_subexpr(var r, seq.hyps, scrut_s.as_bytes(), elit.as_bytes());
+                let eq = make_eq_sexpr(var r, scrut_s.as_bytes(), elit.as_bytes());
+                let exp_h = hyps_append_one(var r, h0, eq.as_bytes());
+                let exp_c = subst_sexpr_subexpr(var r, seq.concl.as_bytes(), scrut_s.as_bytes(), elit.as_bytes());
+                if !hyps_equal(cseq.hyps, exp_h) or !mem::equal_bytes(cseq.concl.as_bytes(), exp_c.as_bytes()) {
+                    return false;
+                }
+            }
+            ci = ci + 1;
+        }
+        return true;
+    }
+    if starts_with(detail, "data:") {
+        let rest = slice_from(detail, 5);
+        let parts = split_by_pipe(var r, rest);
+        if parts.len() != 3 + nd.child_len { return false; }
+        var dname = string::new(var r);
+        var mode = string::new(var r);
+        var scrut_s = string::new(var r);
+        if parts.at(0) |p| { dname.append_bytes(var r, p.as_bytes()); }
+        if parts.at(1) |p| { mode.append_bytes(var r, p.as_bytes()); }
+        if parts.at(2) |p| { scrut_s.append_bytes(var r, p.as_bytes()); }
+        let is_var = mem::equal_bytes(mode.as_bytes(), "var");
+        let is_expr = mem::equal_bytes(mode.as_bytes(), "expr");
+        if !is_var and !is_expr { return false; }
+        if is_var and !is_valid_var_ident(scrut_s.as_bytes()) { return false; }
+        if is_expr and !is_valid_single_sexpr(scrut_s.as_bytes()) { return false; }
+        let di = ast::find_data(spec, dname.as_bytes());
+        if di < 0 { return false; }
+        if spec.datas.at(di) |dd| {
+            if nd.child_len != dd.ctors.len() { return false; }
+            var ci: i64 = 0;
+            while dd.ctors.at(ci) |ct| {
+                if !labels_has(arena, nd.label_start, nd.label_len, ct.name.as_bytes()) {
+                    return false;
+                }
+                ci = ci + 1;
+            }
+        } else {
+            return false;
+        }
+        var ci: i64 = 0;
+        while ci < nd.child_len {
+            var cname = string::new(var r);
+            if arena.labels.at(nd.label_start + ci) |lbl| { cname.append_bytes(var r, lbl.as_bytes()); }
+            var term_s = string::new(var r);
+            if parts.at(3 + ci) |ts| { term_s.append_bytes(var r, ts.as_bytes()); }
+            if !verify_ctor_pattern_term(var r, spec, di, cname.as_bytes(), term_s.as_bytes(), seq, scrut_s.as_bytes()) {
+                return false;
+            }
+            let cseq = get_child_sequent(var r, arena, nd, ci);
+            if !cseq.ok { return false; }
+            if is_var {
+                let exp_h = subst_hyps_var(var r, seq.hyps, scrut_s.as_bytes(), term_s.as_bytes());
+                let exp_c = subst_sexpr_var(var r, seq.concl.as_bytes(), scrut_s.as_bytes(), term_s.as_bytes());
+                if !hyps_equal(cseq.hyps, exp_h) or !mem::equal_bytes(cseq.concl.as_bytes(), exp_c.as_bytes()) {
+                    return false;
+                }
+            } else {
+                let h0 = subst_hyps_subexpr(var r, seq.hyps, scrut_s.as_bytes(), term_s.as_bytes());
+                let eq = make_eq_sexpr(var r, scrut_s.as_bytes(), term_s.as_bytes());
+                let exp_h = hyps_append_one(var r, h0, eq.as_bytes());
+                let exp_c = subst_sexpr_subexpr(var r, seq.concl.as_bytes(), scrut_s.as_bytes(), term_s.as_bytes());
+                if !hyps_equal(cseq.hyps, exp_h) or !mem::equal_bytes(cseq.concl.as_bytes(), exp_c.as_bytes()) {
+                    return false;
+                }
+            }
+            ci = ci + 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn verify_induction_node(var r: mem::Region, spec: ast::Spec, arena: CertArena, nd: CertNode, seq: ParsedSequent) -> bool {
+    if !seq.ok or nd.child_len <= 0 or nd.label_len != nd.child_len {
+        return false;
+    }
+    if !check_labels_distinct(arena, nd.label_start, nd.label_len) {
+        return false;
+    }
+    let detail = nd.rule_detail.as_bytes();
+    if !starts_with(detail, "data:") {
+        return false;
+    }
+    let rest = slice_from(detail, 5);
+    let parts = split_by_pipe(var r, rest);
+    if parts.len() != 2 + nd.child_len {
+        return false;
+    }
+    var dname = string::new(var r);
+    var vname = string::new(var r);
+    if parts.at(0) |p| { dname.append_bytes(var r, p.as_bytes()); }
+    if parts.at(1) |p| { vname.append_bytes(var r, p.as_bytes()); }
+    if !is_valid_var_ident(vname.as_bytes()) {
+        return false;
+    }
+    let di = ast::find_data(spec, dname.as_bytes());
+    if di < 0 {
+        return false;
+    }
+    if spec.datas.at(di) |dd| {
+        if nd.child_len != dd.ctors.len() {
+            return false;
+        }
+        var ci: i64 = 0;
+        while dd.ctors.at(ci) |ct| {
+            if !labels_has(arena, nd.label_start, nd.label_len, ct.name.as_bytes()) {
+                return false;
+            }
+            ci = ci + 1;
+        }
+    } else {
+        return false;
+    }
+    var ci: i64 = 0;
+    while ci < nd.child_len {
+        var cname = string::new(var r);
+        if arena.labels.at(nd.label_start + ci) |lbl| { cname.append_bytes(var r, lbl.as_bytes()); }
+        var term_s = string::new(var r);
+        if parts.at(2 + ci) |ts| { term_s.append_bytes(var r, ts.as_bytes()); }
+        if !verify_ctor_pattern_term(var r, spec, di, cname.as_bytes(), term_s.as_bytes(), seq, vname.as_bytes()) {
+            return false;
+        }
+        let cseq = get_child_sequent(var r, arena, nd, ci);
+        if !cseq.ok { return false; }
+        let exp_h = subst_hyps_var(var r, seq.hyps, vname.as_bytes(), term_s.as_bytes());
+        let exp_c = subst_sexpr_var(var r, seq.concl.as_bytes(), vname.as_bytes(), term_s.as_bytes());
+        if !hyps_equal(cseq.hyps, exp_h) or !mem::equal_bytes(cseq.concl.as_bytes(), exp_c.as_bytes()) {
+            return false;
+        }
+        ci = ci + 1;
+    }
+    return verify_all_rec_defs_terminating(var r, spec);
+}
+
+fn set_err(var r: mem::Region, var err: string::String, msg: []u8, nid: i64) -> bool {
+    if err.len() == 0 {
+        err.append_bytes(var r, msg);
+        err.append_bytes(var r, " (node ");
+        fmt::append_i64(var r, var err, nid);
+        err.append_byte(var r, 41);
+    }
+    return false;
+}
+
+fn verify_node_rec(
+    var r: mem::Region,
+    spec: ast::Spec,
+    arena: CertArena,
+    nid: i64,
+    var visit_state: array::Array<i64>,
+    var certs_checked: i64,
+    var farkas_checked: i64,
+    var err: string::String,
+) -> bool {
+    if nid < 0 or nid >= arena.nodes.len() {
+        return set_err(var r, var err, "certificate node id out of bounds", nid);
+    }
+    var st: i64 = 0;
+    if visit_state.get(nid) |v| { st = v; }
+    if st == 1 {
+        return set_err(var r, var err, "cycle detected in certificate graph", nid);
+    }
+    if st == 2 {
+        return true;
+    }
+    if visit_state.at_mut(nid) |var slot| { slot = 1; }
+
+    var ok = false;
+    if arena.nodes.at(nid) |nd| {
+        if nd.child_start < 0 or nd.child_len < 0 or nd.child_start + nd.child_len > arena.child_ids.len() {
+            return set_err(var r, var err, "invalid child slice in certificate node", nid);
+        }
+        if nd.label_start < 0 or nd.label_len < 0 or nd.label_start + nd.label_len > arena.labels.len() {
+            return set_err(var r, var err, "invalid label slice in certificate node", nid);
+        }
+        let seq = parse_sequent(var r, nd.goal_text.as_bytes());
+        if !seq.ok {
+            return set_err(var r, var err, "malformed sequent in certificate node", nid);
+        }
+
+        match nd.kind {
+            OmegaFarkas => {
+                if nd.child_len != 0 or !nd.has_farkas {
+                    return set_err(var r, var err, "OmegaFarkas node must be a leaf with Farkas payload", nid);
+                }
+                if !verify_farkas_cert(nd.farkas) {
+                    return set_err(var r, var err, "Farkas linear refutation check failed", nid);
+                }
+                if !verify_farkas_bound_to_goal(var r, seq, nd.farkas) {
+                    return set_err(var r, var err, "Farkas rows are not derived from goal sequent", nid);
+                }
+                farkas_checked = farkas_checked + 1;
+                ok = true;
+            },
+            Refl => {
+                if nd.child_len != 0 {
+                    return set_err(var r, var err, "Refl node must be a leaf", nid);
+                }
+                if !is_refl_conclusion(seq.concl.as_bytes()) {
+                    return set_err(var r, var err, "Refl conclusion is neither true nor (= x x)", nid);
+                }
+                ok = true;
+            },
+            Assumption => {
+                if nd.child_len != 0 {
+                    return set_err(var r, var err, "Assumption node must be a leaf", nid);
+                }
+                if !hyps_close_parsed(seq.hyps, seq.concl.as_bytes()) {
+                    return set_err(var r, var err, "Assumption sequent not closed by hypotheses", nid);
+                }
+                ok = true;
+            },
+            CtorDisjoint => {
+                if nd.child_len != 0 {
+                    return set_err(var r, var err, "CtorDisjoint node must be a leaf", nid);
+                }
+                if !verify_ctor_disjoint_node(var r, spec, seq, nd.rule_detail.as_bytes()) {
+                    return set_err(var r, var err, "CtorDisjoint not witnessed by distinct constructor equality hypothesis", nid);
+                }
+                ok = true;
+            },
+            BoolTaut => {
+                if nd.child_len == 0 {
+                    if !is_taut_conclusion(seq.concl.as_bytes()) and !hyps_close_parsed(seq.hyps, seq.concl.as_bytes()) {
+                        return set_err(var r, var err, "BoolTaut leaf is not a valid propositional tautology", nid);
+                    }
+                    ok = true;
+                } else {
+                    if !verify_bool_taut_split(var r, spec, arena, nd, seq) {
+                        return set_err(var r, var err, "BoolTaut decomposition does not match child sequents", nid);
+                    }
+                    ok = true;
+                }
+            },
+            CaseSplit => {
+                if !verify_case_split_node(var r, spec, arena, nd, seq) {
+                    return set_err(var r, var err, "CaseSplit failed exhaustiveness or child sequent check", nid);
+                }
+                ok = true;
+            },
+            Induction => {
+                if !verify_induction_node(var r, spec, arena, nd, seq) {
+                    return set_err(var r, var err, "Induction failed exhaustiveness, sequent, or termination check", nid);
+                }
+                ok = true;
+            },
+            HaveCut => {
+                if !verify_have_cut_node(var r, arena, nd, seq) {
+                    return set_err(var r, var err, "HaveCut child sequents do not match cut proposition", nid);
+                }
+                ok = true;
+            },
+            Rewrite => {
+                if nd.child_len < 1 or nd.rule_detail.len() == 0 {
+                    return set_err(var r, var err, "Rewrite node must have at least 1 child and rule name", nid);
+                }
+                var ck: i64 = 0;
+                while ck < nd.child_len {
+                    let cseq = get_child_sequent(var r, arena, nd, ck);
+                    if !cseq.ok or !hyps_equal(cseq.hyps, seq.hyps) {
+                        return set_err(var r, var err, "Rewrite child hypotheses do not match parent", nid);
+                    }
+                    ck = ck + 1;
+                }
+                ok = true;
+            },
+            SimpStep => {
+                if nd.child_len != 1 or nd.rule_detail.len() == 0 {
+                    return set_err(var r, var err, "SimpStep node must have 1 child and rule detail", nid);
+                }
+                let det = nd.rule_detail.as_bytes();
+                let valid_det = mem::equal_bytes(det, "simp")
+                    or mem::equal_bytes(det, "rfl_simp")
+                    or mem::equal_bytes(det, "auto_simp")
+                    or starts_with(det, "unfold:");
+                if !valid_det {
+                    return set_err(var r, var err, "SimpStep has unrecognized rule detail", nid);
+                }
+                if starts_with(det, "unfold:") {
+                    let fname = slice_from(det, 7);
+                    let di = ast::find_def(spec, fname);
+                    if di < 0 {
+                        return set_err(var r, var err, "SimpStep unfold references unknown def", nid);
+                    }
+                    if spec.defs.at(di) |dd| {
+                        if dd.is_rec and check::find_decreasing_param(var r, spec, dd) < 0 {
+                            return set_err(var r, var err, "SimpStep unfold rec def fails termination check", nid);
+                        }
+                    }
+                }
+                let cseq = get_child_sequent(var r, arena, nd, 0);
+                if !cseq.ok or cseq.hyps.len() != seq.hyps.len() {
+                    return set_err(var r, var err, "SimpStep child sequent is malformed or changed hypothesis count", nid);
+                }
+                ok = true;
+            },
+        }
+
+        if ok {
+            var k: i64 = 0;
+            while k < nd.child_len {
+                if arena.child_ids.get(nd.child_start + k) |cid| {
+                    if !verify_node_rec(var r, spec, arena, cid, var visit_state, var certs_checked, var farkas_checked, var err) {
+                        return false;
+                    }
+                } else {
+                    return set_err(var r, var err, "missing child id in certificate node", nid);
+                }
+                k = k + 1;
+            }
+        }
+    }
+
+    if !ok {
+        return false;
+    }
+    if visit_state.at_mut(nid) |var slot| { slot = 2; }
+    certs_checked = certs_checked + 1;
+    return true;
+}
+
+/// Independently verifies every node and Farkas certificate in a proof arena from root_id.
+pub fn verify_cert_arena(var r: mem::Region, spec: ast::Spec, arena: CertArena, root_id: i64) -> KernelReport {
+    if !verify_all_rec_defs_terminating(var r, spec) {
+        return KernelReport {
+            ok: false,
+            certs_checked: 0,
+            farkas_checked: 0,
+            error_msg: string::from_bytes(var r, "def/rec def termination or acyclicity check failed"),
+        };
+    }
+    var err = string::new(var r);
+    var certs_checked: i64 = 0;
+    var farkas_checked: i64 = 0;
+    var visit_state = array::new<i64>(var r);
+    var i: i64 = 0;
+    while i < arena.nodes.len() {
+        visit_state.push(var r, 0);
+        i = i + 1;
+    }
+    let ok = verify_node_rec(var r, spec, arena, root_id, var visit_state, var certs_checked, var farkas_checked, var err);
+    return KernelReport {
+        ok: ok,
+        certs_checked: certs_checked,
+        farkas_checked: farkas_checked,
+        error_msg: move err,
+    };
+}
+
+/// Verifies a single TheoremCert against spec using the trusted kernel, including root goal binding.
+pub fn verify_theorem_cert(var r: mem::Region, spec: ast::Spec, cert: TheoremCert) -> KernelCheckResult {
+    let ti = ast::find_theorem(spec, cert.name.as_bytes());
+    if ti < 0 {
+        return KernelCheckResult {
+            theorem_name: string::from_bytes(var r, cert.name.as_bytes()),
+            report: KernelReport {
+                ok: false,
+                certs_checked: 0,
+                farkas_checked: 0,
+                error_msg: string::from_bytes(var r, "theorem name not found in spec"),
+            },
+        };
+    }
+    var expected_root = string::new(var r);
+    var expected_ens = string::new(var r);
+    var reqs_match = true;
+    if spec.theorems.at(ti) |th| {
+        expected_root = format_theorem_root_sequent(var r, spec, th);
+        expected_ens = spec_expr_to_sexpr(var r, spec, th.ensures);
+        if cert.requires_text.len() != th.requires.len() {
+            reqs_match = false;
+        } else {
+            var ri: i64 = 0;
+            while th.requires.get(ri) |re| {
+                let er = spec_expr_to_sexpr(var r, spec, re);
+                if cert.requires_text.at(ri) |cr| {
+                    if !mem::equal_bytes(er.as_bytes(), cr.as_bytes()) {
+                        reqs_match = false;
+                    }
+                } else {
+                    reqs_match = false;
+                }
+                ri = ri + 1;
+            }
+        }
+    }
+    if !reqs_match or !mem::equal_bytes(cert.ensures_text.as_bytes(), expected_ens.as_bytes())
+        or !mem::equal_bytes(cert.root_goal_text.as_bytes(), expected_root.as_bytes()) {
+        return KernelCheckResult {
+            theorem_name: string::from_bytes(var r, cert.name.as_bytes()),
+            report: KernelReport {
+                ok: false,
+                certs_checked: 0,
+                farkas_checked: 0,
+                error_msg: string::from_bytes(var r, "certificate signature does not match declared theorem"),
+            },
+        };
+    }
+    var root_matches = false;
+    if cert.arena.nodes.at(cert.root_id) |rnd| {
+        root_matches = mem::equal_bytes(rnd.goal_text.as_bytes(), expected_root.as_bytes());
+    }
+    if !root_matches {
+        return KernelCheckResult {
+            theorem_name: string::from_bytes(var r, cert.name.as_bytes()),
+            report: KernelReport {
+                ok: false,
+                certs_checked: 0,
+                farkas_checked: 0,
+                error_msg: string::from_bytes(var r, "root certificate node goal does not match declared theorem sequent"),
+            },
+        };
+    }
+    let rep = verify_cert_arena(var r, spec, cert.arena, cert.root_id);
+    return KernelCheckResult {
+        theorem_name: string::from_bytes(var r, cert.name.as_bytes()),
+        report: move rep,
+    };
+}
+
+fn kind_name(kind: CertKind) -> []u8 {
+    match kind {
+        Refl => return "Refl",
+        Assumption => return "Assumption",
+        OmegaFarkas => return "OmegaFarkas",
+        BoolTaut => return "BoolTaut",
+        CtorDisjoint => return "CtorDisjoint",
+        Rewrite => return "Rewrite",
+        CaseSplit => return "CaseSplit",
+        Induction => return "Induction",
+        HaveCut => return "HaveCut",
+        SimpStep => return "SimpStep",
+    }
+}
+
+fn append_json_str(var r: mem::Region, var out: string::String, s: []u8) -> void {
+    out.append_byte(var r, 34);
+    let n = mem::len(s);
+    var i: i64 = 0;
+    while i < n {
+        let ch = s[i];
+        if ch == 34 {
+            out.append_bytes(var r, "\\\"");
+        } else if ch == 92 {
+            out.append_bytes(var r, "\\\\");
+        } else if ch == 10 {
+            out.append_bytes(var r, "\\n");
+        } else if ch == 13 {
+            out.append_bytes(var r, "\\r");
+        } else if ch == 9 {
+            out.append_bytes(var r, "\\t");
+        } else {
+            out.append_byte(var r, ch);
+        }
+        i = i + 1;
+    }
+    out.append_byte(var r, 34);
+}
+
+/// Exports all theorem proof certificates and exact Farkas data as standalone JSON.
+pub fn export_certs_json(var r: mem::Region, spec: ast::Spec, certs: array::Array<TheoremCert>) -> string::String {
+    var out = string::new(var r);
+    out.append_bytes(var r, "{\"spec\":");
+    append_json_str(var r, var out, spec.name.as_bytes());
+    out.append_bytes(var r, ",\"declared_theorems\":");
+    fmt::append_i64(var r, var out, spec.theorems.len());
+
+    out.append_bytes(var r, ",\"datas\":{");
+    var di: i64 = 0;
+    while spec.datas.at(di) |dd| {
+        if di > 0 { out.append_byte(var r, 44); }
+        append_json_str(var r, var out, dd.name.as_bytes());
+        out.append_bytes(var r, ":[");
+        var ci: i64 = 0;
+        while dd.ctors.at(ci) |ct| {
+            if ci > 0 { out.append_byte(var r, 44); }
+            append_json_str(var r, var out, ct.name.as_bytes());
+            ci = ci + 1;
+        }
+        out.append_byte(var r, 93);
+        di = di + 1;
+    }
+
+    out.append_bytes(var r, "},\"data_arities\":{");
+    di = 0;
+    while spec.datas.at(di) |dd| {
+        if di > 0 { out.append_byte(var r, 44); }
+        append_json_str(var r, var out, dd.name.as_bytes());
+        out.append_bytes(var r, ":{");
+        var ci: i64 = 0;
+        while dd.ctors.at(ci) |ct| {
+            if ci > 0 { out.append_byte(var r, 44); }
+            append_json_str(var r, var out, ct.name.as_bytes());
+            out.append_byte(var r, 58);
+            fmt::append_i64(var r, var out, ct.fields.len());
+            ci = ci + 1;
+        }
+        out.append_byte(var r, 125);
+        di = di + 1;
+    }
+
+    out.append_bytes(var r, "},\"enums\":{");
+    var ei: i64 = 0;
+    while spec.enums.at(ei) |ed| {
+        if ei > 0 { out.append_byte(var r, 44); }
+        append_json_str(var r, var out, ed.name.as_bytes());
+        out.append_bytes(var r, ":[");
+        var vi: i64 = 0;
+        while ed.variants.at(vi) |v| {
+            if vi > 0 { out.append_byte(var r, 44); }
+            append_json_str(var r, var out, v.as_bytes());
+            vi = vi + 1;
+        }
+        out.append_byte(var r, 93);
+        ei = ei + 1;
+    }
+
+    out.append_bytes(var r, "},\"theorems\":[");
+    var ti: i64 = 0;
+    while certs.at(ti) |tc| {
+        if ti > 0 { out.append_byte(var r, 44); }
+        out.append_bytes(var r, "{\"name\":");
+        append_json_str(var r, var out, tc.name.as_bytes());
+        out.append_bytes(var r, ",\"requires\":[");
+        var rqi: i64 = 0;
+        while tc.requires_text.at(rqi) |rq| {
+            if rqi > 0 { out.append_byte(var r, 44); }
+            append_json_str(var r, var out, rq.as_bytes());
+            rqi = rqi + 1;
+        }
+        out.append_bytes(var r, "],\"ensures\":");
+        append_json_str(var r, var out, tc.ensures_text.as_bytes());
+        out.append_bytes(var r, ",\"root_goal\":");
+        append_json_str(var r, var out, tc.root_goal_text.as_bytes());
+        out.append_bytes(var r, ",\"root\":");
+        fmt::append_i64(var r, var out, tc.root_id);
+        out.append_bytes(var r, ",\"nodes\":[");
+        var ni: i64 = 0;
+        while tc.arena.nodes.at(ni) |nd| {
+            if ni > 0 { out.append_byte(var r, 44); }
+            out.append_bytes(var r, "{\"id\":");
+            fmt::append_i64(var r, var out, ni);
+            out.append_bytes(var r, ",\"kind\":");
+            append_json_str(var r, var out, kind_name(nd.kind));
+            out.append_bytes(var r, ",\"goal\":");
+            append_json_str(var r, var out, nd.goal_text.as_bytes());
+            out.append_bytes(var r, ",\"detail\":");
+            append_json_str(var r, var out, nd.rule_detail.as_bytes());
+            out.append_bytes(var r, ",\"children\":[");
+            var k: i64 = 0;
+            while k < nd.child_len {
+                if k > 0 { out.append_byte(var r, 44); }
+                if tc.arena.child_ids.get(nd.child_start + k) |cid| {
+                    fmt::append_i64(var r, var out, cid);
+                }
+                k = k + 1;
+            }
+            out.append_bytes(var r, "],\"labels\":[");
+            k = 0;
+            while k < nd.label_len {
+                if k > 0 { out.append_byte(var r, 44); }
+                if tc.arena.labels.at(nd.label_start + k) |lbl| {
+                    append_json_str(var r, var out, lbl.as_bytes());
+                }
+                k = k + 1;
+            }
+            out.append_byte(var r, 93);
+            if nd.has_farkas {
+                out.append_bytes(var r, ",\"farkas\":{\"nvars\":");
+                fmt::append_i64(var r, var out, nd.farkas.nvars);
+                out.append_bytes(var r, ",\"vars\":[");
+                var vi2: i64 = 0;
+                while nd.farkas.var_names.at(vi2) |vn| {
+                    if vi2 > 0 { out.append_byte(var r, 44); }
+                    append_json_str(var r, var out, vn.as_bytes());
+                    vi2 = vi2 + 1;
+                }
+                out.append_bytes(var r, "],\"rows\":[");
+                var ri: i64 = 0;
+                while nd.farkas.rows.at(ri) |row| {
+                    if ri > 0 { out.append_byte(var r, 44); }
+                    out.append_bytes(var r, "{\"coeffs\":[");
+                    var cj: i64 = 0;
+                    while row.coeffs.get(cj) |cv| {
+                        if cj > 0 { out.append_byte(var r, 44); }
+                        fmt::append_i64(var r, var out, cv);
+                        cj = cj + 1;
+                    }
+                    out.append_bytes(var r, "],\"rhs\":");
+                    fmt::append_i64(var r, var out, row.rhs);
+                    out.append_byte(var r, 125);
+                    ri = ri + 1;
+                }
+                out.append_bytes(var r, "],\"lambdas\":[");
+                var li: i64 = 0;
+                while nd.farkas.lambdas.get(li) |lam| {
+                    if li > 0 { out.append_byte(var r, 44); }
+                    out.append_bytes(var r, "{\"num\":");
+                    fmt::append_i64(var r, var out, lam.num);
+                    out.append_bytes(var r, ",\"den\":");
+                    fmt::append_i64(var r, var out, lam.den);
+                    out.append_byte(var r, 125);
+                    li = li + 1;
+                }
+                out.append_bytes(var r, "]}");
+            }
+            out.append_byte(var r, 125);
+            ni = ni + 1;
+        }
+        out.append_bytes(var r, "]}");
+        ti = ti + 1;
+    }
+    out.append_bytes(var r, "]}\n");
+    return move out;
+}

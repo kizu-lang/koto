@@ -1,0 +1,183 @@
+spec KizuProvenanceSafety
+
+enum Prov { Uninit, RegionOwned, AllocOwned, Freed }
+
+enum Op {
+    InitRegion,
+    InitAlloc,
+    DeinitLocal,
+    DeinitViaHelper,
+    AppendAllocViaHelper,
+    PushToRegionArray,
+    AtMutAppendAlloc,
+    AtMutAppendRegion
+}
+
+var prov: Prov
+var in_region_arr: bool
+var invalid_free_fault: bool
+var leak_fault: bool
+var done: bool
+
+init {
+    prov == Prov::Uninit
+    in_region_arr == false
+    invalid_free_fault == false
+    leak_fault == false
+    done == false
+}
+
+action init_region {
+    require !done and prov == Prov::Uninit
+    prov' = Prov::RegionOwned
+}
+
+action init_alloc {
+    require !done and prov == Prov::Uninit
+    prov' = Prov::AllocOwned
+}
+
+action deinit_local {
+    require !done and prov == Prov::AllocOwned and !in_region_arr
+    prov' = Prov::Freed
+}
+
+action deinit_via_helper {
+    require !done and prov == Prov::AllocOwned and !in_region_arr
+    prov' = Prov::Freed
+}
+
+action append_alloc_via_helper {
+    require !done and prov == Prov::AllocOwned and !in_region_arr
+}
+
+action push_to_region_array {
+    require !done and prov == Prov::RegionOwned and !in_region_arr
+    in_region_arr' = true
+}
+
+action at_mut_append_region {
+    require !done and in_region_arr and prov == Prov::RegionOwned
+}
+
+action exit_region {
+    require !done and prov != Prov::Uninit
+    if prov == Prov::AllocOwned and in_region_arr {
+        leak_fault' = true
+    }
+    if prov == Prov::RegionOwned {
+        prov' = Prov::Freed
+    }
+    done' = true
+}
+
+invariant no_invalid_free { !invalid_free_fault }
+invariant no_region_resource_leak { !leak_fault }
+invariant no_alloc_in_region_arr { in_region_arr => (prov == Prov::RegionOwned or prov == Prov::Freed) }
+
+reach can_use_region_array { done and in_region_arr and !invalid_free_fault and !leak_fault }
+reach can_free_alloc_via_helper { done and prov == Prov::Freed and !in_region_arr }
+
+explore {
+    max_states = 500
+}
+
+prove inductive {
+    no_invalid_free
+    no_region_resource_leak
+    no_alloc_in_region_arr
+}
+
+mutant kizu_stage1_helper_deinit_erases_provenance {
+    override action deinit_via_helper {
+        require !done and (prov == Prov::AllocOwned or prov == Prov::RegionOwned) and !in_region_arr
+        if prov == Prov::RegionOwned {
+            invalid_free_fault' = true
+        }
+        prov' = Prov::Freed
+    }
+    expect_fail no_invalid_free
+}
+
+mutant kizu_stage1_region_array_accepts_alloc_string {
+    override action push_to_region_array {
+        require !done and (prov == Prov::RegionOwned or prov == Prov::AllocOwned) and !in_region_arr
+        in_region_arr' = true
+    }
+    expect_fail no_region_resource_leak
+}
+
+data Prog {
+    Empty,
+    Snoc(prev: Prog, op: Op)
+}
+
+rec def exec_prov(p: Prog) -> Prov {
+    match p {
+        Prog::Empty => Prov::Uninit,
+        Prog::Snoc(prev, op) => match op {
+            Op::InitRegion => if exec_prov(prev) == Prov::Uninit then Prov::RegionOwned else exec_prov(prev),
+            Op::InitAlloc => if exec_prov(prev) == Prov::Uninit then Prov::AllocOwned else exec_prov(prev),
+            Op::DeinitLocal => if exec_prov(prev) == Prov::AllocOwned then Prov::Freed else exec_prov(prev),
+            Op::DeinitViaHelper => if exec_prov(prev) == Prov::AllocOwned then Prov::Freed else exec_prov(prev),
+            _ => exec_prov(prev)
+        }
+    }
+}
+
+rec def checker_preserves_provenance(p: Prog) -> bool {
+    match p {
+        Prog::Empty => true,
+        Prog::Snoc(prev, op) =>
+            checker_preserves_provenance(prev) and match op {
+                Op::InitRegion => exec_prov(prev) == Prov::Uninit,
+                Op::InitAlloc => exec_prov(prev) == Prov::Uninit,
+                Op::DeinitLocal => exec_prov(prev) == Prov::AllocOwned,
+                Op::DeinitViaHelper => exec_prov(prev) == Prov::AllocOwned,
+                Op::AppendAllocViaHelper => exec_prov(prev) == Prov::AllocOwned,
+                Op::PushToRegionArray => exec_prov(prev) == Prov::RegionOwned,
+                Op::AtMutAppendAlloc => false,
+                Op::AtMutAppendRegion => exec_prov(prev) == Prov::RegionOwned
+            }
+    }
+}
+
+rec def runtime_free_safe(p: Prog) -> bool {
+    match p {
+        Prog::Empty => true,
+        Prog::Snoc(prev, op) =>
+            runtime_free_safe(prev) and match op {
+                Op::InitRegion => exec_prov(prev) == Prov::Uninit,
+                Op::InitAlloc => exec_prov(prev) == Prov::Uninit,
+                Op::DeinitLocal => exec_prov(prev) == Prov::AllocOwned,
+                Op::DeinitViaHelper => exec_prov(prev) == Prov::AllocOwned,
+                Op::AppendAllocViaHelper => exec_prov(prev) == Prov::AllocOwned,
+                Op::PushToRegionArray => exec_prov(prev) == Prov::RegionOwned,
+                Op::AtMutAppendAlloc => false,
+                Op::AtMutAppendRegion => exec_prov(prev) == Prov::RegionOwned
+            }
+    }
+}
+
+theorem provenance_safety_unbounded(p: Prog)
+    requires checker_preserves_provenance(p)
+    ensures runtime_free_safe(p)
+{
+    induction p {
+        Empty => simp; rfl
+        Snoc(prev, op) => {
+            have h_prev: checker_preserves_provenance(prev) { simp; omega }
+            have h_ih: runtime_free_safe(prev) { rw ih; rfl }
+            cases op {
+                InitRegion => simp; omega
+                InitAlloc => simp; omega
+                DeinitLocal => simp; omega
+                DeinitViaHelper => simp; omega
+                AppendAllocViaHelper => simp; omega
+                PushToRegionArray => simp; omega
+                AtMutAppendAlloc => simp; omega
+                AtMutAppendRegion => simp; omega
+            }
+        }
+    }
+}

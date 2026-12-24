@@ -1,0 +1,531 @@
+import std::array;
+import std::mem;
+import std::string;
+
+/// Value type category for variables, parameters, constructors, and expressions.
+pub enum ValType {
+    Int,
+    Bool,
+    Enum,
+    Data,
+    MapInt,
+    SetInt,
+}
+
+/// Enum type declaration with payload-free variant names.
+pub struct EnumDecl {
+    pub name: string::String,
+    pub variants: array::Array<string::String>,
+}
+
+/// One typed field of an algebraic data type constructor.
+pub struct FieldDecl {
+    pub name: string::String,
+    pub ty: ValType,
+    pub type_idx: i64,
+}
+
+/// One constructor of an algebraic data type declaration.
+pub struct CtorDecl {
+    pub name: string::String,
+    pub fields: array::Array<FieldDecl>,
+}
+
+/// Algebraic data type declaration (`data ListInt { Nil, Cons(head: int, tail: ListInt) }`).
+pub struct DataDecl {
+    pub name: string::String,
+    pub ctors: array::Array<CtorDecl>,
+}
+
+/// Constant, state variable, or parameter declaration. array_len == 0 means non-array.
+pub struct VarDecl {
+    pub name: string::String,
+    pub ty: ValType,
+    pub enum_idx: i64,
+    pub array_len: i64,
+}
+
+/// Pure helper function or structurally recursive function declaration.
+pub struct DefDecl {
+    pub name: string::String,
+    pub is_rec: bool,
+    pub dec_param: i64,
+    pub params: array::Array<VarDecl>,
+    pub ret_ty: ValType,
+    pub ret_enum_idx: i64,
+    pub body_expr: i64,
+}
+
+/// One arm of a match expression with optional constructor pattern bindings.
+pub struct MatchArm {
+    pub is_wildcard: bool,
+    pub is_ctor_pat: bool,
+    pub data_idx: i64,
+    pub ctor_idx: i64,
+    pub pat_expr: i64,
+    pub bind_start: i64,
+    pub bind_len: i64,
+    pub body_expr: i64,
+}
+
+/// Expression node kind stored in Spec.exprs.
+pub enum ExprKind {
+    IntLit,
+    BoolLit,
+    EnumLit,
+    CtorApp,
+    VarRef,
+    PrimeRef,
+    Index,
+    PrimeIndex,
+    Sum,
+    Call,
+    MapEmpty,
+    MapGet,
+    MapSet,
+    SetEmpty,
+    SetHas,
+    SetAdd,
+    Not,
+    Neg,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Implies,
+    Ite,
+    Forall,
+    Exists,
+    Match,
+}
+
+/// Arena-allocated expression node.
+pub struct ExprNode {
+    pub kind: ExprKind,
+    pub int_val: i64,
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    pub name: string::String,
+    pub enum_variant: string::String,
+}
+
+/// Statement kind inside an action body.
+pub enum StmtKind {
+    Require,
+    Assign,
+    AssignIndex,
+    LetBind,
+    IfBranch,
+}
+
+/// Arena-allocated action statement node.
+pub struct StmtNode {
+    pub kind: StmtKind,
+    pub expr_id: i64,
+    pub index_expr: i64,
+    pub target_var: string::String,
+    pub then_start: i64,
+    pub then_len: i64,
+    pub else_start: i64,
+    pub else_len: i64,
+}
+
+/// Action declaration with optional weak fairness (`fair action`), params, and body.
+pub struct ActionDecl {
+    pub name: string::String,
+    pub is_fair: bool,
+    pub params: array::Array<VarDecl>,
+    pub stmt_ids: array::Array<i64>,
+}
+
+/// Named boolean property used for invariants and reachability witnesses.
+pub struct PropDecl {
+    pub name: string::String,
+    pub expr_id: i64,
+    pub has_prime: bool,
+}
+
+/// Kind of temporal liveness property checked on the reachable state graph.
+pub enum LivenessKind {
+    AlwaysEventually,
+    LeadsTo,
+    NoDeadlock,
+}
+
+/// Named temporal liveness declaration.
+pub struct LivenessDecl {
+    pub name: string::String,
+    pub kind: LivenessKind,
+    pub cond_a: i64,
+    pub cond_b: i64,
+}
+
+/// Binding for explore domain: single value or inclusive integer range.
+pub struct DomainBind {
+    pub name: string::String,
+    pub lo: i64,
+    pub hi: i64,
+}
+
+/// Mutant declaration that overrides one action and expects a property to fail.
+pub struct MutantDecl {
+    pub name: string::String,
+    pub override_action: ActionDecl,
+    pub expect_fail: string::String,
+}
+
+/// Proof tactic kind inside a `theorem` proof block.
+pub enum TacticKind {
+    Rfl,
+    Simp,
+    Omega,
+    Auto,
+    Unfold,
+    Rewrite,
+    Have,
+    Cases,
+    Induction,
+}
+
+/// One branch of a `cases` or `induction` tactic.
+pub struct ProofBranch {
+    pub label: string::String,
+    pub bind_start: i64,
+    pub bind_len: i64,
+    pub step_start: i64,
+    pub step_len: i64,
+}
+
+/// Arena-allocated proof tactic node stored in Spec.proof_steps.
+pub struct ProofStep {
+    pub kind: TacticKind,
+    pub reverse: bool,
+    pub name: string::String,
+    pub expr_id: i64,
+    pub arg_start: i64,
+    pub arg_len: i64,
+    pub gen_start: i64,
+    pub gen_len: i64,
+    pub branch_start: i64,
+    pub branch_len: i64,
+    pub sub_start: i64,
+    pub sub_len: i64,
+}
+
+/// Structured theorem declaration verified by the LCF proof kernel.
+pub struct TheoremDecl {
+    pub name: string::String,
+    pub params: array::Array<VarDecl>,
+    pub requires: array::Array<i64>,
+    pub ensures: i64,
+    pub step_start: i64,
+    pub step_len: i64,
+}
+
+/// Parsed specification model containing declarations, expressions, and proofs.
+pub struct Spec {
+    pub name: string::String,
+    pub includes: array::Array<string::String>,
+    pub enums: array::Array<EnumDecl>,
+    pub datas: array::Array<DataDecl>,
+    pub consts: array::Array<VarDecl>,
+    pub vars: array::Array<VarDecl>,
+    pub defs: array::Array<DefDecl>,
+    pub init_exprs: array::Array<i64>,
+    pub actions: array::Array<ActionDecl>,
+    pub invariants: array::Array<PropDecl>,
+    pub reaches: array::Array<PropDecl>,
+    pub liveness: array::Array<LivenessDecl>,
+    pub theorems: array::Array<TheoremDecl>,
+    pub explore_binds: array::Array<DomainBind>,
+    pub explore_max_states: i64,
+    pub prove_invariants: array::Array<string::String>,
+    pub mutants: array::Array<MutantDecl>,
+    pub exprs: array::Array<ExprNode>,
+    pub expr_lists: array::Array<i64>,
+    pub name_lists: array::Array<string::String>,
+    pub match_arms: array::Array<MatchArm>,
+    pub stmts: array::Array<StmtNode>,
+    pub stmt_lists: array::Array<i64>,
+    pub proof_steps: array::Array<ProofStep>,
+    pub proof_step_lists: array::Array<i64>,
+    pub proof_branches: array::Array<ProofBranch>,
+}
+
+/// Creates an empty Spec allocated in region r.
+pub fn new_spec(var r: mem::Region) -> Spec {
+    return Spec {
+        name: string::new(var r),
+        includes: array::new<string::String>(var r),
+        enums: array::new<EnumDecl>(var r),
+        datas: array::new<DataDecl>(var r),
+        consts: array::new<VarDecl>(var r),
+        vars: array::new<VarDecl>(var r),
+        defs: array::new<DefDecl>(var r),
+        init_exprs: array::new<i64>(var r),
+        actions: array::new<ActionDecl>(var r),
+        invariants: array::new<PropDecl>(var r),
+        reaches: array::new<PropDecl>(var r),
+        liveness: array::new<LivenessDecl>(var r),
+        theorems: array::new<TheoremDecl>(var r),
+        explore_binds: array::new<DomainBind>(var r),
+        explore_max_states: 50000,
+        prove_invariants: array::new<string::String>(var r),
+        mutants: array::new<MutantDecl>(var r),
+        exprs: array::new<ExprNode>(var r),
+        expr_lists: array::new<i64>(var r),
+        name_lists: array::new<string::String>(var r),
+        match_arms: array::new<MatchArm>(var r),
+        stmts: array::new<StmtNode>(var r),
+        stmt_lists: array::new<i64>(var r),
+        proof_steps: array::new<ProofStep>(var r),
+        proof_step_lists: array::new<i64>(var r),
+        proof_branches: array::new<ProofBranch>(var r),
+    };
+}
+
+/// Looks up an enum declaration index by name.
+pub fn find_enum(spec: Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.enums.at(i) |e| {
+        if mem::equal_bytes(e.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Looks up an enum variant index within the given enum declaration.
+pub fn find_enum_variant(spec: Spec, enum_idx: i64, variant: []u8) -> i64 {
+    if spec.enums.at(enum_idx) |e| {
+        var i: i64 = 0;
+        while e.variants.at(i) |v| {
+            if mem::equal_bytes(v.as_bytes(), variant) {
+                return i;
+            }
+            i = i + 1;
+        }
+    }
+    return -1;
+}
+
+/// Looks up an algebraic data type declaration index by name.
+pub fn find_data(spec: Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.datas.at(i) |d| {
+        if mem::equal_bytes(d.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Looks up a constructor index within the given data type declaration.
+pub fn find_data_ctor(spec: Spec, data_idx: i64, ctor_name: []u8) -> i64 {
+    if spec.datas.at(data_idx) |d| {
+        var i: i64 = 0;
+        while d.ctors.at(i) |c| {
+            if mem::equal_bytes(c.name.as_bytes(), ctor_name) {
+                return i;
+            }
+            i = i + 1;
+        }
+    }
+    return -1;
+}
+
+/// Looks up a state variable index by name.
+pub fn find_var(spec: Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.vars.at(i) |v| {
+        if mem::equal_bytes(v.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Looks up a constant declaration index by name.
+pub fn find_const(spec: Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.consts.at(i) |c| {
+        if mem::equal_bytes(c.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Looks up a helper or recursive def index by name.
+pub fn find_def(spec: Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.defs.at(i) |d| {
+        if mem::equal_bytes(d.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Looks up an invariant declaration index by name.
+pub fn find_invariant(spec: Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.invariants.at(i) |inv| {
+        if mem::equal_bytes(inv.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Looks up a liveness declaration index by name.
+pub fn find_liveness(spec: Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.liveness.at(i) |lv| {
+        if mem::equal_bytes(lv.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Looks up a theorem declaration index by name.
+pub fn find_theorem(spec: Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.theorems.at(i) |th| {
+        if mem::equal_bytes(th.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Returns the number of flat i64 slots occupied by a state variable declaration.
+pub fn var_slot_count(vd: VarDecl) -> i64 {
+    return if vd.array_len > 0 { vd.array_len } else { 1 };
+}
+
+/// Returns the starting flat slot index for state variable var_idx.
+pub fn var_slot_offset(spec: Spec, var_idx: i64) -> i64 {
+    var off: i64 = 0;
+    var i: i64 = 0;
+    while i < var_idx {
+        if spec.vars.at(i) |vd| {
+            off = off + var_slot_count(vd);
+        }
+        i = i + 1;
+    }
+    return off;
+}
+
+/// Returns the total number of flat i64 state slots across all state variables.
+pub fn total_state_slots(spec: Spec) -> i64 {
+    return var_slot_offset(spec, spec.vars.len());
+}
+
+/// Reports whether an expression subtree references any primed state variable.
+pub fn expr_has_prime(spec: Spec, expr_id: i64) -> bool {
+    if expr_id < 0 {
+        return false;
+    }
+    if spec.exprs.at(expr_id) |node| {
+        match node.kind {
+            PrimeRef => return true,
+            PrimeIndex => return true,
+            Sum => return node.int_val != 0,
+            Not => return expr_has_prime(spec, node.a),
+            Neg => return expr_has_prime(spec, node.a),
+            Index => return expr_has_prime(spec, node.a),
+            Call => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_has_prime(spec, aid) {
+                            return true;
+                        }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            CtorApp => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_has_prime(spec, aid) {
+                            return true;
+                        }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            MapEmpty => return expr_has_prime(spec, node.a),
+            SetEmpty => return false,
+            MapGet => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            MapSet => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b) or expr_has_prime(spec, node.c),
+            SetHas => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            SetAdd => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Add => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Sub => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Mul => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Div => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Mod => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Eq => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Ne => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Lt => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Le => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Gt => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Ge => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            And => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Or => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Implies => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            Ite => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b) or expr_has_prime(spec, node.c),
+            Forall => return expr_has_prime(spec, node.c),
+            Exists => return expr_has_prime(spec, node.c),
+            Match => {
+                if expr_has_prime(spec, node.a) {
+                    return true;
+                }
+                var k: i64 = 0;
+                while k < node.c {
+                    if spec.match_arms.at(node.b + k) |arm| {
+                        if !arm.is_wildcard and !arm.is_ctor_pat {
+                            if expr_has_prime(spec, arm.pat_expr) {
+                                return true;
+                            }
+                        }
+                        if expr_has_prime(spec, arm.body_expr) {
+                            return true;
+                        }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            IntLit => return false,
+            BoolLit => return false,
+            EnumLit => return false,
+            VarRef => return false,
+        }
+    }
+    return false;
+}

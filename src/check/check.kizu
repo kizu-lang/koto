@@ -1,0 +1,1429 @@
+import koto::ast;
+import std::array;
+import std::mem;
+import std::string;
+
+/// Result of static type, name, and structural termination checking on a Spec.
+pub struct CheckResult {
+    pub ok: bool,
+    pub errors: array::Array<string::String>,
+}
+
+struct TypeInfo {
+    valid: bool,
+    ty: ast::ValType,
+    type_idx: i64,
+}
+
+fn ok_type(ty: ast::ValType, tidx: i64) -> TypeInfo {
+    return TypeInfo { valid: true, ty: ty, type_idx: tidx };
+}
+
+fn bad_type() -> TypeInfo {
+    return TypeInfo { valid: false, ty: ast::ValType::Int, type_idx: -1 };
+}
+
+fn add_err(var r: mem::Region, var errs: array::Array<string::String>, prefix: []u8, detail: []u8) -> void {
+    var msg = string::from_bytes(var r, prefix);
+    msg.append_bytes(var r, detail);
+    errs.push(var r, move msg);
+}
+
+fn same_type(a: TypeInfo, b: TypeInfo) -> bool {
+    if !a.valid or !b.valid {
+        return true;
+    }
+    if a.ty != b.ty {
+        return false;
+    }
+    if a.ty == ast::ValType::Enum or a.ty == ast::ValType::Data {
+        return a.type_idx == b.type_idx;
+    }
+    return true;
+}
+
+fn lookup_local(locals: array::Array<ast::VarDecl>, name: []u8) -> ?TypeInfo {
+    var i = locals.len() - 1;
+    while i >= 0 {
+        if locals.at(i) |d| {
+            if mem::equal_bytes(d.name.as_bytes(), name) {
+                return ok_type(d.ty, d.enum_idx);
+            }
+        }
+        i = i - 1;
+    }
+    return null;
+}
+
+fn clone_locals(var r: mem::Region, src: array::Array<ast::VarDecl>) -> array::Array<ast::VarDecl> {
+    var out = array::new<ast::VarDecl>(var r);
+    var i: i64 = 0;
+    while src.at(i) |d| {
+        let cp = ast::VarDecl {
+            name: string::from_bytes(var r, d.name.as_bytes()),
+            ty: d.ty,
+            enum_idx: d.enum_idx,
+            array_len: d.array_len,
+        };
+        out.push(var r, move cp);
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn check_params_valid(
+    var r: mem::Region,
+    params: array::Array<ast::VarDecl>,
+    ctx: []u8,
+    var errs: array::Array<string::String>,
+) -> void {
+    var i: i64 = 0;
+    while params.at(i) |p| {
+        if p.array_len > 0 {
+            add_err(var r, var errs, "array parameter not supported: ", p.name.as_bytes());
+        }
+        var j: i64 = 0;
+        while j < i {
+            if params.at(j) |prev| {
+                if mem::equal_bytes(prev.name.as_bytes(), p.name.as_bytes()) {
+                    add_err(var r, var errs, "duplicate parameter in ", ctx);
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn check_unique_decls(var r: mem::Region, spec: ast::Spec, var errs: array::Array<string::String>) -> void {
+    var i: i64 = 0;
+    while spec.enums.at(i) |ed| {
+        var j: i64 = 0;
+        while j < i {
+            if spec.enums.at(j) |prev| {
+                if mem::equal_bytes(prev.name.as_bytes(), ed.name.as_bytes()) {
+                    add_err(var r, var errs, "duplicate enum declaration: ", ed.name.as_bytes());
+                }
+            }
+            j = j + 1;
+        }
+        var vi: i64 = 0;
+        while ed.variants.at(vi) |vn| {
+            var vj: i64 = 0;
+            while vj < vi {
+                if ed.variants.at(vj) |pv| {
+                    if mem::equal_bytes(pv.as_bytes(), vn.as_bytes()) {
+                        add_err(var r, var errs, "duplicate enum variant: ", vn.as_bytes());
+                    }
+                }
+                vj = vj + 1;
+            }
+            vi = vi + 1;
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.datas.at(i) |dd| {
+        if ast::find_enum(spec, dd.name.as_bytes()) >= 0 {
+            add_err(var r, var errs, "data type collides with enum name: ", dd.name.as_bytes());
+        }
+        var j: i64 = 0;
+        while j < i {
+            if spec.datas.at(j) |prev| {
+                if mem::equal_bytes(prev.name.as_bytes(), dd.name.as_bytes()) {
+                    add_err(var r, var errs, "duplicate data declaration: ", dd.name.as_bytes());
+                }
+            }
+            j = j + 1;
+        }
+        var ci: i64 = 0;
+        while dd.ctors.at(ci) |ct| {
+            var cj: i64 = 0;
+            while cj < ci {
+                if dd.ctors.at(cj) |pc| {
+                    if mem::equal_bytes(pc.name.as_bytes(), ct.name.as_bytes()) {
+                        add_err(var r, var errs, "duplicate data constructor: ", ct.name.as_bytes());
+                    }
+                }
+                cj = cj + 1;
+            }
+            var fi: i64 = 0;
+            while ct.fields.at(fi) |fd| {
+                var fj: i64 = 0;
+                while fj < fi {
+                    if ct.fields.at(fj) |pf| {
+                        if mem::equal_bytes(pf.name.as_bytes(), fd.name.as_bytes()) {
+                            add_err(var r, var errs, "duplicate constructor field: ", fd.name.as_bytes());
+                        }
+                    }
+                    fj = fj + 1;
+                }
+                fi = fi + 1;
+            }
+            ci = ci + 1;
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.consts.at(i) |cd| {
+        var j: i64 = 0;
+        while j < i {
+            if spec.consts.at(j) |pc| {
+                if mem::equal_bytes(pc.name.as_bytes(), cd.name.as_bytes()) {
+                    add_err(var r, var errs, "duplicate const declaration: ", cd.name.as_bytes());
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.vars.at(i) |vd| {
+        if ast::find_const(spec, vd.name.as_bytes()) >= 0 {
+            add_err(var r, var errs, "var collides with const name: ", vd.name.as_bytes());
+        }
+        var j: i64 = 0;
+        while j < i {
+            if spec.vars.at(j) |pv| {
+                if mem::equal_bytes(pv.name.as_bytes(), vd.name.as_bytes()) {
+                    add_err(var r, var errs, "duplicate var declaration: ", vd.name.as_bytes());
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.defs.at(i) |dd| {
+        var j: i64 = 0;
+        while j < i {
+            if spec.defs.at(j) |pd| {
+                if mem::equal_bytes(pd.name.as_bytes(), dd.name.as_bytes()) {
+                    add_err(var r, var errs, "duplicate def declaration: ", dd.name.as_bytes());
+                }
+            }
+            j = j + 1;
+        }
+        check_params_valid(var r, dd.params, dd.name.as_bytes(), var errs);
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.actions.at(i) |act| {
+        var j: i64 = 0;
+        while j < i {
+            if spec.actions.at(j) |pa| {
+                if mem::equal_bytes(pa.name.as_bytes(), act.name.as_bytes()) {
+                    add_err(var r, var errs, "duplicate action declaration: ", act.name.as_bytes());
+                }
+            }
+            j = j + 1;
+        }
+        check_params_valid(var r, act.params, act.name.as_bytes(), var errs);
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.theorems.at(i) |th| {
+        var j: i64 = 0;
+        while j < i {
+            if spec.theorems.at(j) |pt| {
+                if mem::equal_bytes(pt.name.as_bytes(), th.name.as_bytes()) {
+                    add_err(var r, var errs, "duplicate theorem declaration: ", th.name.as_bytes());
+                }
+            }
+            j = j + 1;
+        }
+        check_params_valid(var r, th.params, th.name.as_bytes(), var errs);
+        i = i + 1;
+    }
+}
+
+fn check_match_exhaustive(
+    var r: mem::Region,
+    spec: ast::Spec,
+    ts: TypeInfo,
+    arm_start: i64,
+    arm_len: i64,
+    var errs: array::Array<string::String>,
+) -> void {
+    if !ts.valid {
+        return;
+    }
+    var has_wild = false;
+    var k: i64 = 0;
+    while k < arm_len {
+        if spec.match_arms.at(arm_start + k) |arm| {
+            if arm.is_wildcard {
+                has_wild = true;
+            }
+        }
+        k = k + 1;
+    }
+    if has_wild {
+        return;
+    }
+    match ts.ty {
+        Bool => {
+            var seen_t = false;
+            var seen_f = false;
+            k = 0;
+            while k < arm_len {
+                if spec.match_arms.at(arm_start + k) |arm| {
+                    if !arm.is_wildcard and !arm.is_ctor_pat {
+                        if spec.exprs.at(arm.pat_expr) |pn| {
+                            if pn.kind == ast::ExprKind::BoolLit {
+                                if pn.int_val != 0 { seen_t = true; } else { seen_f = true; }
+                            }
+                        }
+                    }
+                }
+                k = k + 1;
+            }
+            if !seen_t or !seen_f {
+                add_err(var r, var errs, "non-exhaustive bool match (missing true/false or _)", "");
+            }
+        },
+        Enum => {
+            if spec.enums.at(ts.type_idx) |ed| {
+                var vi: i64 = 0;
+                while ed.variants.at(vi) |vn| {
+                    var covered = false;
+                    k = 0;
+                    while k < arm_len {
+                        if spec.match_arms.at(arm_start + k) |arm| {
+                            if !arm.is_wildcard and !arm.is_ctor_pat {
+                                if spec.exprs.at(arm.pat_expr) |pn| {
+                                    if pn.kind == ast::ExprKind::EnumLit and pn.a == ts.type_idx and pn.int_val == vi {
+                                        covered = true;
+                                    }
+                                }
+                            }
+                        }
+                        k = k + 1;
+                    }
+                    if !covered {
+                        add_err(var r, var errs, "non-exhaustive enum match; missing variant: ", vn.as_bytes());
+                    }
+                    vi = vi + 1;
+                }
+            }
+        },
+        Data => {
+            if spec.datas.at(ts.type_idx) |dd| {
+                var ci: i64 = 0;
+                while dd.ctors.at(ci) |ct| {
+                    var covered = false;
+                    k = 0;
+                    while k < arm_len {
+                        if spec.match_arms.at(arm_start + k) |arm| {
+                            if arm.is_ctor_pat and arm.data_idx == ts.type_idx and arm.ctor_idx == ci {
+                                covered = true;
+                            }
+                        }
+                        k = k + 1;
+                    }
+                    if !covered {
+                        add_err(var r, var errs, "non-exhaustive data match; missing constructor: ", ct.name.as_bytes());
+                    }
+                    ci = ci + 1;
+                }
+            }
+        },
+        _ => {
+            add_err(var r, var errs, "non-exhaustive match (wildcard '_' arm required)", "");
+        },
+    }
+}
+
+fn check_expr(
+    var r: mem::Region,
+    spec: ast::Spec,
+    eid: i64,
+    locals: array::Array<ast::VarDecl>,
+    allow_prime: bool,
+    allow_vars: bool,
+    var errs: array::Array<string::String>,
+) -> TypeInfo {
+    if eid < 0 {
+        return bad_type();
+    }
+    if spec.exprs.at(eid) |node| {
+        match node.kind {
+            IntLit => return ok_type(ast::ValType::Int, -1),
+            BoolLit => return ok_type(ast::ValType::Bool, -1),
+            EnumLit => return ok_type(ast::ValType::Enum, node.a),
+            CtorApp => {
+                let didx = node.c;
+                let cidx = node.int_val;
+                if spec.datas.at(didx) |dd| {
+                    if dd.ctors.at(cidx) |ct| {
+                        if ct.fields.len() != node.b {
+                            add_err(var r, var errs, "wrong argument count for constructor: ", ct.name.as_bytes());
+                            return ok_type(ast::ValType::Data, didx);
+                        }
+                        var k: i64 = 0;
+                        while k < node.b {
+                            if spec.expr_lists.get(node.a + k) |aid| {
+                                let at = check_expr(var r, spec, aid, locals, allow_prime, allow_vars, var errs);
+                                if ct.fields.at(k) |fd| {
+                                    if !same_type(at, ok_type(fd.ty, fd.type_idx)) {
+                                        add_err(var r, var errs, "constructor field type mismatch: ", ct.name.as_bytes());
+                                    }
+                                }
+                            }
+                            k = k + 1;
+                        }
+                        return ok_type(ast::ValType::Data, didx);
+                    }
+                }
+                add_err(var r, var errs, "unknown constructor application: ", node.enum_variant.as_bytes());
+                return bad_type();
+            },
+            VarRef => {
+                if lookup_local(locals, node.name.as_bytes()) |lt| {
+                    return lt;
+                }
+                let vi = ast::find_var(spec, node.name.as_bytes());
+                if vi >= 0 {
+                    if !allow_vars {
+                        add_err(var r, var errs, "mutable state var not allowed inside pure def/theorem: ", node.name.as_bytes());
+                        return bad_type();
+                    }
+                    if spec.vars.at(vi) |vd| {
+                        if vd.array_len > 0 {
+                            add_err(var r, var errs, "array variable used without index: ", node.name.as_bytes());
+                            return bad_type();
+                        }
+                        return ok_type(vd.ty, vd.enum_idx);
+                    }
+                }
+                let ci = ast::find_const(spec, node.name.as_bytes());
+                if ci >= 0 {
+                    if spec.consts.at(ci) |cd| {
+                        return ok_type(cd.ty, cd.enum_idx);
+                    }
+                }
+                add_err(var r, var errs, "undefined identifier: ", node.name.as_bytes());
+                return bad_type();
+            },
+            PrimeRef => {
+                if !allow_prime {
+                    add_err(var r, var errs, "primed variable not allowed here: ", node.name.as_bytes());
+                    return bad_type();
+                }
+                let vi = ast::find_var(spec, node.name.as_bytes());
+                if vi < 0 {
+                    add_err(var r, var errs, "undefined primed variable: ", node.name.as_bytes());
+                    return bad_type();
+                }
+                if spec.vars.at(vi) |vd| {
+                    if vd.array_len > 0 {
+                        add_err(var r, var errs, "primed array variable used without index: ", node.name.as_bytes());
+                        return bad_type();
+                    }
+                    return ok_type(vd.ty, vd.enum_idx);
+                }
+                return bad_type();
+            },
+            Index => {
+                if !allow_vars {
+                    add_err(var r, var errs, "mutable state array not allowed inside pure def/theorem: ", node.name.as_bytes());
+                    return bad_type();
+                }
+                let it = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                if it.valid and it.ty != ast::ValType::Int {
+                    add_err(var r, var errs, "array index must be int for ", node.name.as_bytes());
+                }
+                let vi = ast::find_var(spec, node.name.as_bytes());
+                if vi < 0 {
+                    add_err(var r, var errs, "undefined array variable: ", node.name.as_bytes());
+                    return bad_type();
+                }
+                if spec.vars.at(vi) |vd| {
+                    if vd.array_len <= 0 {
+                        add_err(var r, var errs, "indexing non-array variable: ", node.name.as_bytes());
+                        return bad_type();
+                    }
+                    return ok_type(vd.ty, vd.enum_idx);
+                }
+                return bad_type();
+            },
+            PrimeIndex => {
+                if !allow_prime {
+                    add_err(var r, var errs, "primed array index not allowed here: ", node.name.as_bytes());
+                    return bad_type();
+                }
+                let it = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                if it.valid and it.ty != ast::ValType::Int {
+                    add_err(var r, var errs, "array index must be int for ", node.name.as_bytes());
+                }
+                let vi = ast::find_var(spec, node.name.as_bytes());
+                if vi < 0 {
+                    add_err(var r, var errs, "undefined array variable: ", node.name.as_bytes());
+                    return bad_type();
+                }
+                if spec.vars.at(vi) |vd| {
+                    if vd.array_len <= 0 {
+                        add_err(var r, var errs, "indexing non-array variable: ", node.name.as_bytes());
+                        return bad_type();
+                    }
+                    return ok_type(vd.ty, vd.enum_idx);
+                }
+                return bad_type();
+            },
+            Sum => {
+                if !allow_vars {
+                    add_err(var r, var errs, "sum() on mutable state array not allowed inside pure def/theorem: ", node.name.as_bytes());
+                    return bad_type();
+                }
+                if node.int_val != 0 and !allow_prime {
+                    add_err(var r, var errs, "primed sum() not allowed here: ", node.name.as_bytes());
+                }
+                let vi = ast::find_var(spec, node.name.as_bytes());
+                if vi < 0 {
+                    add_err(var r, var errs, "undefined array in sum(): ", node.name.as_bytes());
+                    return bad_type();
+                }
+                if spec.vars.at(vi) |vd| {
+                    if vd.array_len <= 0 or vd.ty != ast::ValType::Int {
+                        add_err(var r, var errs, "sum() requires [N]int array: ", node.name.as_bytes());
+                        return bad_type();
+                    }
+                }
+                return ok_type(ast::ValType::Int, -1);
+            },
+            MapEmpty => {
+                let dt = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                if dt.valid and dt.ty != ast::ValType::Int {
+                    add_err(var r, var errs, "map_empty default value must be int", "");
+                }
+                return ok_type(ast::ValType::MapInt, -1);
+            },
+            MapGet => {
+                let mt = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let kt = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if mt.valid and mt.ty != ast::ValType::MapInt {
+                    add_err(var r, var errs, "map_get first argument must be map", "");
+                }
+                if kt.valid and kt.ty != ast::ValType::Int {
+                    add_err(var r, var errs, "map_get key must be int", "");
+                }
+                return ok_type(ast::ValType::Int, -1);
+            },
+            MapSet => {
+                let mt = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let kt = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                let vt = check_expr(var r, spec, node.c, locals, allow_prime, allow_vars, var errs);
+                if mt.valid and mt.ty != ast::ValType::MapInt {
+                    add_err(var r, var errs, "map_set first argument must be map", "");
+                }
+                if (kt.valid and kt.ty != ast::ValType::Int) or (vt.valid and vt.ty != ast::ValType::Int) {
+                    add_err(var r, var errs, "map_set key and value must be int", "");
+                }
+                return ok_type(ast::ValType::MapInt, -1);
+            },
+            SetEmpty => return ok_type(ast::ValType::SetInt, -1),
+            SetHas => {
+                let st = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let kt = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if st.valid and st.ty != ast::ValType::SetInt {
+                    add_err(var r, var errs, "set_has first argument must be set", "");
+                }
+                if kt.valid and kt.ty != ast::ValType::Int {
+                    add_err(var r, var errs, "set_has element must be int", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
+            SetAdd => {
+                let st = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let kt = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if st.valid and st.ty != ast::ValType::SetInt {
+                    add_err(var r, var errs, "set_add first argument must be set", "");
+                }
+                if kt.valid and kt.ty != ast::ValType::Int {
+                    add_err(var r, var errs, "set_add element must be int", "");
+                }
+                return ok_type(ast::ValType::SetInt, -1);
+            },
+            Call => {
+                let di = ast::find_def(spec, node.name.as_bytes());
+                if di < 0 {
+                    add_err(var r, var errs, "undefined helper def: ", node.name.as_bytes());
+                    return bad_type();
+                }
+                if spec.defs.at(di) |dd| {
+                    if dd.params.len() != node.b {
+                        add_err(var r, var errs, "wrong argument count for def: ", node.name.as_bytes());
+                        return ok_type(dd.ret_ty, dd.ret_enum_idx);
+                    }
+                    var k: i64 = 0;
+                    while k < node.b {
+                        if spec.expr_lists.get(node.a + k) |aid| {
+                            let at = check_expr(var r, spec, aid, locals, allow_prime, allow_vars, var errs);
+                            if dd.params.at(k) |pm| {
+                                if !same_type(at, ok_type(pm.ty, pm.enum_idx)) {
+                                    add_err(var r, var errs, "argument type mismatch in call to ", node.name.as_bytes());
+                                }
+                            }
+                        }
+                        k = k + 1;
+                    }
+                    return ok_type(dd.ret_ty, dd.ret_enum_idx);
+                }
+                return bad_type();
+            },
+            Not => {
+                let t = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                if t.valid and t.ty != ast::ValType::Bool {
+                    add_err(var r, var errs, "operator '!' requires bool", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
+            Neg => {
+                let t = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                if t.valid and t.ty != ast::ValType::Int {
+                    add_err(var r, var errs, "unary '-' requires int", "");
+                }
+                return ok_type(ast::ValType::Int, -1);
+            },
+            Add => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if (ta.valid and ta.ty != ast::ValType::Int) or (tb.valid and tb.ty != ast::ValType::Int) {
+                    add_err(var r, var errs, "arithmetic requires int operands", "");
+                }
+                return ok_type(ast::ValType::Int, -1);
+            },
+            Sub => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if (ta.valid and ta.ty != ast::ValType::Int) or (tb.valid and tb.ty != ast::ValType::Int) {
+                    add_err(var r, var errs, "arithmetic requires int operands", "");
+                }
+                return ok_type(ast::ValType::Int, -1);
+            },
+            Mul => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if (ta.valid and ta.ty != ast::ValType::Int) or (tb.valid and tb.ty != ast::ValType::Int) {
+                    add_err(var r, var errs, "multiplication requires int operands", "");
+                }
+                return ok_type(ast::ValType::Int, -1);
+            },
+            Div => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if (ta.valid and ta.ty != ast::ValType::Int) or (tb.valid and tb.ty != ast::ValType::Int) {
+                    add_err(var r, var errs, "division requires int operands", "");
+                }
+                return ok_type(ast::ValType::Int, -1);
+            },
+            Mod => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if (ta.valid and ta.ty != ast::ValType::Int) or (tb.valid and tb.ty != ast::ValType::Int) {
+                    add_err(var r, var errs, "modulo requires int operands", "");
+                }
+                return ok_type(ast::ValType::Int, -1);
+            },
+            Eq => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if !same_type(ta, tb) {
+                    add_err(var r, var errs, "equality operands have mismatched types", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
+            Ne => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if !same_type(ta, tb) {
+                    add_err(var r, var errs, "inequality operands have mismatched types", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
+            Lt => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if (ta.valid and ta.ty != ast::ValType::Int) or (tb.valid and tb.ty != ast::ValType::Int) {
+                    add_err(var r, var errs, "comparison requires int operands", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
+            Le => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if (ta.valid and ta.ty != ast::ValType::Int) or (tb.valid and tb.ty != ast::ValType::Int) {
+                    add_err(var r, var errs, "comparison requires int operands", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
+            Gt => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if (ta.valid and ta.ty != ast::ValType::Int) or (tb.valid and tb.ty != ast::ValType::Int) {
+                    add_err(var r, var errs, "comparison requires int operands", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
+            Ge => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if (ta.valid and ta.ty != ast::ValType::Int) or (tb.valid and tb.ty != ast::ValType::Int) {
+                    add_err(var r, var errs, "comparison requires int operands", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
+            And => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if (ta.valid and ta.ty != ast::ValType::Bool) or (tb.valid and tb.ty != ast::ValType::Bool) {
+                    add_err(var r, var errs, "'and' requires bool operands", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
+            Or => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if (ta.valid and ta.ty != ast::ValType::Bool) or (tb.valid and tb.ty != ast::ValType::Bool) {
+                    add_err(var r, var errs, "'or' requires bool operands", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
+            Implies => {
+                let ta = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let tb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if (ta.valid and ta.ty != ast::ValType::Bool) or (tb.valid and tb.ty != ast::ValType::Bool) {
+                    add_err(var r, var errs, "'=>' requires bool operands", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
+            Ite => {
+                let tc = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                if tc.valid and tc.ty != ast::ValType::Bool {
+                    add_err(var r, var errs, "if condition must be bool", "");
+                }
+                let tt = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                let te = check_expr(var r, spec, node.c, locals, allow_prime, allow_vars, var errs);
+                if !same_type(tt, te) {
+                    add_err(var r, var errs, "if/else branches have mismatched types", "");
+                }
+                return tt;
+            },
+            Forall => {
+                var sub = clone_locals(var r, locals);
+                let qd = ast::VarDecl { name: string::from_bytes(var r, node.name.as_bytes()), ty: ast::ValType::Int, enum_idx: -1, array_len: 0 };
+                sub.push(var r, move qd);
+                let tb = check_expr(var r, spec, node.c, sub, allow_prime, allow_vars, var errs);
+                if tb.valid and tb.ty != ast::ValType::Bool {
+                    add_err(var r, var errs, "forall body must be bool", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
+            Exists => {
+                var sub = clone_locals(var r, locals);
+                let qd = ast::VarDecl { name: string::from_bytes(var r, node.name.as_bytes()), ty: ast::ValType::Int, enum_idx: -1, array_len: 0 };
+                sub.push(var r, move qd);
+                let tb = check_expr(var r, spec, node.c, sub, allow_prime, allow_vars, var errs);
+                if tb.valid and tb.ty != ast::ValType::Bool {
+                    add_err(var r, var errs, "exists body must be bool", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
+            Match => {
+                let ts = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                if node.c <= 0 {
+                    add_err(var r, var errs, "match expression must have at least one arm", "");
+                    return bad_type();
+                }
+                var ret_t = bad_type();
+                var k: i64 = 0;
+                while k < node.c {
+                    if spec.match_arms.at(node.b + k) |arm| {
+                        var arm_locals = clone_locals(var r, locals);
+                        if arm.is_ctor_pat {
+                            if ts.valid and (ts.ty != ast::ValType::Data or ts.type_idx != arm.data_idx) {
+                                add_err(var r, var errs, "constructor pattern does not match scrutinee data type", "");
+                            }
+                            if spec.datas.at(arm.data_idx) |dd| {
+                                if dd.ctors.at(arm.ctor_idx) |ct| {
+                                    if ct.fields.len() != arm.bind_len {
+                                        add_err(var r, var errs, "constructor pattern binding arity mismatch: ", ct.name.as_bytes());
+                                    } else {
+                                        var bi: i64 = 0;
+                                        while bi < arm.bind_len {
+                                            if spec.name_lists.at(arm.bind_start + bi) |bn| {
+                                                var bj: i64 = 0;
+                                                while bj < bi {
+                                                    if spec.name_lists.at(arm.bind_start + bj) |pb| {
+                                                        if mem::equal_bytes(pb.as_bytes(), bn.as_bytes()) {
+                                                            add_err(var r, var errs, "duplicate binder in constructor pattern: ", bn.as_bytes());
+                                                        }
+                                                    }
+                                                    bj = bj + 1;
+                                                }
+                                                if ct.fields.at(bi) |fd| {
+                                                    let bd = ast::VarDecl {
+                                                        name: string::from_bytes(var r, bn.as_bytes()),
+                                                        ty: fd.ty,
+                                                        enum_idx: fd.type_idx,
+                                                        array_len: 0,
+                                                    };
+                                                    arm_locals.push(var r, move bd);
+                                                }
+                                            }
+                                            bi = bi + 1;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !arm.is_wildcard {
+                            let tp = check_expr(var r, spec, arm.pat_expr, locals, allow_prime, allow_vars, var errs);
+                            if !same_type(ts, tp) {
+                                add_err(var r, var errs, "match pattern type does not match scrutinee", "");
+                            }
+                        }
+                        let tb = check_expr(var r, spec, arm.body_expr, arm_locals, allow_prime, allow_vars, var errs);
+                        if !ret_t.valid {
+                            ret_t = tb;
+                        } else if !same_type(ret_t, tb) {
+                            add_err(var r, var errs, "match arm bodies have mismatched types", "");
+                        }
+                    }
+                    k = k + 1;
+                }
+                check_match_exhaustive(var r, spec, ts, node.b, node.c, var errs);
+                return ret_t;
+            },
+        }
+    }
+    return bad_type();
+}
+
+fn contains_name(list: array::Array<string::String>, name: []u8) -> bool {
+    var i: i64 = 0;
+    while list.at(i) |s| {
+        if mem::equal_bytes(s.as_bytes(), name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn clone_names_without(
+    var r: mem::Region,
+    src: array::Array<string::String>,
+    spec: ast::Spec,
+    bind_start: i64,
+    bind_len: i64,
+) -> array::Array<string::String> {
+    var out = array::new<string::String>(var r);
+    var i: i64 = 0;
+    while src.at(i) |s| {
+        var shadowed = false;
+        var bi: i64 = 0;
+        while bi < bind_len {
+            if spec.name_lists.at(bind_start + bi) |bn| {
+                if mem::equal_bytes(s.as_bytes(), bn.as_bytes()) {
+                    shadowed = true;
+                }
+            }
+            bi = bi + 1;
+        }
+        if !shadowed {
+            let cp = string::from_bytes(var r, s.as_bytes());
+            out.push(var r, move cp);
+        }
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn clone_names_without_one(
+    var r: mem::Region,
+    src: array::Array<string::String>,
+    drop_name: []u8,
+) -> array::Array<string::String> {
+    var out = array::new<string::String>(var r);
+    var i: i64 = 0;
+    while src.at(i) |s| {
+        if !mem::equal_bytes(s.as_bytes(), drop_name) {
+            let cp = string::from_bytes(var r, s.as_bytes());
+            out.push(var r, move cp);
+        }
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn check_calls_decreasing(
+    var r: mem::Region,
+    spec: ast::Spec,
+    eid: i64,
+    fn_name: []u8,
+    dec_idx: i64,
+    target_var: []u8,
+    subterms: array::Array<string::String>,
+) -> bool {
+    if eid < 0 {
+        return true;
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            Call => {
+                if mem::equal_bytes(nd.name.as_bytes(), fn_name) {
+                    if dec_idx < 0 or dec_idx >= nd.b {
+                        return false;
+                    }
+                    var arg_ok = false;
+                    if spec.expr_lists.get(nd.a + dec_idx) |arg_eid| {
+                        if spec.exprs.at(arg_eid) |arg_nd| {
+                            if arg_nd.kind == ast::ExprKind::VarRef {
+                                if contains_name(subterms, arg_nd.name.as_bytes()) {
+                                    arg_ok = true;
+                                }
+                            }
+                        }
+                    }
+                    if !arg_ok {
+                        return false;
+                    }
+                }
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        if !check_calls_decreasing(var r, spec, aid, fn_name, dec_idx, target_var, subterms) {
+                            return false;
+                        }
+                    }
+                    k = k + 1;
+                }
+                return true;
+            },
+            CtorApp => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        if !check_calls_decreasing(var r, spec, aid, fn_name, dec_idx, target_var, subterms) {
+                            return false;
+                        }
+                    }
+                    k = k + 1;
+                }
+                return true;
+            },
+            MapEmpty => return check_calls_decreasing(var r, spec, nd.a, fn_name, dec_idx, target_var, subterms),
+            Forall => {
+                let next_subs = clone_names_without_one(var r, subterms, nd.name.as_bytes());
+                let next_target = if mem::len(target_var) > 0 and mem::equal_bytes(nd.name.as_bytes(), target_var) { "" } else { target_var };
+                return check_calls_decreasing(var r, spec, nd.c, fn_name, dec_idx, next_target, next_subs);
+            },
+            Exists => {
+                let next_subs = clone_names_without_one(var r, subterms, nd.name.as_bytes());
+                let next_target = if mem::len(target_var) > 0 and mem::equal_bytes(nd.name.as_bytes(), target_var) { "" } else { target_var };
+                return check_calls_decreasing(var r, spec, nd.c, fn_name, dec_idx, next_target, next_subs);
+            },
+            Match => {
+                if !check_calls_decreasing(var r, spec, nd.a, fn_name, dec_idx, target_var, subterms) {
+                    return false;
+                }
+                var scrut_is_target = false;
+                var scrut_is_sub = false;
+                if spec.exprs.at(nd.a) |sn| {
+                    if sn.kind == ast::ExprKind::VarRef {
+                        scrut_is_target = mem::len(target_var) > 0 and mem::equal_bytes(sn.name.as_bytes(), target_var);
+                        scrut_is_sub = contains_name(subterms, sn.name.as_bytes());
+                    }
+                }
+                var k: i64 = 0;
+                while k < nd.c {
+                    if spec.match_arms.at(nd.b + k) |arm| {
+                        if !arm.is_wildcard and !arm.is_ctor_pat {
+                            if !check_calls_decreasing(var r, spec, arm.pat_expr, fn_name, dec_idx, target_var, subterms) {
+                                return false;
+                            }
+                        }
+                        var next_subs = if arm.is_ctor_pat {
+                            clone_names_without(var r, subterms, spec, arm.bind_start, arm.bind_len)
+                        } else {
+                            clone_names_without_one(var r, subterms, "")
+                        };
+                        var next_target = target_var;
+                        if arm.is_ctor_pat {
+                            var bi: i64 = 0;
+                            while bi < arm.bind_len {
+                                if spec.name_lists.at(arm.bind_start + bi) |bn| {
+                                    if mem::len(target_var) > 0 and mem::equal_bytes(bn.as_bytes(), target_var) {
+                                        next_target = "";
+                                    }
+                                }
+                                bi = bi + 1;
+                            }
+                            if scrut_is_target or scrut_is_sub {
+                                if spec.datas.at(arm.data_idx) |dd| {
+                                    if dd.ctors.at(arm.ctor_idx) |ct| {
+                                        var rbi: i64 = 0;
+                                        while rbi < arm.bind_len {
+                                            if ct.fields.at(rbi) |fd| {
+                                                if fd.ty == ast::ValType::Data and fd.type_idx == arm.data_idx {
+                                                    if spec.name_lists.at(arm.bind_start + rbi) |bn| {
+                                                        let cp = string::from_bytes(var r, bn.as_bytes());
+                                                        next_subs.push(var r, move cp);
+                                                    }
+                                                }
+                                            }
+                                            rbi = rbi + 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !check_calls_decreasing(var r, spec, arm.body_expr, fn_name, dec_idx, next_target, next_subs) {
+                            return false;
+                        }
+                    }
+                    k = k + 1;
+                }
+                return true;
+            },
+            IntLit => return true,
+            BoolLit => return true,
+            EnumLit => return true,
+            VarRef => return true,
+            PrimeRef => return true,
+            Sum => return true,
+            SetEmpty => return true,
+            _ => {
+                if !check_calls_decreasing(var r, spec, nd.a, fn_name, dec_idx, target_var, subterms) { return false; }
+                if !check_calls_decreasing(var r, spec, nd.b, fn_name, dec_idx, target_var, subterms) { return false; }
+                return check_calls_decreasing(var r, spec, nd.c, fn_name, dec_idx, target_var, subterms);
+            },
+        }
+    }
+    return true;
+}
+
+fn expr_calls_name(spec: ast::Spec, eid: i64, fn_name: []u8) -> bool {
+    if eid < 0 { return false; }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            Call => {
+                if mem::equal_bytes(nd.name.as_bytes(), fn_name) {
+                    return true;
+                }
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        if expr_calls_name(spec, aid, fn_name) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            CtorApp => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        if expr_calls_name(spec, aid, fn_name) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            MapEmpty => return expr_calls_name(spec, nd.a, fn_name),
+            Forall => return expr_calls_name(spec, nd.c, fn_name),
+            Exists => return expr_calls_name(spec, nd.c, fn_name),
+            Match => {
+                if expr_calls_name(spec, nd.a, fn_name) { return true; }
+                var k: i64 = 0;
+                while k < nd.c {
+                    if spec.match_arms.at(nd.b + k) |arm| {
+                        if !arm.is_wildcard and !arm.is_ctor_pat {
+                            if expr_calls_name(spec, arm.pat_expr, fn_name) { return true; }
+                        }
+                        if expr_calls_name(spec, arm.body_expr, fn_name) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            IntLit => return false,
+            BoolLit => return false,
+            EnumLit => return false,
+            VarRef => return false,
+            PrimeRef => return false,
+            Sum => return false,
+            SetEmpty => return false,
+            _ => return expr_calls_name(spec, nd.a, fn_name) or expr_calls_name(spec, nd.b, fn_name) or expr_calls_name(spec, nd.c, fn_name),
+        }
+    }
+    return false;
+}
+
+fn collect_other_def_calls(var r: mem::Region, spec: ast::Spec, eid: i64, self_idx: i64, var out: array::Array<i64>) -> void {
+    if eid < 0 { return; }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            Call => {
+                let callee = ast::find_def(spec, nd.name.as_bytes());
+                if callee >= 0 and callee != self_idx {
+                    out.push(var r, callee);
+                }
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        collect_other_def_calls(var r, spec, aid, self_idx, var out);
+                    }
+                    k = k + 1;
+                }
+            },
+            CtorApp => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        collect_other_def_calls(var r, spec, aid, self_idx, var out);
+                    }
+                    k = k + 1;
+                }
+            },
+            MapEmpty => collect_other_def_calls(var r, spec, nd.a, self_idx, var out),
+            Forall => collect_other_def_calls(var r, spec, nd.c, self_idx, var out),
+            Exists => collect_other_def_calls(var r, spec, nd.c, self_idx, var out),
+            Match => {
+                collect_other_def_calls(var r, spec, nd.a, self_idx, var out);
+                var k: i64 = 0;
+                while k < nd.c {
+                    if spec.match_arms.at(nd.b + k) |arm| {
+                        if !arm.is_wildcard and !arm.is_ctor_pat {
+                            collect_other_def_calls(var r, spec, arm.pat_expr, self_idx, var out);
+                        }
+                        collect_other_def_calls(var r, spec, arm.body_expr, self_idx, var out);
+                    }
+                    k = k + 1;
+                }
+            },
+            IntLit => {},
+            BoolLit => {},
+            EnumLit => {},
+            VarRef => {},
+            PrimeRef => {},
+            Sum => {},
+            SetEmpty => {},
+            _ => {
+                collect_other_def_calls(var r, spec, nd.a, self_idx, var out);
+                collect_other_def_calls(var r, spec, nd.b, self_idx, var out);
+                collect_other_def_calls(var r, spec, nd.c, self_idx, var out);
+            },
+        }
+    }
+}
+
+fn def_cycle_dfs(var r: mem::Region, spec: ast::Spec, u: i64, var color: array::Array<i64>) -> bool {
+    let _ = color.set(u, 1);
+    var nexts = array::new<i64>(var r);
+    if spec.defs.at(u) |dd| {
+        collect_other_def_calls(var r, spec, dd.body_expr, u, var nexts);
+    }
+    var i: i64 = 0;
+    while nexts.get(i) |v| {
+        var vc: i64 = 0;
+        if color.get(v) |cv| { vc = cv; }
+        if vc == 1 {
+            return true;
+        }
+        if vc == 0 {
+            if def_cycle_dfs(var r, spec, v, var color) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    let _ = color.set(u, 2);
+    return false;
+}
+
+/// Finds a structurally decreasing data parameter index for a recursive def, or -1 if none.
+pub fn find_decreasing_param(var r: mem::Region, spec: ast::Spec, dd: ast::DefDecl) -> i64 {
+    var pi: i64 = 0;
+    while dd.params.at(pi) |pm| {
+        if pm.ty == ast::ValType::Data {
+            let empty_subs = array::new<string::String>(var r);
+            if check_calls_decreasing(var r, spec, dd.body_expr, dd.name.as_bytes(), pi, pm.name.as_bytes(), empty_subs) {
+                return pi;
+            }
+        }
+        pi = pi + 1;
+    }
+    return -1;
+}
+
+fn check_stmt_list(
+    var r: mem::Region,
+    spec: ast::Spec,
+    stmt_ids: array::Array<i64>,
+    var locals: array::Array<ast::VarDecl>,
+    var errs: array::Array<string::String>,
+) -> void {
+    var i: i64 = 0;
+    while stmt_ids.get(i) |sid| {
+        check_stmt(var r, spec, sid, var locals, var errs);
+        i = i + 1;
+    }
+}
+
+fn check_stmt_range(
+    var r: mem::Region,
+    spec: ast::Spec,
+    start: i64,
+    len: i64,
+    var locals: array::Array<ast::VarDecl>,
+    var errs: array::Array<string::String>,
+) -> void {
+    var i: i64 = 0;
+    while i < len {
+        if spec.stmt_lists.get(start + i) |sid| {
+            check_stmt(var r, spec, sid, var locals, var errs);
+        }
+        i = i + 1;
+    }
+}
+
+fn check_stmt(
+    var r: mem::Region,
+    spec: ast::Spec,
+    sid: i64,
+    var locals: array::Array<ast::VarDecl>,
+    var errs: array::Array<string::String>,
+) -> void {
+    if spec.stmts.at(sid) |st| {
+        match st.kind {
+            Require => {
+                let t = check_expr(var r, spec, st.expr_id, locals, false, true, var errs);
+                if t.valid and t.ty != ast::ValType::Bool {
+                    add_err(var r, var errs, "require condition must be bool", "");
+                }
+            },
+            LetBind => {
+                let t = check_expr(var r, spec, st.expr_id, locals, false, true, var errs);
+                let ld = ast::VarDecl {
+                    name: string::from_bytes(var r, st.target_var.as_bytes()),
+                    ty: t.ty,
+                    enum_idx: t.type_idx,
+                    array_len: 0,
+                };
+                locals.push(var r, move ld);
+            },
+            Assign => {
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                if vi < 0 {
+                    add_err(var r, var errs, "assignment to undefined state var: ", st.target_var.as_bytes());
+                    return;
+                }
+                let tv = check_expr(var r, spec, st.expr_id, locals, false, true, var errs);
+                if spec.vars.at(vi) |vd| {
+                    if vd.array_len > 0 {
+                        add_err(var r, var errs, "cannot assign scalar to array var: ", st.target_var.as_bytes());
+                    } else if !same_type(tv, ok_type(vd.ty, vd.enum_idx)) {
+                        add_err(var r, var errs, "assignment type mismatch for var: ", st.target_var.as_bytes());
+                    }
+                }
+            },
+            AssignIndex => {
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                if vi < 0 {
+                    add_err(var r, var errs, "indexed assignment to undefined var: ", st.target_var.as_bytes());
+                    return;
+                }
+                let ti = check_expr(var r, spec, st.index_expr, locals, false, true, var errs);
+                if ti.valid and ti.ty != ast::ValType::Int {
+                    add_err(var r, var errs, "array assignment index must be int for ", st.target_var.as_bytes());
+                }
+                let tv = check_expr(var r, spec, st.expr_id, locals, false, true, var errs);
+                if spec.vars.at(vi) |vd| {
+                    if vd.array_len <= 0 {
+                        add_err(var r, var errs, "indexed assignment to non-array var: ", st.target_var.as_bytes());
+                    } else if !same_type(tv, ok_type(vd.ty, vd.enum_idx)) {
+                        add_err(var r, var errs, "array element assignment type mismatch for ", st.target_var.as_bytes());
+                    }
+                }
+            },
+            IfBranch => {
+                let tc = check_expr(var r, spec, st.expr_id, locals, false, true, var errs);
+                if tc.valid and tc.ty != ast::ValType::Bool {
+                    add_err(var r, var errs, "if condition in action must be bool", "");
+                }
+                var then_locals = clone_locals(var r, locals);
+                check_stmt_range(var r, spec, st.then_start, st.then_len, var then_locals, var errs);
+                var else_locals = clone_locals(var r, locals);
+                check_stmt_range(var r, spec, st.else_start, st.else_len, var else_locals, var errs);
+            },
+        }
+    }
+}
+
+/// Typechecks all declarations, expressions, termination of rec defs, theorems, and mutants.
+pub fn check_spec(var r: mem::Region, var spec: ast::Spec) -> CheckResult {
+    var errs = array::new<string::String>(var r);
+    let empty_locals = array::new<ast::VarDecl>(var r);
+
+    if spec.includes.len() > 0 {
+        add_err(var r, var errs, "unexpanded include directive (use loader::load_with_includes): ", "");
+    }
+
+    check_unique_decls(var r, spec, var errs);
+
+    var i: i64 = 0;
+    while i < spec.defs.len() {
+        var dec_idx: i64 = -1;
+        var is_rec = false;
+        if spec.defs.at(i) |dd| {
+            is_rec = dd.is_rec;
+            let bt = check_expr(var r, spec, dd.body_expr, dd.params, false, false, var errs);
+            if !same_type(bt, ok_type(dd.ret_ty, dd.ret_enum_idx)) {
+                add_err(var r, var errs, "def return type mismatch: ", dd.name.as_bytes());
+            }
+            if dd.is_rec {
+                dec_idx = find_decreasing_param(var r, spec, dd);
+                if dec_idx < 0 {
+                    add_err(var r, var errs, "rec def fails structural termination check: ", dd.name.as_bytes());
+                }
+            } else {
+                if expr_calls_name(spec, dd.body_expr, dd.name.as_bytes()) {
+                    add_err(var r, var errs, "non-rec def cannot call itself (use 'rec def'): ", dd.name.as_bytes());
+                }
+            }
+        }
+        if is_rec {
+            if spec.defs.at_mut(i) |var dslot| {
+                dslot.dec_param = dec_idx;
+            }
+        }
+        i = i + 1;
+    }
+
+    var def_colors = array::new<i64>(var r);
+    i = 0;
+    while i < spec.defs.len() {
+        def_colors.push(var r, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < spec.defs.len() {
+        var c: i64 = 0;
+        if def_colors.get(i) |cv| { c = cv; }
+        if c == 0 {
+            if def_cycle_dfs(var r, spec, i, var def_colors) {
+                add_err(var r, var errs, "mutual recursion cycle detected in def call graph", "");
+            }
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.init_exprs.get(i) |eid| {
+        let t = check_expr(var r, spec, eid, empty_locals, false, true, var errs);
+        if t.valid and t.ty != ast::ValType::Bool {
+            add_err(var r, var errs, "init constraint must be bool", "");
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.actions.at(i) |act| {
+        var locals = clone_locals(var r, act.params);
+        check_stmt_list(var r, spec, act.stmt_ids, var locals, var errs);
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.invariants.at(i) |inv| {
+        let t = check_expr(var r, spec, inv.expr_id, empty_locals, true, true, var errs);
+        if t.valid and t.ty != ast::ValType::Bool {
+            add_err(var r, var errs, "invariant must be bool: ", inv.name.as_bytes());
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.reaches.at(i) |rc| {
+        let t = check_expr(var r, spec, rc.expr_id, empty_locals, false, true, var errs);
+        if t.valid and t.ty != ast::ValType::Bool {
+            add_err(var r, var errs, "reach condition must be bool: ", rc.name.as_bytes());
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.liveness.at(i) |lv| {
+        if lv.kind == ast::LivenessKind::AlwaysEventually {
+            let ta = check_expr(var r, spec, lv.cond_a, empty_locals, false, true, var errs);
+            if ta.valid and ta.ty != ast::ValType::Bool {
+                add_err(var r, var errs, "liveness condition must be bool: ", lv.name.as_bytes());
+            }
+        } else if lv.kind == ast::LivenessKind::LeadsTo {
+            let ta = check_expr(var r, spec, lv.cond_a, empty_locals, false, true, var errs);
+            let tb = check_expr(var r, spec, lv.cond_b, empty_locals, false, true, var errs);
+            if (ta.valid and ta.ty != ast::ValType::Bool) or (tb.valid and tb.ty != ast::ValType::Bool) {
+                add_err(var r, var errs, "leads-to conditions must be bool: ", lv.name.as_bytes());
+            }
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.theorems.at(i) |th| {
+        var ri: i64 = 0;
+        while th.requires.get(ri) |re| {
+            let rt = check_expr(var r, spec, re, th.params, false, false, var errs);
+            if rt.valid and rt.ty != ast::ValType::Bool {
+                add_err(var r, var errs, "theorem requires must be bool: ", th.name.as_bytes());
+            }
+            ri = ri + 1;
+        }
+        let et = check_expr(var r, spec, th.ensures, th.params, false, false, var errs);
+        if et.valid and et.ty != ast::ValType::Bool {
+            add_err(var r, var errs, "theorem ensures must be bool: ", th.name.as_bytes());
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.prove_invariants.at(i) |iname| {
+        if ast::find_invariant(spec, iname.as_bytes()) < 0 {
+            add_err(var r, var errs, "prove target is not a declared invariant: ", iname.as_bytes());
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    while spec.mutants.at(i) |mt| {
+        var found_act = false;
+        var ai: i64 = 0;
+        while spec.actions.at(ai) |act| {
+            if mem::equal_bytes(act.name.as_bytes(), mt.override_action.name.as_bytes()) {
+                found_act = true;
+            }
+            ai = ai + 1;
+        }
+        if !found_act {
+            add_err(var r, var errs, "mutant overrides unknown action: ", mt.override_action.name.as_bytes());
+        }
+        var locals = clone_locals(var r, mt.override_action.params);
+        check_stmt_list(var r, spec, mt.override_action.stmt_ids, var locals, var errs);
+        if ast::find_invariant(spec, mt.expect_fail.as_bytes()) < 0 and ast::find_liveness(spec, mt.expect_fail.as_bytes()) < 0 {
+            add_err(var r, var errs, "mutant expect_fail references unknown property: ", mt.expect_fail.as_bytes());
+        }
+        i = i + 1;
+    }
+
+    return CheckResult {
+        ok: errs.len() == 0,
+        errors: move errs,
+    };
+}

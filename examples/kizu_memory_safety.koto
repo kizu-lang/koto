@@ -1,0 +1,200 @@
+spec KizuMemorySafety
+
+enum Op {
+    View,
+    UseView,
+    Mutate,
+    Deinit,
+    Move,
+    Defer,
+    ErrDefer,
+    ReturnEarly,
+    IfBranchDeinit,
+    IfBranchDefer,
+    IfBranchReturn,
+    RegionEscape
+}
+
+data Prog {
+    Empty,
+    Snoc(prev: Prog, op: Op)
+}
+
+rec def prog_len(p: Prog) -> int {
+    match p {
+        Prog::Empty => 0,
+        Prog::Snoc(prev, op) => 1 + prog_len(prev)
+    }
+}
+
+rec def has_defer(p: Prog) -> bool {
+    match p {
+        Prog::Empty => false,
+        Prog::Snoc(prev, op) => match op {
+            Op::Defer => true,
+            _ => has_defer(prev)
+        }
+    }
+}
+
+rec def has_errdefer(p: Prog) -> bool {
+    match p {
+        Prog::Empty => false,
+        Prog::Snoc(prev, op) => match op {
+            Op::ErrDefer => true,
+            _ => has_errdefer(prev)
+        }
+    }
+}
+
+rec def is_consumed(p: Prog) -> bool {
+    match p {
+        Prog::Empty => false,
+        Prog::Snoc(prev, op) => match op {
+            Op::Deinit => true,
+            Op::Move => true,
+            _ => is_consumed(prev)
+        }
+    }
+}
+
+rec def has_diverged(p: Prog) -> bool {
+    match p {
+        Prog::Empty => false,
+        Prog::Snoc(prev, op) => match op {
+            Op::ReturnEarly => true,
+            _ => has_diverged(prev)
+        }
+    }
+}
+
+rec def is_view_live(p: Prog) -> bool {
+    match p {
+        Prog::Empty => false,
+        Prog::Snoc(prev, op) => match op {
+            Op::View => true,
+            _ => is_view_live(prev)
+        }
+    }
+}
+
+rec def has_cleanup(p: Prog) -> bool {
+    has_defer(p) or has_errdefer(p)
+}
+
+rec def checker_accepts_step(p: Prog) -> bool {
+    match p {
+        Prog::Empty => true,
+        Prog::Snoc(prev, op) =>
+            checker_accepts_step(prev) and (
+                if has_diverged(prev) then true
+                else match op {
+                    Op::View => !is_consumed(prev),
+                    Op::UseView => is_view_live(prev) and !is_consumed(prev),
+                    Op::Mutate => !is_consumed(prev) and !is_view_live(prev) and has_cleanup(prev),
+                    Op::Deinit => !is_consumed(prev) and !is_view_live(prev) and !has_defer(prev),
+                    Op::Move => !is_consumed(prev) and !is_view_live(prev) and !has_defer(prev),
+                    Op::Defer => !is_consumed(prev) and !has_defer(prev) and !has_errdefer(prev),
+                    Op::ErrDefer => !is_consumed(prev) and !has_defer(prev) and !has_errdefer(prev),
+                    Op::ReturnEarly => is_consumed(prev) or has_defer(prev),
+                    Op::IfBranchDeinit => false,
+                    Op::IfBranchDefer => false,
+                    Op::IfBranchReturn => !is_consumed(prev) and !is_view_live(prev) and !has_defer(prev),
+                    Op::RegionEscape => false
+                }
+            )
+    }
+}
+
+rec def runtime_memory_safe(p: Prog) -> bool {
+    match p {
+        Prog::Empty => true,
+        Prog::Snoc(prev, op) =>
+            runtime_memory_safe(prev) and (
+                if has_diverged(prev) then true
+                else match op {
+                    Op::View => !is_consumed(prev),
+                    Op::UseView => is_view_live(prev) and !is_consumed(prev),
+                    Op::Mutate => !is_consumed(prev) and !is_view_live(prev) and has_cleanup(prev),
+                    Op::Deinit => !is_consumed(prev) and !is_view_live(prev) and !has_defer(prev),
+                    Op::Move => !is_consumed(prev) and !is_view_live(prev) and !has_defer(prev),
+                    Op::Defer => !is_consumed(prev) and !has_defer(prev) and !has_errdefer(prev),
+                    Op::ErrDefer => !is_consumed(prev) and !has_defer(prev) and !has_errdefer(prev),
+                    Op::ReturnEarly => is_consumed(prev) or has_defer(prev),
+                    Op::IfBranchDeinit => false,
+                    Op::IfBranchDefer => false,
+                    Op::IfBranchReturn => !is_consumed(prev) and !is_view_live(prev) and !has_defer(prev),
+                    Op::RegionEscape => false
+                }
+            )
+    }
+}
+
+def checker_accepts_full(p: Prog) -> bool {
+    checker_accepts_step(p) and (has_diverged(p) or is_consumed(p) or has_defer(p))
+}
+
+var prog: Prog
+var done: bool
+
+init {
+    prog == Prog::Empty
+    done == false
+}
+
+action emit_op(op: Op) {
+    require !done and prog_len(prog) < 4
+    prog' = Prog::Snoc(prog, op)
+}
+
+action finish {
+    require !done
+    done' = true
+}
+
+invariant memory_safety_soundness {
+    done => (checker_accepts_full(prog) => runtime_memory_safe(prog))
+}
+
+reach accepted_errdefer_mutate {
+    done and checker_accepts_full(prog) and has_errdefer(prog)
+}
+
+reach accepted_if_early_return {
+    done and checker_accepts_full(prog) and !has_defer(prog)
+}
+
+reach rejected_region_escape {
+    done and !checker_accepts_full(prog)
+}
+
+explore {
+    max_states = 4000
+}
+
+theorem memory_safety_unbounded(p: Prog)
+    requires checker_accepts_step(p)
+    ensures runtime_memory_safe(p)
+{
+    induction p {
+        Empty => simp; rfl
+        Snoc(prev, op) => {
+            have h_prev: checker_accepts_step(prev) { simp; omega }
+            have h_ih: runtime_memory_safe(prev) { rw ih; rfl }
+            cases op {
+                View => simp; omega
+                UseView => simp; omega
+                Mutate => simp; omega
+                Deinit => simp; omega
+                Move => simp; omega
+                Defer => simp; omega
+                ErrDefer => simp; omega
+                ReturnEarly => simp; omega
+                IfBranchDeinit => simp; omega
+                IfBranchDefer => simp; omega
+                IfBranchReturn => simp; omega
+                RegionEscape => simp; omega
+            }
+        }
+    }
+}

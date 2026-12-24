@@ -1,0 +1,55 @@
+numeric TranscendentalBounds
+
+def sin_minimax_f32(x: Real) -> Real {
+    let rx = round_f32(x) in
+    let x2 = f32_mul(rx, rx) in
+    let x3 = f32_mul(rx, x2) in
+    let c7 = round_f32(-0.000184935) in
+    let c5 = round_f32(0.0083124078) in
+    let c3 = round_f32(-0.1666568402) in
+    let t1 = f32_add(c5, f32_mul(x2, c7)) in
+    let t2 = f32_add(c3, f32_mul(x2, t1)) in
+    f32_add(rx, f32_mul(x3, t2))
+}
+
+theorem exp_ge_linear_exact(x in [-2, 2])
+    ensures exp(x) >= 1 + x
+{
+    interval(max_boxes = 64, max_depth = 6)
+}
+
+theorem sin_le_x_exact(x in [0, 3])
+    ensures sin(x) <= x
+{
+    interval(max_boxes = 64, max_depth = 6)
+}
+
+theorem ln_one_plus_le_x_exact(x in [0, 3])
+    ensures ln(1 + x) <= x
+{
+    interval(max_boxes = 64, max_depth = 6)
+}
+
+theorem atan_le_x_exact(x in [0, 4])
+    ensures atan(x) <= x
+{
+    interval(max_boxes = 64, max_depth = 6)
+}
+
+theorem pythagorean_trig(x in [-4, 4])
+    ensures sin(x)^2 + cos(x)^2 >= 1 - 1 / 1000000 and sin(x)^2 + cos(x)^2 <= 1 + 1 / 1000000
+{
+    interval(max_boxes = 4096, max_depth = 14)
+}
+
+theorem constants_pi_and_e(x in [0, 0])
+    ensures pi >= 3.1415926 and pi <= 3.1415927 and e >= 2.7182818 and e <= 2.7182819
+{
+    interval(max_boxes = 16, max_depth = 4)
+}
+
+theorem f32_sin_poly_error(x in [0, 1.57])
+    ensures abs(sin_minimax_f32(x) - sin(x)) <= 2 / 1000000
+{
+    interval(max_boxes = 2048, max_depth = 14)
+}

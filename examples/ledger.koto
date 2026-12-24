@@ -1,0 +1,107 @@
+spec Ledger
+
+enum Outcome { Applied, Duplicate, Invalid, Insufficient }
+
+const opening: int
+
+var balances: [4]int
+var applied: [4]bool
+var last_outcome: Outcome
+
+init {
+    opening >= 0
+    forall i in 0..3: balances[i] == opening
+    forall i in 0..3: applied[i] == false
+    last_outcome == Outcome::Applied
+}
+
+action post(id: int, src: int, dst: int, amt: int) {
+    require id >= 0 and id <= 3
+    require src >= 0 and src <= 3
+    require dst >= 0 and dst <= 3
+    if applied[id] {
+        last_outcome' = Outcome::Duplicate
+    } else {
+        if amt <= 0 or src == dst {
+            last_outcome' = Outcome::Invalid
+        } else {
+            if balances[src] < amt {
+                last_outcome' = Outcome::Insufficient
+            } else {
+                balances'[src] = balances[src] - amt
+                balances'[dst] = balances[dst] + amt
+                applied'[id] = true
+                last_outcome' = Outcome::Applied
+            }
+        }
+    }
+}
+
+invariant non_negative { forall i in 0..3: balances[i] >= 0 }
+invariant conservation { sum(balances) == 4 * opening }
+invariant applied_monotone { forall i in 0..3: applied[i] => applied'[i] }
+
+reach transfer_applied { exists i in 0..3: applied[i] }
+reach duplicate_rejected { last_outcome == Outcome::Duplicate }
+reach insufficient_rejected { last_outcome == Outcome::Insufficient }
+
+explore {
+    opening = 1
+    id in 0..1
+    src in 0..3
+    dst in 0..3
+    amt in 0..2
+    max_states = 4000
+}
+
+prove inductive {
+    non_negative
+    conservation
+    applied_monotone
+}
+
+mutant drop_insufficient_check {
+    override action post(id: int, src: int, dst: int, amt: int) {
+        require id >= 0 and id <= 3
+        require src >= 0 and src <= 3
+        require dst >= 0 and dst <= 3
+        if applied[id] {
+            last_outcome' = Outcome::Duplicate
+        } else {
+            if amt <= 0 or src == dst {
+                last_outcome' = Outcome::Invalid
+            } else {
+                balances'[src] = balances[src] - amt
+                balances'[dst] = balances[dst] + amt
+                applied'[id] = true
+                last_outcome' = Outcome::Applied
+            }
+        }
+    }
+    expect_fail non_negative
+}
+
+mutant credit_extra_unit {
+    override action post(id: int, src: int, dst: int, amt: int) {
+        require id >= 0 and id <= 3
+        require src >= 0 and src <= 3
+        require dst >= 0 and dst <= 3
+        if applied[id] {
+            last_outcome' = Outcome::Duplicate
+        } else {
+            if amt <= 0 or src == dst {
+                last_outcome' = Outcome::Invalid
+            } else {
+                if balances[src] < amt {
+                    last_outcome' = Outcome::Insufficient
+                } else {
+                    balances'[src] = balances[src] - amt
+                    balances'[dst] = balances[dst] + amt + 1
+                    applied'[id] = true
+                    last_outcome' = Outcome::Applied
+                }
+            }
+        }
+    }
+    expect_fail conservation
+}

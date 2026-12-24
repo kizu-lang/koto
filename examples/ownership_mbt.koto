@@ -1,0 +1,122 @@
+spec OwnershipMbt
+
+enum Op { View, UseView, Mutate, Deinit, Defer }
+
+data StmtList {
+    Empty,
+    Snoc(prev: StmtList, op: Op)
+}
+
+rec def prog_len(xs: StmtList) -> int {
+    match xs {
+        StmtList::Empty => 0,
+        StmtList::Snoc(prev, op) => 1 + prog_len(prev)
+    }
+}
+
+rec def has_defer(xs: StmtList) -> bool {
+    match xs {
+        StmtList::Empty => false,
+        StmtList::Snoc(prev, op) => if op == Op::Defer then true else has_defer(prev)
+    }
+}
+
+rec def has_deinit(xs: StmtList) -> bool {
+    match xs {
+        StmtList::Empty => false,
+        StmtList::Snoc(prev, op) => if op == Op::Deinit then true else has_deinit(prev)
+    }
+}
+
+rec def is_view_live(xs: StmtList) -> bool {
+    match xs {
+        StmtList::Empty => false,
+        StmtList::Snoc(prev, op) => match op {
+            Op::View => true,
+            Op::UseView => false,
+            _ => is_view_live(prev)
+        }
+    }
+}
+
+rec def checker_accepts(xs: StmtList) -> bool {
+    match xs {
+        StmtList::Empty => true,
+        StmtList::Snoc(prev, op) =>
+            checker_accepts(prev) and match op {
+                Op::View => !has_deinit(prev),
+                Op::UseView => is_view_live(prev) and !has_deinit(prev),
+                Op::Mutate => !has_deinit(prev) and !is_view_live(prev),
+                Op::Deinit => !has_deinit(prev) and !is_view_live(prev) and !has_defer(prev),
+                Op::Defer => !has_deinit(prev) and !has_defer(prev)
+            }
+    }
+}
+
+rec def runtime_fault_free(xs: StmtList) -> bool {
+    match xs {
+        StmtList::Empty => true,
+        StmtList::Snoc(prev, op) =>
+            runtime_fault_free(prev) and match op {
+                Op::View => !has_deinit(prev),
+                Op::UseView => !has_deinit(prev),
+                Op::Mutate => !has_deinit(prev) and !is_view_live(prev),
+                Op::Deinit => !has_deinit(prev) and !is_view_live(prev) and !has_defer(prev),
+                Op::Defer => !has_deinit(prev) and !has_defer(prev)
+            }
+    }
+}
+
+var prog: StmtList
+var done: bool
+
+init {
+    prog == StmtList::Empty
+    done == false
+}
+
+action emit_op(op: Op) {
+    require !done and prog_len(prog) < 4
+    prog' = StmtList::Snoc(prog, op)
+}
+
+action finish {
+    require !done
+    done' = true
+}
+
+invariant ownership_soundness {
+    checker_accepts(prog) => runtime_fault_free(prog)
+}
+
+reach accepted_with_defer {
+    done and checker_accepts(prog) and has_defer(prog)
+}
+
+reach rejected_use_after_deinit {
+    !checker_accepts(prog) and has_deinit(prog)
+}
+
+explore {
+    max_states = 4000
+}
+
+theorem ownership_sound_unbounded(xs: StmtList)
+    requires checker_accepts(xs) == true
+    ensures runtime_fault_free(xs) == true
+{
+    induction xs {
+        Empty => simp; rfl
+        Snoc(prev, op) => {
+            simp;
+            have hp: runtime_fault_free(prev) == true { rw ih; auto }
+            cases op {
+                View => simp; auto
+                UseView => simp; auto
+                Mutate => simp; auto
+                Deinit => simp; auto
+                Defer => simp; auto
+            }
+        }
+    }
+}

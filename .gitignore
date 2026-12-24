@@ -1,0 +1,7 @@
+koto
+koto.kizu-build.json
+kspec
+target/
+__pycache__/
+*.pyc
+examples/*_report.html

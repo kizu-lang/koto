@@ -1,0 +1,1496 @@
+import koto::ast;
+import std::array;
+import std::fmt;
+import std::mem;
+import std::string;
+
+/// Diagnostic message paired with the parsed Spec.
+pub struct ParseResult {
+    pub ok: bool,
+    pub spec: ast::Spec,
+    pub error_msg: string::String,
+}
+
+enum TokKind {
+    Ident,
+    Int,
+    StrLit,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Colon,
+    ColonColon,
+    Comma,
+    Semi,
+    DotDot,
+    Prime,
+    Assign,
+    EqEq,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Bang,
+    Arrow,
+    ThinArrow,
+    LeftArrow,
+    LeadsArrow,
+    Eof,
+}
+
+struct Token {
+    kind: TokKind,
+    start: i64,
+    end: i64,
+    line: i64,
+    col: i64,
+    int_val: i64,
+}
+
+struct Parser {
+    src: []u8,
+    tokens: array::Array<Token>,
+    pos: i64,
+    failed: bool,
+    err: string::String,
+}
+
+fn is_alpha(ch: u8) -> bool {
+    return (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95;
+}
+
+fn is_digit(ch: u8) -> bool {
+    return ch >= 48 and ch <= 57;
+}
+
+fn is_alnum(ch: u8) -> bool {
+    return is_alpha(ch) or is_digit(ch);
+}
+
+fn tokenize(var r: mem::Region, src: []u8, var tokens: array::Array<Token>, var err: string::String) -> bool {
+    var i: i64 = 0;
+    var line: i64 = 1;
+    var col: i64 = 1;
+    let n = mem::len(src);
+    while i < n {
+        let ch = src[i];
+        if ch == 32 or ch == 9 or ch == 13 {
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 10 {
+            i = i + 1;
+            line = line + 1;
+            col = 1;
+        } else if ch == 47 and i + 1 < n and src[i + 1] == 47 {
+            i = i + 2;
+            col = col + 2;
+            while i < n and src[i] != 10 {
+                i = i + 1;
+                col = col + 1;
+            }
+        } else if ch == 34 {
+            let start_col = col;
+            i = i + 1;
+            col = col + 1;
+            let content_start = i;
+            while i < n and src[i] != 34 and src[i] != 10 {
+                i = i + 1;
+                col = col + 1;
+            }
+            if i >= n or src[i] != 34 {
+                err.append_bytes(var r, "unterminated string literal at line ");
+                fmt::append_i64(var r, var err, line);
+                return false;
+            }
+            tokens.push(var r, Token {
+                kind: TokKind::StrLit,
+                start: content_start,
+                end: i,
+                line: line,
+                col: start_col,
+                int_val: 0,
+            });
+            i = i + 1;
+            col = col + 1;
+        } else if is_alpha(ch) {
+            let start = i;
+            let start_col = col;
+            while i < n and is_alnum(src[i]) {
+                i = i + 1;
+                col = col + 1;
+            }
+            tokens.push(var r, Token {
+                kind: TokKind::Ident,
+                start: start,
+                end: i,
+                line: line,
+                col: start_col,
+                int_val: 0,
+            });
+        } else if is_digit(ch) {
+            let start = i;
+            let start_col = col;
+            var val: i64 = 0;
+            while i < n and is_digit(src[i]) {
+                val = val * 10 + cast<i64>(src[i] - 48);
+                i = i + 1;
+                col = col + 1;
+            }
+            tokens.push(var r, Token {
+                kind: TokKind::Int,
+                start: start,
+                end: i,
+                line: line,
+                col: start_col,
+                int_val: val,
+            });
+        } else if ch == 58 and i + 1 < n and src[i + 1] == 58 {
+            tokens.push(var r, Token { kind: TokKind::ColonColon, start: i, end: i + 2, line: line, col: col, int_val: 0 });
+            i = i + 2;
+            col = col + 2;
+        } else if ch == 46 and i + 1 < n and src[i + 1] == 46 {
+            tokens.push(var r, Token { kind: TokKind::DotDot, start: i, end: i + 2, line: line, col: col, int_val: 0 });
+            i = i + 2;
+            col = col + 2;
+        } else if ch == 61 and i + 1 < n and src[i + 1] == 61 {
+            tokens.push(var r, Token { kind: TokKind::EqEq, start: i, end: i + 2, line: line, col: col, int_val: 0 });
+            i = i + 2;
+            col = col + 2;
+        } else if ch == 61 and i + 1 < n and src[i + 1] == 62 {
+            tokens.push(var r, Token { kind: TokKind::Arrow, start: i, end: i + 2, line: line, col: col, int_val: 0 });
+            i = i + 2;
+            col = col + 2;
+        } else if ch == 45 and i + 1 < n and src[i + 1] == 62 {
+            tokens.push(var r, Token { kind: TokKind::ThinArrow, start: i, end: i + 2, line: line, col: col, int_val: 0 });
+            i = i + 2;
+            col = col + 2;
+        } else if ch == 60 and i + 1 < n and src[i + 1] == 45 {
+            tokens.push(var r, Token { kind: TokKind::LeftArrow, start: i, end: i + 2, line: line, col: col, int_val: 0 });
+            i = i + 2;
+            col = col + 2;
+        } else if ch == 126 and i + 1 < n and src[i + 1] == 62 {
+            tokens.push(var r, Token { kind: TokKind::LeadsArrow, start: i, end: i + 2, line: line, col: col, int_val: 0 });
+            i = i + 2;
+            col = col + 2;
+        } else if ch == 33 and i + 1 < n and src[i + 1] == 61 {
+            tokens.push(var r, Token { kind: TokKind::BangEq, start: i, end: i + 2, line: line, col: col, int_val: 0 });
+            i = i + 2;
+            col = col + 2;
+        } else if ch == 60 and i + 1 < n and src[i + 1] == 61 {
+            tokens.push(var r, Token { kind: TokKind::Le, start: i, end: i + 2, line: line, col: col, int_val: 0 });
+            i = i + 2;
+            col = col + 2;
+        } else if ch == 62 and i + 1 < n and src[i + 1] == 61 {
+            tokens.push(var r, Token { kind: TokKind::Ge, start: i, end: i + 2, line: line, col: col, int_val: 0 });
+            i = i + 2;
+            col = col + 2;
+        } else if ch == 123 {
+            tokens.push(var r, Token { kind: TokKind::LBrace, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 125 {
+            tokens.push(var r, Token { kind: TokKind::RBrace, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 40 {
+            tokens.push(var r, Token { kind: TokKind::LParen, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 41 {
+            tokens.push(var r, Token { kind: TokKind::RParen, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 91 {
+            tokens.push(var r, Token { kind: TokKind::LBracket, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 93 {
+            tokens.push(var r, Token { kind: TokKind::RBracket, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 58 {
+            tokens.push(var r, Token { kind: TokKind::Colon, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 44 {
+            tokens.push(var r, Token { kind: TokKind::Comma, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 59 {
+            tokens.push(var r, Token { kind: TokKind::Semi, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 39 {
+            tokens.push(var r, Token { kind: TokKind::Prime, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 61 {
+            tokens.push(var r, Token { kind: TokKind::Assign, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 60 {
+            tokens.push(var r, Token { kind: TokKind::Lt, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 62 {
+            tokens.push(var r, Token { kind: TokKind::Gt, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 43 {
+            tokens.push(var r, Token { kind: TokKind::Plus, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 45 {
+            tokens.push(var r, Token { kind: TokKind::Minus, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 42 {
+            tokens.push(var r, Token { kind: TokKind::Star, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 47 {
+            tokens.push(var r, Token { kind: TokKind::Slash, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 37 {
+            tokens.push(var r, Token { kind: TokKind::Percent, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else if ch == 33 {
+            tokens.push(var r, Token { kind: TokKind::Bang, start: i, end: i + 1, line: line, col: col, int_val: 0 });
+            i = i + 1;
+            col = col + 1;
+        } else {
+            err.append_bytes(var r, "unexpected character at line ");
+            fmt::append_i64(var r, var err, line);
+            err.append_bytes(var r, ", col ");
+            fmt::append_i64(var r, var err, col);
+            return false;
+        }
+    }
+    tokens.push(var r, Token { kind: TokKind::Eof, start: n, end: n, line: line, col: col, int_val: 0 });
+    return true;
+}
+
+fn peek(p: Parser) -> Token {
+    if p.tokens.get(p.pos) |tok| {
+        return tok;
+    }
+    return Token { kind: TokKind::Eof, start: 0, end: 0, line: 0, col: 0, int_val: 0 };
+}
+
+fn peek_at(p: Parser, offset: i64) -> Token {
+    if p.tokens.get(p.pos + offset) |tok| {
+        return tok;
+    }
+    return Token { kind: TokKind::Eof, start: 0, end: 0, line: 0, col: 0, int_val: 0 };
+}
+
+fn tok_text(src: []u8, tok: Token) -> []u8 {
+    if mem::slice(src, tok.start, tok.end) |s| {
+        return s;
+    }
+    return "";
+}
+
+fn fail(var r: mem::Region, var p: Parser, msg: []u8) -> void {
+    if p.failed {
+        return;
+    }
+    p.failed = true;
+    let tok = peek(p);
+    p.err.append_bytes(var r, "line ");
+    fmt::append_i64(var r, var p.err, tok.line);
+    p.err.append_bytes(var r, ":");
+    fmt::append_i64(var r, var p.err, tok.col);
+    p.err.append_bytes(var r, ": ");
+    p.err.append_bytes(var r, msg);
+}
+
+fn is_kw(p: Parser, kw: []u8) -> bool {
+    let tok = peek(p);
+    if tok.kind != TokKind::Ident {
+        return false;
+    }
+    return mem::equal_bytes(tok_text(p.src, tok), kw);
+}
+
+fn eat_kw(var p: Parser, kw: []u8) -> bool {
+    if is_kw(p, kw) {
+        p.pos = p.pos + 1;
+        return true;
+    }
+    return false;
+}
+
+fn expect_kind(var r: mem::Region, var p: Parser, kind: TokKind, msg: []u8) -> Token {
+    let tok = peek(p);
+    if tok.kind == kind {
+        p.pos = p.pos + 1;
+        return tok;
+    }
+    fail(var r, var p, msg);
+    return tok;
+}
+
+fn expect_ident(var r: mem::Region, var p: Parser, msg: []u8) -> string::String {
+    let tok = expect_kind(var r, var p, TokKind::Ident, msg);
+    return string::from_bytes(var r, tok_text(p.src, tok));
+}
+
+fn parse_type(
+    var r: mem::Region,
+    var p: Parser,
+    spec: ast::Spec,
+    var out_type_idx: i64,
+    var out_arr_len: i64,
+) -> ast::ValType {
+    out_arr_len = 0;
+    if peek(p).kind == TokKind::LBracket {
+        p.pos = p.pos + 1;
+        let len_tok = expect_kind(var r, var p, TokKind::Int, "expected array length");
+        if len_tok.int_val <= 0 or len_tok.int_val > 64 {
+            fail(var r, var p, "array length must be in 1..64");
+        }
+        out_arr_len = len_tok.int_val;
+        expect_kind(var r, var p, TokKind::RBracket, "expected ']'");
+    }
+    let name = expect_ident(var r, var p, "expected type name");
+    if p.failed {
+        out_type_idx = -1;
+        return ast::ValType::Int;
+    }
+    let nb = name.as_bytes();
+    if mem::equal_bytes(nb, "int") {
+        out_type_idx = -1;
+        return ast::ValType::Int;
+    }
+    if mem::equal_bytes(nb, "bool") {
+        out_type_idx = -1;
+        return ast::ValType::Bool;
+    }
+    if mem::equal_bytes(nb, "map") {
+        if peek(p).kind == TokKind::Lt {
+            p.pos = p.pos + 1;
+            let _ = expect_ident(var r, var p, "expected map key type");
+            expect_kind(var r, var p, TokKind::Comma, "expected ',' in map<int, int>");
+            let _ = expect_ident(var r, var p, "expected map value type");
+            expect_kind(var r, var p, TokKind::Gt, "expected '>' after map type");
+        }
+        out_type_idx = -1;
+        return ast::ValType::MapInt;
+    }
+    if mem::equal_bytes(nb, "set") {
+        if peek(p).kind == TokKind::Lt {
+            p.pos = p.pos + 1;
+            let _ = expect_ident(var r, var p, "expected set element type");
+            expect_kind(var r, var p, TokKind::Gt, "expected '>' after set type");
+        }
+        out_type_idx = -1;
+        return ast::ValType::SetInt;
+    }
+    let eidx = ast::find_enum(spec, nb);
+    if eidx >= 0 {
+        out_type_idx = eidx;
+        return ast::ValType::Enum;
+    }
+    let didx = ast::find_data(spec, nb);
+    if didx >= 0 {
+        out_type_idx = didx;
+        return ast::ValType::Data;
+    }
+    fail(var r, var p, "unknown type name");
+    out_type_idx = -1;
+    return ast::ValType::Int;
+}
+
+fn push_expr_raw(
+    var r: mem::Region,
+    var spec: ast::Spec,
+    kind: ast::ExprKind,
+    int_val: i64,
+    a: i64,
+    b: i64,
+    c: i64,
+    name: []u8,
+    enum_variant: []u8,
+) -> i64 {
+    let node = ast::ExprNode {
+        kind: kind,
+        int_val: int_val,
+        a: a,
+        b: b,
+        c: c,
+        name: string::from_bytes(var r, name),
+        enum_variant: string::from_bytes(var r, enum_variant),
+    };
+    let id = spec.exprs.len();
+    spec.exprs.push(var r, move node);
+    return id;
+}
+
+fn parse_signed_int(var r: mem::Region, var p: Parser) -> i64 {
+    var sign: i64 = 1;
+    if peek(p).kind == TokKind::Minus {
+        sign = -1;
+        p.pos = p.pos + 1;
+    }
+    let tok = expect_kind(var r, var p, TokKind::Int, "expected integer literal");
+    return sign * tok.int_val;
+}
+
+fn parse_expr(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    if eat_kw(var p, "forall") {
+        let qvar = expect_ident(var r, var p, "expected quantifier variable");
+        if !eat_kw(var p, "in") {
+            fail(var r, var p, "expected 'in' after quantifier variable");
+            return -1;
+        }
+        let lo = parse_signed_int(var r, var p);
+        expect_kind(var r, var p, TokKind::DotDot, "expected '..'");
+        let hi = parse_signed_int(var r, var p);
+        expect_kind(var r, var p, TokKind::Colon, "expected ':' after range");
+        let body = parse_expr(var r, var p, var spec);
+        return push_expr_raw(var r, var spec, ast::ExprKind::Forall, 0, lo, hi, body, qvar.as_bytes(), "");
+    }
+    if eat_kw(var p, "exists") {
+        let qvar = expect_ident(var r, var p, "expected quantifier variable");
+        if !eat_kw(var p, "in") {
+            fail(var r, var p, "expected 'in' after quantifier variable");
+            return -1;
+        }
+        let lo = parse_signed_int(var r, var p);
+        expect_kind(var r, var p, TokKind::DotDot, "expected '..'");
+        let hi = parse_signed_int(var r, var p);
+        expect_kind(var r, var p, TokKind::Colon, "expected ':' after range");
+        let body = parse_expr(var r, var p, var spec);
+        return push_expr_raw(var r, var spec, ast::ExprKind::Exists, 0, lo, hi, body, qvar.as_bytes(), "");
+    }
+    return parse_implies(var r, var p, var spec);
+}
+
+fn parse_implies(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    let lhs = parse_or(var r, var p, var spec);
+    if peek(p).kind == TokKind::Arrow {
+        p.pos = p.pos + 1;
+        let rhs = parse_implies(var r, var p, var spec);
+        return push_expr_raw(var r, var spec, ast::ExprKind::Implies, 0, lhs, rhs, -1, "", "");
+    }
+    return lhs;
+}
+
+fn parse_or(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    var lhs = parse_and(var r, var p, var spec);
+    while eat_kw(var p, "or") {
+        let rhs = parse_and(var r, var p, var spec);
+        lhs = push_expr_raw(var r, var spec, ast::ExprKind::Or, 0, lhs, rhs, -1, "", "");
+    }
+    return lhs;
+}
+
+fn parse_and(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    var lhs = parse_cmp(var r, var p, var spec);
+    while eat_kw(var p, "and") {
+        let rhs = parse_cmp(var r, var p, var spec);
+        lhs = push_expr_raw(var r, var spec, ast::ExprKind::And, 0, lhs, rhs, -1, "", "");
+    }
+    return lhs;
+}
+
+fn cmp_op_kind(kind: TokKind) -> ?ast::ExprKind {
+    match kind {
+        EqEq => return ast::ExprKind::Eq,
+        BangEq => return ast::ExprKind::Ne,
+        Lt => return ast::ExprKind::Lt,
+        Le => return ast::ExprKind::Le,
+        Gt => return ast::ExprKind::Gt,
+        Ge => return ast::ExprKind::Ge,
+        _ => return null,
+    }
+}
+
+fn parse_cmp(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    let lhs = parse_add(var r, var p, var spec);
+    let tok = peek(p);
+    if cmp_op_kind(tok.kind) |k| {
+        p.pos = p.pos + 1;
+        let rhs = parse_add(var r, var p, var spec);
+        return push_expr_raw(var r, var spec, k, 0, lhs, rhs, -1, "", "");
+    }
+    return lhs;
+}
+
+fn parse_add(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    var lhs = parse_mul(var r, var p, var spec);
+    while peek(p).kind == TokKind::Plus or peek(p).kind == TokKind::Minus {
+        let is_add = peek(p).kind == TokKind::Plus;
+        p.pos = p.pos + 1;
+        let rhs = parse_mul(var r, var p, var spec);
+        lhs = push_expr_raw(var r, var spec, if is_add { ast::ExprKind::Add } else { ast::ExprKind::Sub }, 0, lhs, rhs, -1, "", "");
+    }
+    return lhs;
+}
+
+fn parse_mul(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    var lhs = parse_unary(var r, var p, var spec);
+    while peek(p).kind == TokKind::Star or peek(p).kind == TokKind::Slash or peek(p).kind == TokKind::Percent {
+        let tk = peek(p).kind;
+        p.pos = p.pos + 1;
+        let rhs = parse_unary(var r, var p, var spec);
+        let ek = if tk == TokKind::Star {
+            ast::ExprKind::Mul
+        } else if tk == TokKind::Slash {
+            ast::ExprKind::Div
+        } else {
+            ast::ExprKind::Mod
+        };
+        lhs = push_expr_raw(var r, var spec, ek, 0, lhs, rhs, -1, "", "");
+    }
+    return lhs;
+}
+
+fn parse_unary(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    if peek(p).kind == TokKind::Bang or is_kw(p, "not") {
+        p.pos = p.pos + 1;
+        let inner = parse_unary(var r, var p, var spec);
+        return push_expr_raw(var r, var spec, ast::ExprKind::Not, 0, inner, -1, -1, "", "");
+    }
+    if peek(p).kind == TokKind::Minus {
+        p.pos = p.pos + 1;
+        let inner = parse_unary(var r, var p, var spec);
+        return push_expr_raw(var r, var spec, ast::ExprKind::Neg, 0, inner, -1, -1, "", "");
+    }
+    return parse_primary(var r, var p, var spec);
+}
+
+fn parse_arg_list(var r: mem::Region, var p: Parser, var spec: ast::Spec, var out_start: i64, var out_len: i64) -> void {
+    expect_kind(var r, var p, TokKind::LParen, "expected '('");
+    var args = array::new<i64>(var r);
+    while !p.failed and peek(p).kind != TokKind::RParen and peek(p).kind != TokKind::Eof {
+        let arg = parse_expr(var r, var p, var spec);
+        args.push(var r, arg);
+        if peek(p).kind == TokKind::Comma {
+            p.pos = p.pos + 1;
+        }
+    }
+    expect_kind(var r, var p, TokKind::RParen, "expected ')'");
+    out_start = spec.expr_lists.len();
+    out_len = args.len();
+    var k: i64 = 0;
+    while args.get(k) |aid| {
+        spec.expr_lists.push(var r, aid);
+        k = k + 1;
+    }
+}
+
+fn parse_primary(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    let tok = peek(p);
+    if tok.kind == TokKind::Int {
+        p.pos = p.pos + 1;
+        return push_expr_raw(var r, var spec, ast::ExprKind::IntLit, tok.int_val, -1, -1, -1, "", "");
+    }
+    if tok.kind == TokKind::LParen {
+        p.pos = p.pos + 1;
+        let inner = parse_expr(var r, var p, var spec);
+        expect_kind(var r, var p, TokKind::RParen, "expected ')'");
+        return inner;
+    }
+    if eat_kw(var p, "if") {
+        let cond = parse_expr(var r, var p, var spec);
+        eat_kw(var p, "then");
+        let then_e = parse_expr(var r, var p, var spec);
+        if !eat_kw(var p, "else") {
+            fail(var r, var p, "expected 'else' in conditional expression");
+            return -1;
+        }
+        let else_e = parse_expr(var r, var p, var spec);
+        return push_expr_raw(var r, var spec, ast::ExprKind::Ite, 0, cond, then_e, else_e, "", "");
+    }
+    if eat_kw(var p, "match") {
+        let scrut = parse_expr(var r, var p, var spec);
+        expect_kind(var r, var p, TokKind::LBrace, "expected '{' after match expression");
+        var arm_buf = array::new<ast::MatchArm>(var r);
+        while !p.failed and peek(p).kind != TokKind::RBrace and peek(p).kind != TokKind::Eof {
+            var is_wild = false;
+            var is_ctor = false;
+            var didx: i64 = -1;
+            var cidx: i64 = -1;
+            var pat: i64 = -1;
+            var bstart: i64 = 0;
+            var blen: i64 = 0;
+            if is_kw(p, "_") {
+                p.pos = p.pos + 1;
+                is_wild = true;
+            } else if peek(p).kind == TokKind::Ident and peek_at(p, 1).kind == TokKind::ColonColon {
+                let tname = expect_ident(var r, var p, "expected type name");
+                expect_kind(var r, var p, TokKind::ColonColon, "expected '::'");
+                let cname = expect_ident(var r, var p, "expected constructor or variant name");
+                let di = ast::find_data(spec, tname.as_bytes());
+                if di >= 0 {
+                    let ci = ast::find_data_ctor(spec, di, cname.as_bytes());
+                    if ci < 0 {
+                        fail(var r, var p, "unknown data constructor in match pattern");
+                    }
+                    is_ctor = true;
+                    didx = di;
+                    cidx = ci;
+                    if peek(p).kind == TokKind::LParen {
+                        p.pos = p.pos + 1;
+                        bstart = spec.name_lists.len();
+                        while !p.failed and peek(p).kind != TokKind::RParen and peek(p).kind != TokKind::Eof {
+                            let bn = expect_ident(var r, var p, "expected pattern binding name");
+                            spec.name_lists.push(var r, move bn);
+                            blen = blen + 1;
+                            if peek(p).kind == TokKind::Comma {
+                                p.pos = p.pos + 1;
+                            }
+                        }
+                        expect_kind(var r, var p, TokKind::RParen, "expected ')' after pattern bindings");
+                    }
+                } else {
+                    let ei = ast::find_enum(spec, tname.as_bytes());
+                    if ei < 0 {
+                        fail(var r, var p, "unknown enum or data type in match pattern");
+                    } else {
+                        let vi = ast::find_enum_variant(spec, ei, cname.as_bytes());
+                        if vi < 0 {
+                            fail(var r, var p, "unknown enum variant in match pattern");
+                        }
+                        pat = push_expr_raw(var r, var spec, ast::ExprKind::EnumLit, vi, ei, -1, -1, tname.as_bytes(), cname.as_bytes());
+                    }
+                }
+            } else {
+                pat = parse_primary(var r, var p, var spec);
+            }
+            expect_kind(var r, var p, TokKind::Arrow, "expected '=>' in match arm");
+            let body = parse_expr(var r, var p, var spec);
+            arm_buf.push(var r, ast::MatchArm {
+                is_wildcard: is_wild,
+                is_ctor_pat: is_ctor,
+                data_idx: didx,
+                ctor_idx: cidx,
+                pat_expr: pat,
+                bind_start: bstart,
+                bind_len: blen,
+                body_expr: body,
+            });
+            if peek(p).kind == TokKind::Comma or peek(p).kind == TokKind::Semi {
+                p.pos = p.pos + 1;
+            }
+        }
+        expect_kind(var r, var p, TokKind::RBrace, "expected '}' after match arms");
+        let arm_start = spec.match_arms.len();
+        var ai: i64 = 0;
+        while arm_buf.get(ai) |arm| {
+            spec.match_arms.push(var r, arm);
+            ai = ai + 1;
+        }
+        return push_expr_raw(var r, var spec, ast::ExprKind::Match, 0, scrut, arm_start, arm_buf.len(), "", "");
+    }
+    if tok.kind == TokKind::Ident {
+        let text = string::from_bytes(var r, tok_text(p.src, tok));
+        let text_bytes = text.as_bytes();
+        p.pos = p.pos + 1;
+        if mem::equal_bytes(text_bytes, "true") {
+            return push_expr_raw(var r, var spec, ast::ExprKind::BoolLit, 1, -1, -1, -1, "", "");
+        }
+        if mem::equal_bytes(text_bytes, "false") {
+            return push_expr_raw(var r, var spec, ast::ExprKind::BoolLit, 0, -1, -1, -1, "", "");
+        }
+        if mem::equal_bytes(text_bytes, "sum") and peek(p).kind == TokKind::LParen {
+            p.pos = p.pos + 1;
+            let arr_name = expect_ident(var r, var p, "expected array variable name in sum(...)");
+            var is_primed: i64 = 0;
+            if peek(p).kind == TokKind::Prime {
+                p.pos = p.pos + 1;
+                is_primed = 1;
+            }
+            expect_kind(var r, var p, TokKind::RParen, "expected ')' after sum(...)");
+            return push_expr_raw(var r, var spec, ast::ExprKind::Sum, is_primed, -1, -1, -1, arr_name.as_bytes(), "");
+        }
+        if mem::equal_bytes(text_bytes, "map_empty") and peek(p).kind == TokKind::LParen {
+            p.pos = p.pos + 1;
+            let def_v = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::RParen, "expected ')'");
+            return push_expr_raw(var r, var spec, ast::ExprKind::MapEmpty, 0, def_v, -1, -1, "", "");
+        }
+        if mem::equal_bytes(text_bytes, "map_get") and peek(p).kind == TokKind::LParen {
+            p.pos = p.pos + 1;
+            let m_e = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::Comma, "expected ','");
+            let k_e = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::RParen, "expected ')'");
+            return push_expr_raw(var r, var spec, ast::ExprKind::MapGet, 0, m_e, k_e, -1, "", "");
+        }
+        if mem::equal_bytes(text_bytes, "map_set") and peek(p).kind == TokKind::LParen {
+            p.pos = p.pos + 1;
+            let m_e = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::Comma, "expected ','");
+            let k_e = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::Comma, "expected ','");
+            let v_e = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::RParen, "expected ')'");
+            return push_expr_raw(var r, var spec, ast::ExprKind::MapSet, 0, m_e, k_e, v_e, "", "");
+        }
+        if mem::equal_bytes(text_bytes, "set_empty") and peek(p).kind == TokKind::LParen {
+            p.pos = p.pos + 1;
+            expect_kind(var r, var p, TokKind::RParen, "expected ')'");
+            return push_expr_raw(var r, var spec, ast::ExprKind::SetEmpty, 0, -1, -1, -1, "", "");
+        }
+        if mem::equal_bytes(text_bytes, "set_has") and peek(p).kind == TokKind::LParen {
+            p.pos = p.pos + 1;
+            let s_e = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::Comma, "expected ','");
+            let k_e = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::RParen, "expected ')'");
+            return push_expr_raw(var r, var spec, ast::ExprKind::SetHas, 0, s_e, k_e, -1, "", "");
+        }
+        if mem::equal_bytes(text_bytes, "set_add") and peek(p).kind == TokKind::LParen {
+            p.pos = p.pos + 1;
+            let s_e = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::Comma, "expected ','");
+            let k_e = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::RParen, "expected ')'");
+            return push_expr_raw(var r, var spec, ast::ExprKind::SetAdd, 0, s_e, k_e, -1, "", "");
+        }
+        if peek(p).kind == TokKind::ColonColon {
+            p.pos = p.pos + 1;
+            let vname = expect_ident(var r, var p, "expected variant or constructor name");
+            let eidx = ast::find_enum(spec, text_bytes);
+            if eidx >= 0 {
+                let vidx = ast::find_enum_variant(spec, eidx, vname.as_bytes());
+                if vidx < 0 {
+                    fail(var r, var p, "unknown enum variant");
+                    return -1;
+                }
+                return push_expr_raw(var r, var spec, ast::ExprKind::EnumLit, vidx, eidx, -1, -1, text_bytes, vname.as_bytes());
+            }
+            let didx = ast::find_data(spec, text_bytes);
+            if didx >= 0 {
+                let cidx = ast::find_data_ctor(spec, didx, vname.as_bytes());
+                if cidx < 0 {
+                    fail(var r, var p, "unknown data constructor");
+                    return -1;
+                }
+                var astart: i64 = 0;
+                var alen: i64 = 0;
+                if peek(p).kind == TokKind::LParen {
+                    parse_arg_list(var r, var p, var spec, var astart, var alen);
+                }
+                return push_expr_raw(var r, var spec, ast::ExprKind::CtorApp, cidx, astart, alen, didx, text_bytes, vname.as_bytes());
+            }
+            fail(var r, var p, "unknown enum or data type");
+            return -1;
+        }
+        if peek(p).kind == TokKind::LParen {
+            var astart: i64 = 0;
+            var alen: i64 = 0;
+            parse_arg_list(var r, var p, var spec, var astart, var alen);
+            return push_expr_raw(var r, var spec, ast::ExprKind::Call, 0, astart, alen, -1, text_bytes, "");
+        }
+        if peek(p).kind == TokKind::Prime {
+            p.pos = p.pos + 1;
+            if peek(p).kind == TokKind::LBracket {
+                p.pos = p.pos + 1;
+                let idx_e = parse_expr(var r, var p, var spec);
+                expect_kind(var r, var p, TokKind::RBracket, "expected ']'");
+                return push_expr_raw(var r, var spec, ast::ExprKind::PrimeIndex, 0, idx_e, -1, -1, text_bytes, "");
+            }
+            return push_expr_raw(var r, var spec, ast::ExprKind::PrimeRef, 0, -1, -1, -1, text_bytes, "");
+        }
+        if peek(p).kind == TokKind::LBracket {
+            p.pos = p.pos + 1;
+            let idx_e = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::RBracket, "expected ']'");
+            return push_expr_raw(var r, var spec, ast::ExprKind::Index, 0, idx_e, -1, -1, text_bytes, "");
+        }
+        return push_expr_raw(var r, var spec, ast::ExprKind::VarRef, 0, -1, -1, -1, text_bytes, "");
+    }
+    fail(var r, var p, "expected expression");
+    return -1;
+}
+
+fn parse_stmt_block(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> array::Array<i64> {
+    var ids = array::new<i64>(var r);
+    expect_kind(var r, var p, TokKind::LBrace, "expected '{'");
+    while !p.failed and peek(p).kind != TokKind::RBrace and peek(p).kind != TokKind::Eof {
+        if peek(p).kind == TokKind::Semi {
+            p.pos = p.pos + 1;
+        } else if eat_kw(var p, "require") {
+            let e = parse_expr(var r, var p, var spec);
+            let sid = spec.stmts.len();
+            let node = ast::StmtNode {
+                kind: ast::StmtKind::Require,
+                expr_id: e,
+                index_expr: -1,
+                target_var: string::new(var r),
+                then_start: 0,
+                then_len: 0,
+                else_start: 0,
+                else_len: 0,
+            };
+            spec.stmts.push(var r, move node);
+            ids.push(var r, sid);
+        } else if eat_kw(var p, "let") {
+            let lname = expect_ident(var r, var p, "expected binding name after 'let'");
+            expect_kind(var r, var p, TokKind::Assign, "expected '=' in let statement");
+            let e = parse_expr(var r, var p, var spec);
+            let sid = spec.stmts.len();
+            let node = ast::StmtNode {
+                kind: ast::StmtKind::LetBind,
+                expr_id: e,
+                index_expr: -1,
+                target_var: move lname,
+                then_start: 0,
+                then_len: 0,
+                else_start: 0,
+                else_len: 0,
+            };
+            spec.stmts.push(var r, move node);
+            ids.push(var r, sid);
+        } else if eat_kw(var p, "if") {
+            let cond = parse_expr(var r, var p, var spec);
+            let then_ids = parse_stmt_block(var r, var p, var spec);
+            var else_ids = array::new<i64>(var r);
+            if eat_kw(var p, "else") {
+                if is_kw(p, "if") {
+                    fail(var r, var p, "use 'else { if ... { ... } }' for nested else-if");
+                } else {
+                    else_ids = parse_stmt_block(var r, var p, var spec);
+                }
+            }
+            let then_start = spec.stmt_lists.len();
+            var ti: i64 = 0;
+            while then_ids.get(ti) |id| {
+                spec.stmt_lists.push(var r, id);
+                ti = ti + 1;
+            }
+            let else_start = spec.stmt_lists.len();
+            var ei: i64 = 0;
+            while else_ids.get(ei) |id| {
+                spec.stmt_lists.push(var r, id);
+                ei = ei + 1;
+            }
+            let sid = spec.stmts.len();
+            let node = ast::StmtNode {
+                kind: ast::StmtKind::IfBranch,
+                expr_id: cond,
+                index_expr: -1,
+                target_var: string::new(var r),
+                then_start: then_start,
+                then_len: then_ids.len(),
+                else_start: else_start,
+                else_len: else_ids.len(),
+            };
+            spec.stmts.push(var r, move node);
+            ids.push(var r, sid);
+        } else if peek(p).kind == TokKind::Ident and peek_at(p, 1).kind == TokKind::Prime {
+            let vname = expect_ident(var r, var p, "expected variable name");
+            expect_kind(var r, var p, TokKind::Prime, "expected prime");
+            if peek(p).kind == TokKind::LBracket {
+                p.pos = p.pos + 1;
+                let idx_e = parse_expr(var r, var p, var spec);
+                expect_kind(var r, var p, TokKind::RBracket, "expected ']'");
+                expect_kind(var r, var p, TokKind::Assign, "expected '='");
+                let e = parse_expr(var r, var p, var spec);
+                let sid = spec.stmts.len();
+                let node = ast::StmtNode {
+                    kind: ast::StmtKind::AssignIndex,
+                    expr_id: e,
+                    index_expr: idx_e,
+                    target_var: move vname,
+                    then_start: 0,
+                    then_len: 0,
+                    else_start: 0,
+                    else_len: 0,
+                };
+                spec.stmts.push(var r, move node);
+                ids.push(var r, sid);
+            } else {
+                expect_kind(var r, var p, TokKind::Assign, "expected '='");
+                let e = parse_expr(var r, var p, var spec);
+                let sid = spec.stmts.len();
+                let node = ast::StmtNode {
+                    kind: ast::StmtKind::Assign,
+                    expr_id: e,
+                    index_expr: -1,
+                    target_var: move vname,
+                    then_start: 0,
+                    then_len: 0,
+                    else_start: 0,
+                    else_len: 0,
+                };
+                spec.stmts.push(var r, move node);
+                ids.push(var r, sid);
+            }
+        } else {
+            fail(var r, var p, "expected statement (require, let, if, var' = expr, or arr'[i] = expr)");
+            return move ids;
+        }
+    }
+    expect_kind(var r, var p, TokKind::RBrace, "expected '}'");
+    return move ids;
+}
+
+fn parse_param_list(var r: mem::Region, var p: Parser, spec: ast::Spec) -> array::Array<ast::VarDecl> {
+    var params = array::new<ast::VarDecl>(var r);
+    if peek(p).kind == TokKind::LParen {
+        p.pos = p.pos + 1;
+        while !p.failed and peek(p).kind != TokKind::RParen and peek(p).kind != TokKind::Eof {
+            let pname = expect_ident(var r, var p, "expected parameter name");
+            expect_kind(var r, var p, TokKind::Colon, "expected ':'");
+            var tidx: i64 = -1;
+            var alen: i64 = 0;
+            let ty = parse_type(var r, var p, spec, var tidx, var alen);
+            let vd = ast::VarDecl { name: move pname, ty: ty, enum_idx: tidx, array_len: alen };
+            params.push(var r, move vd);
+            if peek(p).kind == TokKind::Comma {
+                p.pos = p.pos + 1;
+            }
+        }
+        expect_kind(var r, var p, TokKind::RParen, "expected ')'");
+    }
+    return move params;
+}
+
+fn parse_action_decl(var r: mem::Region, var p: Parser, var spec: ast::Spec, is_fair: bool) -> ast::ActionDecl {
+    let name = expect_ident(var r, var p, "expected action name");
+    let params = parse_param_list(var r, var p, spec);
+    let stmts = parse_stmt_block(var r, var p, var spec);
+    return ast::ActionDecl { name: move name, is_fair: is_fair, params: move params, stmt_ids: move stmts };
+}
+
+fn parse_def_decl(var r: mem::Region, var p: Parser, var spec: ast::Spec, is_rec: bool) -> ast::DefDecl {
+    let name = expect_ident(var r, var p, "expected def name");
+    let params = parse_param_list(var r, var p, spec);
+    expect_kind(var r, var p, TokKind::ThinArrow, "expected '->' in def");
+    var ret_tidx: i64 = -1;
+    var ret_alen: i64 = 0;
+    let ret_ty = parse_type(var r, var p, spec, var ret_tidx, var ret_alen);
+    expect_kind(var r, var p, TokKind::LBrace, "expected '{' in def body");
+    let body = parse_expr(var r, var p, var spec);
+    expect_kind(var r, var p, TokKind::RBrace, "expected '}' after def body");
+    return ast::DefDecl {
+        name: move name,
+        is_rec: is_rec,
+        dec_param: -1,
+        params: move params,
+        ret_ty: ret_ty,
+        ret_enum_idx: ret_tidx,
+        body_expr: body,
+    };
+}
+
+fn parse_data_decl(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> void {
+    let dname = expect_ident(var r, var p, "expected data type name");
+    let didx = spec.datas.len();
+    let placeholder = ast::DataDecl {
+        name: string::from_bytes(var r, dname.as_bytes()),
+        ctors: array::new<ast::CtorDecl>(var r),
+    };
+    spec.datas.push(var r, move placeholder);
+    expect_kind(var r, var p, TokKind::LBrace, "expected '{' after data name");
+    var ctors = array::new<ast::CtorDecl>(var r);
+    while !p.failed and peek(p).kind != TokKind::RBrace and peek(p).kind != TokKind::Eof {
+        let cname = expect_ident(var r, var p, "expected constructor name");
+        var fields = array::new<ast::FieldDecl>(var r);
+        if peek(p).kind == TokKind::LParen {
+            p.pos = p.pos + 1;
+            while !p.failed and peek(p).kind != TokKind::RParen and peek(p).kind != TokKind::Eof {
+                let fname = expect_ident(var r, var p, "expected field name");
+                expect_kind(var r, var p, TokKind::Colon, "expected ':'");
+                var tidx: i64 = -1;
+                var alen: i64 = 0;
+                let ty = parse_type(var r, var p, spec, var tidx, var alen);
+                let fd = ast::FieldDecl { name: move fname, ty: ty, type_idx: tidx };
+                fields.push(var r, move fd);
+                if peek(p).kind == TokKind::Comma {
+                    p.pos = p.pos + 1;
+                }
+            }
+            expect_kind(var r, var p, TokKind::RParen, "expected ')'");
+        }
+        let cd = ast::CtorDecl { name: move cname, fields: move fields };
+        ctors.push(var r, move cd);
+        if peek(p).kind == TokKind::Comma or peek(p).kind == TokKind::Semi {
+            p.pos = p.pos + 1;
+        }
+    }
+    expect_kind(var r, var p, TokKind::RBrace, "expected '}' after data declaration");
+    if spec.datas.at_mut(didx) |var slot| {
+        slot.ctors = move ctors;
+    }
+}
+
+fn push_proof_step(var r: mem::Region, var spec: ast::Spec, move step: ast::ProofStep) -> i64 {
+    let id = spec.proof_steps.len();
+    spec.proof_steps.push(var r, move step);
+    return id;
+}
+
+fn parse_proof_steps(var r: mem::Region, var p: Parser, var spec: ast::Spec, var out_start: i64, var out_len: i64) -> void {
+    var ids = array::new<i64>(var r);
+    expect_kind(var r, var p, TokKind::LBrace, "expected '{' for proof block");
+    while !p.failed and peek(p).kind != TokKind::RBrace and peek(p).kind != TokKind::Eof {
+        if peek(p).kind == TokKind::Semi {
+            p.pos = p.pos + 1;
+        } else {
+            let sid = parse_single_tactic(var r, var p, var spec);
+            if sid >= 0 {
+                ids.push(var r, sid);
+            }
+        }
+    }
+    expect_kind(var r, var p, TokKind::RBrace, "expected '}' after proof block");
+    out_start = spec.proof_step_lists.len();
+    out_len = ids.len();
+    var i: i64 = 0;
+    while ids.get(i) |id| {
+        spec.proof_step_lists.push(var r, id);
+        i = i + 1;
+    }
+}
+
+fn parse_branch_body(var r: mem::Region, var p: Parser, var spec: ast::Spec, var out_start: i64, var out_len: i64) -> void {
+    if peek(p).kind == TokKind::LBrace {
+        parse_proof_steps(var r, var p, var spec, var out_start, var out_len);
+        return;
+    }
+    var ids = array::new<i64>(var r);
+    let first = parse_single_tactic(var r, var p, var spec);
+    if first >= 0 { ids.push(var r, first); }
+    while !p.failed and peek(p).kind == TokKind::Semi {
+        p.pos = p.pos + 1;
+        if peek(p).kind != TokKind::RBrace and peek(p).kind != TokKind::Eof {
+            let nxt = parse_single_tactic(var r, var p, var spec);
+            if nxt >= 0 { ids.push(var r, nxt); }
+        }
+    }
+    out_start = spec.proof_step_lists.len();
+    out_len = ids.len();
+    var i: i64 = 0;
+    while ids.get(i) |id| {
+        spec.proof_step_lists.push(var r, id);
+        i = i + 1;
+    }
+}
+
+fn parse_proof_branches(var r: mem::Region, var p: Parser, var spec: ast::Spec, var out_start: i64, var out_len: i64) -> void {
+    var branches = array::new<ast::ProofBranch>(var r);
+    expect_kind(var r, var p, TokKind::LBrace, "expected '{' for branches");
+    while !p.failed and peek(p).kind != TokKind::RBrace and peek(p).kind != TokKind::Eof {
+        if peek(p).kind == TokKind::Semi or peek(p).kind == TokKind::Comma {
+            p.pos = p.pos + 1;
+        } else {
+            var label = expect_ident(var r, var p, "expected branch constructor or case label");
+            if peek(p).kind == TokKind::ColonColon {
+                p.pos = p.pos + 1;
+                label = expect_ident(var r, var p, "expected constructor name after '::'");
+            }
+            var bstart: i64 = 0;
+            var blen: i64 = 0;
+            if peek(p).kind == TokKind::LParen {
+                p.pos = p.pos + 1;
+                bstart = spec.name_lists.len();
+                while !p.failed and peek(p).kind != TokKind::RParen and peek(p).kind != TokKind::Eof {
+                    let bn = expect_ident(var r, var p, "expected binding name");
+                    spec.name_lists.push(var r, move bn);
+                    blen = blen + 1;
+                    if peek(p).kind == TokKind::Comma { p.pos = p.pos + 1; }
+                }
+                expect_kind(var r, var p, TokKind::RParen, "expected ')'");
+            }
+            expect_kind(var r, var p, TokKind::Arrow, "expected '=>' in proof branch");
+            var sstart: i64 = 0;
+            var slen: i64 = 0;
+            parse_branch_body(var r, var p, var spec, var sstart, var slen);
+            let br = ast::ProofBranch {
+                label: move label,
+                bind_start: bstart,
+                bind_len: blen,
+                step_start: sstart,
+                step_len: slen,
+            };
+            branches.push(var r, move br);
+        }
+    }
+    expect_kind(var r, var p, TokKind::RBrace, "expected '}' after branches");
+    out_start = spec.proof_branches.len();
+    out_len = branches.len();
+    var i: i64 = 0;
+    while branches.at(i) |br| {
+        let cp = ast::ProofBranch {
+            label: string::from_bytes(var r, br.label.as_bytes()),
+            bind_start: br.bind_start,
+            bind_len: br.bind_len,
+            step_start: br.step_start,
+            step_len: br.step_len,
+        };
+        spec.proof_branches.push(var r, move cp);
+        i = i + 1;
+    }
+}
+
+fn parse_single_tactic(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    if eat_kw(var p, "rfl") or eat_kw(var p, "decide") {
+        let st = ast::ProofStep {
+            kind: ast::TacticKind::Rfl, reverse: false, name: string::new(var r),
+            expr_id: -1, arg_start: 0, arg_len: 0, gen_start: 0, gen_len: 0,
+            branch_start: 0, branch_len: 0, sub_start: 0, sub_len: 0,
+        };
+        return push_proof_step(var r, var spec, move st);
+    }
+    if eat_kw(var p, "simp") {
+        let st = ast::ProofStep {
+            kind: ast::TacticKind::Simp, reverse: false, name: string::new(var r),
+            expr_id: -1, arg_start: 0, arg_len: 0, gen_start: 0, gen_len: 0,
+            branch_start: 0, branch_len: 0, sub_start: 0, sub_len: 0,
+        };
+        return push_proof_step(var r, var spec, move st);
+    }
+    if eat_kw(var p, "omega") {
+        let st = ast::ProofStep {
+            kind: ast::TacticKind::Omega, reverse: false, name: string::new(var r),
+            expr_id: -1, arg_start: 0, arg_len: 0, gen_start: 0, gen_len: 0,
+            branch_start: 0, branch_len: 0, sub_start: 0, sub_len: 0,
+        };
+        return push_proof_step(var r, var spec, move st);
+    }
+    if eat_kw(var p, "auto") {
+        let st = ast::ProofStep {
+            kind: ast::TacticKind::Auto, reverse: false, name: string::new(var r),
+            expr_id: -1, arg_start: 0, arg_len: 0, gen_start: 0, gen_len: 0,
+            branch_start: 0, branch_len: 0, sub_start: 0, sub_len: 0,
+        };
+        return push_proof_step(var r, var spec, move st);
+    }
+    if eat_kw(var p, "unfold") {
+        let fname = expect_ident(var r, var p, "expected function name after unfold");
+        let st = ast::ProofStep {
+            kind: ast::TacticKind::Unfold, reverse: false, name: move fname,
+            expr_id: -1, arg_start: 0, arg_len: 0, gen_start: 0, gen_len: 0,
+            branch_start: 0, branch_len: 0, sub_start: 0, sub_len: 0,
+        };
+        return push_proof_step(var r, var spec, move st);
+    }
+    if eat_kw(var p, "rw") {
+        var rev = false;
+        if peek(p).kind == TokKind::LeftArrow {
+            p.pos = p.pos + 1;
+            rev = true;
+        }
+        let lname = expect_ident(var r, var p, "expected lemma or hypothesis name after rw");
+        var astart: i64 = 0;
+        var alen: i64 = 0;
+        if peek(p).kind == TokKind::LParen {
+            parse_arg_list(var r, var p, var spec, var astart, var alen);
+        }
+        let st = ast::ProofStep {
+            kind: ast::TacticKind::Rewrite, reverse: rev, name: move lname,
+            expr_id: -1, arg_start: astart, arg_len: alen, gen_start: 0, gen_len: 0,
+            branch_start: 0, branch_len: 0, sub_start: 0, sub_len: 0,
+        };
+        return push_proof_step(var r, var spec, move st);
+    }
+    if eat_kw(var p, "have") {
+        let hname = expect_ident(var r, var p, "expected hypothesis name after have");
+        expect_kind(var r, var p, TokKind::Colon, "expected ':' after have name");
+        let prop = parse_expr(var r, var p, var spec);
+        var sstart: i64 = 0;
+        var slen: i64 = 0;
+        parse_proof_steps(var r, var p, var spec, var sstart, var slen);
+        let st = ast::ProofStep {
+            kind: ast::TacticKind::Have, reverse: false, name: move hname,
+            expr_id: prop, arg_start: 0, arg_len: 0, gen_start: 0, gen_len: 0,
+            branch_start: 0, branch_len: 0, sub_start: sstart, sub_len: slen,
+        };
+        return push_proof_step(var r, var spec, move st);
+    }
+    if eat_kw(var p, "cases") {
+        let scrut = parse_expr(var r, var p, var spec);
+        var bstart: i64 = 0;
+        var blen: i64 = 0;
+        parse_proof_branches(var r, var p, var spec, var bstart, var blen);
+        let st = ast::ProofStep {
+            kind: ast::TacticKind::Cases, reverse: false, name: string::new(var r),
+            expr_id: scrut, arg_start: 0, arg_len: 0, gen_start: 0, gen_len: 0,
+            branch_start: bstart, branch_len: blen, sub_start: 0, sub_len: 0,
+        };
+        return push_proof_step(var r, var spec, move st);
+    }
+    if eat_kw(var p, "induction") {
+        let vname = expect_ident(var r, var p, "expected variable name after induction");
+        var gstart: i64 = 0;
+        var glen: i64 = 0;
+        if eat_kw(var p, "generalizing") {
+            gstart = spec.name_lists.len();
+            while !p.failed and peek(p).kind == TokKind::Ident {
+                let gn = expect_ident(var r, var p, "expected generalizing variable");
+                spec.name_lists.push(var r, move gn);
+                glen = glen + 1;
+                if peek(p).kind == TokKind::Comma { p.pos = p.pos + 1; }
+            }
+        }
+        var bstart: i64 = 0;
+        var blen: i64 = 0;
+        parse_proof_branches(var r, var p, var spec, var bstart, var blen);
+        let st = ast::ProofStep {
+            kind: ast::TacticKind::Induction, reverse: false, name: move vname,
+            expr_id: -1, arg_start: 0, arg_len: 0, gen_start: gstart, gen_len: glen,
+            branch_start: bstart, branch_len: blen, sub_start: 0, sub_len: 0,
+        };
+        return push_proof_step(var r, var spec, move st);
+    }
+    fail(var r, var p, "expected proof tactic (rfl, simp, omega, auto, unfold, rw, have, cases, induction)");
+    return -1;
+}
+
+fn parse_theorem_decl(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> ast::TheoremDecl {
+    let name = expect_ident(var r, var p, "expected theorem name");
+    let params = parse_param_list(var r, var p, spec);
+    var reqs = array::new<i64>(var r);
+    while eat_kw(var p, "requires") {
+        let re = parse_expr(var r, var p, var spec);
+        reqs.push(var r, re);
+    }
+    if !eat_kw(var p, "ensures") {
+        fail(var r, var p, "expected 'ensures' in theorem declaration");
+    }
+    let ens = parse_expr(var r, var p, var spec);
+    var sstart: i64 = 0;
+    var slen: i64 = 0;
+    parse_proof_steps(var r, var p, var spec, var sstart, var slen);
+    return ast::TheoremDecl {
+        name: move name,
+        params: move params,
+        requires: move reqs,
+        ensures: ens,
+        step_start: sstart,
+        step_len: slen,
+    };
+}
+
+/// Parses a .koto source document into an AST Spec inside region r.
+pub fn parse(var r: mem::Region, src: []u8) -> ParseResult {
+    var err = string::new(var r);
+    var spec = ast::new_spec(var r);
+    var tokens = array::new<Token>(var r);
+    if tokenize(var r, src, var tokens, var err) {
+        var p = Parser {
+            src: src,
+            tokens: move tokens,
+            pos: 0,
+            failed: false,
+            err: move err,
+        };
+        while !p.failed and peek(p).kind != TokKind::Eof {
+            if eat_kw(var p, "spec") {
+                spec.name = expect_ident(var r, var p, "expected spec name");
+            } else if eat_kw(var p, "include") {
+                let st = expect_kind(var r, var p, TokKind::StrLit, "expected quoted path after include");
+                let path = string::from_bytes(var r, tok_text(p.src, st));
+                spec.includes.push(var r, move path);
+            } else if eat_kw(var p, "enum") {
+                let ename = expect_ident(var r, var p, "expected enum name");
+                expect_kind(var r, var p, TokKind::LBrace, "expected '{'");
+                var variants = array::new<string::String>(var r);
+                while !p.failed and peek(p).kind != TokKind::RBrace and peek(p).kind != TokKind::Eof {
+                    let vname = expect_ident(var r, var p, "expected variant name");
+                    variants.push(var r, move vname);
+                    if peek(p).kind == TokKind::Comma {
+                        p.pos = p.pos + 1;
+                    }
+                }
+                expect_kind(var r, var p, TokKind::RBrace, "expected '}'");
+                let ed = ast::EnumDecl { name: move ename, variants: move variants };
+                spec.enums.push(var r, move ed);
+            } else if eat_kw(var p, "data") {
+                parse_data_decl(var r, var p, var spec);
+            } else if eat_kw(var p, "const") {
+                let cname = expect_ident(var r, var p, "expected const name");
+                expect_kind(var r, var p, TokKind::Colon, "expected ':'");
+                var tidx: i64 = -1;
+                var alen: i64 = 0;
+                let ty = parse_type(var r, var p, spec, var tidx, var alen);
+                let cd = ast::VarDecl { name: move cname, ty: ty, enum_idx: tidx, array_len: alen };
+                spec.consts.push(var r, move cd);
+            } else if eat_kw(var p, "var") {
+                let vname = expect_ident(var r, var p, "expected var name");
+                expect_kind(var r, var p, TokKind::Colon, "expected ':'");
+                var tidx: i64 = -1;
+                var alen: i64 = 0;
+                let ty = parse_type(var r, var p, spec, var tidx, var alen);
+                let vd = ast::VarDecl { name: move vname, ty: ty, enum_idx: tidx, array_len: alen };
+                spec.vars.push(var r, move vd);
+            } else if eat_kw(var p, "rec") {
+                if !eat_kw(var p, "def") {
+                    fail(var r, var p, "expected 'def' after 'rec'");
+                } else {
+                    let dd = parse_def_decl(var r, var p, var spec, true);
+                    spec.defs.push(var r, move dd);
+                }
+            } else if eat_kw(var p, "def") {
+                let dd = parse_def_decl(var r, var p, var spec, false);
+                spec.defs.push(var r, move dd);
+            } else if eat_kw(var p, "init") {
+                expect_kind(var r, var p, TokKind::LBrace, "expected '{'");
+                while !p.failed and peek(p).kind != TokKind::RBrace and peek(p).kind != TokKind::Eof {
+                    if peek(p).kind == TokKind::Semi {
+                        p.pos = p.pos + 1;
+                    } else {
+                        let e = parse_expr(var r, var p, var spec);
+                        spec.init_exprs.push(var r, e);
+                    }
+                }
+                expect_kind(var r, var p, TokKind::RBrace, "expected '}'");
+            } else if eat_kw(var p, "fair") {
+                if !eat_kw(var p, "action") {
+                    fail(var r, var p, "expected 'action' after 'fair'");
+                } else {
+                    let act = parse_action_decl(var r, var p, var spec, true);
+                    spec.actions.push(var r, move act);
+                }
+            } else if eat_kw(var p, "action") {
+                let act = parse_action_decl(var r, var p, var spec, false);
+                spec.actions.push(var r, move act);
+            } else if eat_kw(var p, "invariant") {
+                let pname = expect_ident(var r, var p, "expected invariant name");
+                expect_kind(var r, var p, TokKind::LBrace, "expected '{'");
+                let e = parse_expr(var r, var p, var spec);
+                expect_kind(var r, var p, TokKind::RBrace, "expected '}'");
+                let hp = ast::expr_has_prime(spec, e);
+                let pd = ast::PropDecl { name: move pname, expr_id: e, has_prime: hp };
+                spec.invariants.push(var r, move pd);
+            } else if eat_kw(var p, "reach") {
+                let pname = expect_ident(var r, var p, "expected reach name");
+                expect_kind(var r, var p, TokKind::LBrace, "expected '{'");
+                let e = parse_expr(var r, var p, var spec);
+                expect_kind(var r, var p, TokKind::RBrace, "expected '}'");
+                let pd = ast::PropDecl { name: move pname, expr_id: e, has_prime: false };
+                spec.reaches.push(var r, move pd);
+            } else if eat_kw(var p, "liveness") {
+                let lname = expect_ident(var r, var p, "expected liveness name");
+                expect_kind(var r, var p, TokKind::LBrace, "expected '{'");
+                var lkind = ast::LivenessKind::AlwaysEventually;
+                var ca: i64 = -1;
+                var cb: i64 = -1;
+                if eat_kw(var p, "no_deadlock") {
+                    lkind = ast::LivenessKind::NoDeadlock;
+                } else if eat_kw(var p, "eventually") {
+                    lkind = ast::LivenessKind::AlwaysEventually;
+                    ca = parse_expr(var r, var p, var spec);
+                } else {
+                    ca = parse_expr(var r, var p, var spec);
+                    if peek(p).kind == TokKind::LeadsArrow {
+                        p.pos = p.pos + 1;
+                        cb = parse_expr(var r, var p, var spec);
+                        lkind = ast::LivenessKind::LeadsTo;
+                    } else {
+                        lkind = ast::LivenessKind::AlwaysEventually;
+                    }
+                }
+                expect_kind(var r, var p, TokKind::RBrace, "expected '}'");
+                let ld = ast::LivenessDecl { name: move lname, kind: lkind, cond_a: ca, cond_b: cb };
+                spec.liveness.push(var r, move ld);
+            } else if eat_kw(var p, "theorem") {
+                let th = parse_theorem_decl(var r, var p, var spec);
+                spec.theorems.push(var r, move th);
+            } else if eat_kw(var p, "explore") {
+                expect_kind(var r, var p, TokKind::LBrace, "expected '{'");
+                while !p.failed and peek(p).kind != TokKind::RBrace and peek(p).kind != TokKind::Eof {
+                    if peek(p).kind == TokKind::Semi {
+                        p.pos = p.pos + 1;
+                    } else if eat_kw(var p, "max_states") {
+                        expect_kind(var r, var p, TokKind::Assign, "expected '='");
+                        spec.explore_max_states = parse_signed_int(var r, var p);
+                    } else {
+                        let bname = expect_ident(var r, var p, "expected binding name");
+                        if eat_kw(var p, "in") {
+                            let lo = parse_signed_int(var r, var p);
+                            expect_kind(var r, var p, TokKind::DotDot, "expected '..'");
+                            let hi = parse_signed_int(var r, var p);
+                            let db = ast::DomainBind { name: move bname, lo: lo, hi: hi };
+                            spec.explore_binds.push(var r, move db);
+                        } else {
+                            expect_kind(var r, var p, TokKind::Assign, "expected '=' or 'in'");
+                            let val = parse_signed_int(var r, var p);
+                            let db = ast::DomainBind { name: move bname, lo: val, hi: val };
+                            spec.explore_binds.push(var r, move db);
+                        }
+                    }
+                }
+                expect_kind(var r, var p, TokKind::RBrace, "expected '}'");
+            } else if eat_kw(var p, "prove") {
+                eat_kw(var p, "inductive");
+                expect_kind(var r, var p, TokKind::LBrace, "expected '{'");
+                while !p.failed and peek(p).kind != TokKind::RBrace and peek(p).kind != TokKind::Eof {
+                    if peek(p).kind == TokKind::Semi or peek(p).kind == TokKind::Comma {
+                        p.pos = p.pos + 1;
+                    } else {
+                        let iname = expect_ident(var r, var p, "expected invariant name");
+                        spec.prove_invariants.push(var r, move iname);
+                    }
+                }
+                expect_kind(var r, var p, TokKind::RBrace, "expected '}'");
+            } else if eat_kw(var p, "mutant") {
+                let mname = expect_ident(var r, var p, "expected mutant name");
+                expect_kind(var r, var p, TokKind::LBrace, "expected '{'");
+                var got_override = false;
+                var ov = ast::ActionDecl {
+                    name: string::new(var r),
+                    is_fair: false,
+                    params: array::new<ast::VarDecl>(var r),
+                    stmt_ids: array::new<i64>(var r),
+                };
+                var expect_name = string::new(var r);
+                while !p.failed and peek(p).kind != TokKind::RBrace and peek(p).kind != TokKind::Eof {
+                    if eat_kw(var p, "override") {
+                        let fair_ov = eat_kw(var p, "fair");
+                        if !eat_kw(var p, "action") {
+                            fail(var r, var p, "expected 'action' after 'override'");
+                        } else {
+                            ov = parse_action_decl(var r, var p, var spec, fair_ov);
+                            got_override = true;
+                        }
+                    } else if eat_kw(var p, "expect_fail") {
+                        expect_name = expect_ident(var r, var p, "expected invariant or liveness name after expect_fail");
+                    } else {
+                        fail(var r, var p, "expected 'override' or 'expect_fail' in mutant");
+                    }
+                }
+                expect_kind(var r, var p, TokKind::RBrace, "expected '}'");
+                if !got_override {
+                    fail(var r, var p, "mutant missing override action");
+                }
+                let md = ast::MutantDecl {
+                    name: move mname,
+                    override_action: move ov,
+                    expect_fail: move expect_name,
+                };
+                spec.mutants.push(var r, move md);
+            } else {
+                fail(var r, var p, "unexpected top-level token");
+            }
+        }
+        return ParseResult {
+            ok: !p.failed,
+            spec: move spec,
+            error_msg: move p.err,
+        };
+    } else {
+        return ParseResult {
+            ok: false,
+            spec: move spec,
+            error_msg: move err,
+        };
+    }
+}

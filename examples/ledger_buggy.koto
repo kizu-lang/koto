@@ -1,0 +1,44 @@
+spec LedgerBuggy
+
+const T: int
+
+var a: int
+var b: int
+var tx1_done: bool
+
+init {
+    a >= 0
+    b >= 0
+    a + b == T
+    tx1_done == false
+}
+
+action transfer_ab(amt: int) {
+    require amt > 0 and a >= amt
+    a' = a - amt
+    b' = b + amt
+}
+
+action apply_tx1(amt: int) {
+    require amt > 0 and a >= amt
+    if !tx1_done {
+        a' = a - amt
+        b' = b + amt + 1
+        tx1_done' = true
+    }
+}
+
+invariant non_negative { a >= 0 and b >= 0 }
+invariant conservation { a + b == T }
+
+reach tx1_applied { tx1_done == true }
+
+explore {
+    T = 6
+    amt in 1..6
+}
+
+prove inductive {
+    non_negative
+    conservation
+}
