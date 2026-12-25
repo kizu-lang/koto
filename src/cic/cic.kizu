@@ -6,7 +6,15 @@ import std::mem;
 import std::string;
 
 const max_univ_level = 1000000;
-const default_cic_fuel: i64 = 2000000;
+const default_cic_fuel: i64 = 4000000;
+const name_hash_size: i64 = 65536;
+const name_hash_mask: i64 = 65535;
+const term_hash_size: i64 = 131072;
+const term_hash_mask: i64 = 131071;
+const whnf_cache_size: i64 = 65536;
+const whnf_cache_mask: i64 = 65535;
+const defeq_cache_size: i64 = 65536;
+const defeq_cache_mask: i64 = 65535;
 const max_int_lit: i64 = 1000000000000000;
 const bi_explicit: i64 = 0;
 const bi_implicit: i64 = 1;
@@ -126,7 +134,19 @@ struct LocalDecl {
 
 struct Env {
     names: array::Array<string::String>,
+    name_hash_buckets: array::Array<i64>,
+    name_to_decl: array::Array<i64>,
+    name_to_struct: array::Array<i64>,
     terms: array::Array<Term>,
+    term_hash_table: array::Array<i64>,
+    whnf_key: array::Array<i64>,
+    whnf_gen: array::Array<i64>,
+    whnf_val: array::Array<i64>,
+    defeq_k1: array::Array<i64>,
+    defeq_k2: array::Array<i64>,
+    defeq_gen: array::Array<i64>,
+    defeq_val: array::Array<i64>,
+    cache_gen: i64,
     decls: array::Array<Decl>,
     inductives: array::Array<IndInfo>,
     ctors: array::Array<CtorInfo>,
@@ -151,10 +171,32 @@ struct Env {
     err: string::String,
 }
 
+fn alloc_filled_i64(var r: mem::Region, n: i64, v: i64) -> array::Array<i64> {
+    var arr = array::with_capacity<i64>(var r, n);
+    var i: i64 = 0;
+    while i < n {
+        arr.push(var r, v);
+        i = i + 1;
+    }
+    return move arr;
+}
+
 fn new_env(var r: mem::Region) -> Env {
     var env = Env {
         names: array::new<string::String>(var r),
+        name_hash_buckets: alloc_filled_i64(var r, name_hash_size, -1),
+        name_to_decl: array::new<i64>(var r),
+        name_to_struct: array::new<i64>(var r),
         terms: array::new<Term>(var r),
+        term_hash_table: alloc_filled_i64(var r, term_hash_size, -1),
+        whnf_key: alloc_filled_i64(var r, whnf_cache_size, -1),
+        whnf_gen: alloc_filled_i64(var r, whnf_cache_size, 0),
+        whnf_val: alloc_filled_i64(var r, whnf_cache_size, -1),
+        defeq_k1: alloc_filled_i64(var r, defeq_cache_size, -1),
+        defeq_k2: alloc_filled_i64(var r, defeq_cache_size, -1),
+        defeq_gen: alloc_filled_i64(var r, defeq_cache_size, 0),
+        defeq_val: alloc_filled_i64(var r, defeq_cache_size, 0),
+        cache_gen: 1,
         decls: array::new<Decl>(var r),
         inductives: array::new<IndInfo>(var r),
         ctors: array::new<CtorInfo>(var r),
@@ -191,16 +233,52 @@ fn fresh_auto_name(var r: mem::Region, var env: Env, prefix: []u8) -> i64 {
 }
 
 fn find_struct_idx(env: Env, name_id: i64) -> i64 {
-    var i: i64 = env.structs.len() - 1;
-    while i >= 0 {
-        if env.structs.get(i) |s| {
-            if s.name_id == name_id {
-                return i;
-            }
-        }
-        i = i - 1;
+    if name_id >= 0 and name_id < env.name_to_struct.len() {
+        return env.name_to_struct.get(name_id) orelse -1;
     }
     return -1;
+}
+
+fn push_struct(var r: mem::Region, var env: Env, s: StructInfo) -> void {
+    let idx = env.structs.len();
+    let nm = s.name_id;
+    env.structs.push(var r, s);
+    if nm >= 0 and nm < env.name_to_struct.len() {
+        let _ = env.name_to_struct.replace(nm, idx);
+    }
+}
+
+fn push_decl(var r: mem::Region, var env: Env, d: Decl) -> void {
+    let idx = env.decls.len();
+    let nm = d.name_id;
+    env.decls.push(var r, d);
+    if nm >= 0 and nm < env.name_to_decl.len() {
+        let _ = env.name_to_decl.replace(nm, idx);
+    }
+    env.cache_gen = env.cache_gen + 1;
+}
+
+fn rollback_decls(var env: Env, saved_len: i64) -> void {
+    while env.decls.len() > saved_len {
+        if env.decls.pop() |d| {
+            let nm = d.name_id;
+            if nm >= 0 and nm < env.name_to_decl.len() {
+                var found: i64 = -1;
+                var i: i64 = env.decls.len() - 1;
+                while i >= 0 {
+                    if env.decls.get(i) |prev| {
+                        if prev.name_id == nm {
+                            found = i;
+                            break;
+                        }
+                    }
+                    i = i - 1;
+                }
+                let _ = env.name_to_decl.replace(nm, found);
+            }
+        }
+    }
+    env.cache_gen = env.cache_gen + 1;
 }
 
 fn set_env_err(var r: mem::Region, var env: Env, msg: []u8) -> void {
@@ -231,10 +309,85 @@ fn clear_env_err(var r: mem::Region, var env: Env) -> void {
 fn reset_decl_env(var r: mem::Region, var env: Env) -> void {
     env.fuel = env.default_fuel;
     env.exhausted = false;
+    env.cache_gen = env.cache_gen + 1;
     clear_env_err(var r, var env);
 }
 
+fn hash_bytes_cic(bytes: []u8) -> u64 {
+    var h: u64 = 14695981039346656037;
+    let n = mem::len(bytes);
+    var i: i64 = 0;
+    while i < n {
+        h = (h ^ cast<u64>(bytes[i])) * 1099511628211;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn hash_mix_u64(x: u64) -> u64 {
+    var z = x;
+    z = (z ^ (z >> 30)) * 13787848793156543929;
+    z = (z ^ (z >> 27)) * 10723151780598845931;
+    return z ^ (z >> 31);
+}
+
+fn term_kind_code(k: TermKind) -> i64 {
+    if k == TermKind::Sort { return 1; }
+    if k == TermKind::BVar { return 2; }
+    if k == TermKind::FVar { return 3; }
+    if k == TermKind::Const { return 4; }
+    if k == TermKind::App { return 5; }
+    if k == TermKind::Lam { return 6; }
+    if k == TermKind::Pi { return 7; }
+    return 8;
+}
+
+fn hash_term_struct(t: Term) -> u64 {
+    var h: u64 = cast<u64>(term_kind_code(t.kind));
+    h = hash_mix_u64(h ^ cast<u64>(t.val));
+    h = hash_mix_u64(h ^ cast<u64>(t.a));
+    h = hash_mix_u64(h ^ cast<u64>(t.b));
+    h = hash_mix_u64(h ^ cast<u64>(t.c));
+    h = hash_mix_u64(h ^ cast<u64>(t.name_id));
+    h = hash_mix_u64(h ^ cast<u64>(t.binfo));
+    return h;
+}
+
+fn term_struct_exact_eq(t1: Term, t2: Term) -> bool {
+    return t1.kind == t2.kind
+        and t1.val == t2.val
+        and t1.a == t2.a
+        and t1.b == t2.b
+        and t1.c == t2.c
+        and t1.name_id == t2.name_id
+        and t1.binfo == t2.binfo;
+}
+
 fn intern_bytes(var r: mem::Region, var env: Env, bytes: []u8) -> i64 {
+    if env.names.len() * 2 < name_hash_size {
+        let h = hash_bytes_cic(bytes);
+        var slot = cast<i64>(h & cast<u64>(name_hash_mask));
+        var probes: i64 = 0;
+        while probes < name_hash_size {
+            let cur = env.name_hash_buckets.get(slot) orelse -1;
+            if cur < 0 {
+                let idx = env.names.len();
+                let s = string::from_bytes(var r, bytes);
+                env.names.push(var r, move s);
+                env.name_to_decl.push(var r, -1);
+                env.name_to_struct.push(var r, -1);
+                let _ = env.name_hash_buckets.replace(slot, idx);
+                return idx;
+            }
+            if env.names.at(cur) |nm| {
+                if mem::equal_bytes(nm.as_bytes(), bytes) {
+                    return cur;
+                }
+            }
+            slot = (slot + 1) & name_hash_mask;
+            probes = probes + 1;
+        }
+    }
     var i: i64 = 0;
     while env.names.at(i) |nm| {
         if mem::equal_bytes(nm.as_bytes(), bytes) {
@@ -245,6 +398,8 @@ fn intern_bytes(var r: mem::Region, var env: Env, bytes: []u8) -> i64 {
     let idx = env.names.len();
     let s = string::from_bytes(var r, bytes);
     env.names.push(var r, move s);
+    env.name_to_decl.push(var r, -1);
+    env.name_to_struct.push(var r, -1);
     return idx;
 }
 
@@ -271,8 +426,30 @@ fn name_equals(env: Env, name_id: i64, bytes: []u8) -> bool {
 }
 
 fn push_term(var r: mem::Region, var env: Env, t: Term) -> i64 {
+    let h = hash_term_struct(t);
+    let base = cast<i64>(h & cast<u64>(term_hash_mask));
+    var empty_slot: i64 = -1;
+    var k: i64 = 0;
+    while k < 4 {
+        let slot = (base + k) & term_hash_mask;
+        let cand = env.term_hash_table.get(slot) orelse -1;
+        if cand < 0 {
+            if empty_slot < 0 {
+                empty_slot = slot;
+            }
+            break;
+        }
+        if env.terms.get(cand) |et| {
+            if term_struct_exact_eq(et, t) {
+                return cand;
+            }
+        }
+        k = k + 1;
+    }
     let id = env.terms.len();
     env.terms.push(var r, t);
+    let dst_slot = if empty_slot >= 0 { empty_slot } else { base };
+    let _ = env.term_hash_table.replace(dst_slot, id);
     return id;
 }
 
@@ -421,16 +598,23 @@ fn get_term(env: Env, id: i64) -> Term {
 }
 
 fn find_decl_idx(env: Env, name_id: i64) -> i64 {
-    var i: i64 = env.decls.len() - 1;
+    if name_id >= 0 and name_id < env.name_to_decl.len() {
+        return env.name_to_decl.get(name_id) orelse -1;
+    }
+    return -1;
+}
+
+fn ctx_has_let_val(ctx: array::Array<LocalDecl>) -> bool {
+    var i: i64 = ctx.len() - 1;
     while i >= 0 {
-        if env.decls.get(i) |d| {
-            if d.name_id == name_id {
-                return i;
+        if ctx.get(i) |ld| {
+            if ld.has_val {
+                return true;
             }
         }
         i = i - 1;
     }
-    return -1;
+    return false;
 }
 
 fn find_local_by_fvar(ctx: array::Array<LocalDecl>, fvar_id: i64) -> i64 {
@@ -1615,6 +1799,17 @@ fn whnf(
     if env.err.len() > 0 {
         return -1;
     }
+    let can_cache = !ctx_has_let_val(ctx);
+    let wkey = term_id * 2 + (if allow_delta { 1 } else { 0 });
+    let wslot = cast<i64>(hash_mix_u64(cast<u64>(wkey)) & cast<u64>(whnf_cache_mask));
+    if can_cache {
+        if (env.whnf_gen.get(wslot) orelse 0) == env.cache_gen and (env.whnf_key.get(wslot) orelse -1) == wkey {
+            let cached = env.whnf_val.get(wslot) orelse -1;
+            if cached >= 0 {
+                return cached;
+            }
+        }
+    }
     var cur = term_id;
     var args = array::new<i64>(var r);
     while true {
@@ -1637,21 +1832,21 @@ fn whnf(
         } else if head.kind == TermKind::FVar {
             let lidx = find_local_by_fvar(ctx, head.val);
             if lidx >= 0 {
-                let ld = ctx.get(lidx) orelse return cur;
+                let ld = ctx.get(lidx) orelse break;
                 if ld.has_val {
                     cur = mk_apps_beta(var r, var env, ld.val_id, args, 0);
                 } else {
-                    return cur;
+                    break;
                 }
             } else {
-                return cur;
+                break;
             }
         } else if head.kind == TermKind::Const {
             let didx = find_decl_idx(env, head.name_id);
             if didx < 0 {
-                return cur;
+                break;
             }
-            let d = env.decls.get(didx) orelse return cur;
+            let d = env.decls.get(didx) orelse break;
             if d.kind == DeclKind::Def and allow_delta {
                 cur = mk_apps_beta(var r, var env, d.val_id, args, 0);
             } else if d.kind == DeclKind::Recursor {
@@ -1665,17 +1860,22 @@ fn whnf(
                 if reduced >= 0 {
                     cur = reduced;
                 } else if reduced == -2 {
-                    return cur;
+                    break;
                 } else {
                     set_env_err(var r, var env, "iota reduction failed");
                     return -1;
                 }
             } else {
-                return cur;
+                break;
             }
         } else {
-            return cur;
+            break;
         }
+    }
+    if can_cache and cur >= 0 and env.err.len() == 0 and !is_kernel_exhausted(env) {
+        let _ = env.whnf_key.replace(wslot, wkey);
+        let _ = env.whnf_gen.replace(wslot, env.cache_gen);
+        let _ = env.whnf_val.replace(wslot, cur);
     }
     return cur;
 }
@@ -2009,12 +2209,33 @@ fn is_def_eq(
         }
         return false;
     }
+    if id1 == id2 {
+        return true;
+    }
+    let can_cache = !ctx_has_let_val(ctx);
+    let ca = if id1 < id2 { id1 } else { id2 };
+    let cb = if id1 < id2 { id2 } else { id1 };
+    let dslot = cast<i64>(hash_mix_u64(hash_mix_u64(cast<u64>(ca)) ^ cast<u64>(cb)) & cast<u64>(defeq_cache_mask));
+    if can_cache {
+        if (env.defeq_gen.get(dslot) orelse 0) == env.cache_gen
+            and (env.defeq_k1.get(dslot) orelse -1) == ca
+            and (env.defeq_k2.get(dslot) orelse -1) == cb
+        {
+            return (env.defeq_val.get(dslot) orelse 0) == 1;
+        }
+    }
     let ok = is_def_eq_core(var r, var env, var ctx, id1, id2, depth);
     if env.err.len() > 0 or env.fuel <= 0 or env.exhausted {
         if env.err.len() == 0 {
             set_exhausted_err(var r, var env, "definitional equality fuel exhausted");
         }
         return false;
+    }
+    if can_cache {
+        let _ = env.defeq_k1.replace(dslot, ca);
+        let _ = env.defeq_k2.replace(dslot, cb);
+        let _ = env.defeq_gen.replace(dslot, env.cache_gen);
+        let _ = env.defeq_val.replace(dslot, if ok { 1 } else { 0 });
     }
     return ok;
 }
@@ -2390,7 +2611,7 @@ fn kernel_add_inductive(
     let saved_rec_cache = env.rec_cache_ind.len();
 
     let ind_idx = env.inductives.len();
-    env.decls.push(var r, Decl {
+    push_decl(var r, var env, Decl {
         kind: DeclKind::Inductive,
         name_id: name_id,
         ty_id: ind_ty_id,
@@ -2410,7 +2631,7 @@ fn kernel_add_inductive(
         let cname_id = ctor_name_ids.get(ci) orelse -1;
         let cty_id = ctor_ty_ids.get(ci) orelse -1;
         if find_decl_idx(env, cname_id) >= 0 or cname_id == rec_name_id {
-            while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+            rollback_decls(var env, saved_decls);
             while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
             while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
             set_env_err(var r, var env, "duplicate constructor name");
@@ -2419,7 +2640,7 @@ fn kernel_add_inductive(
         var dup_j: i64 = 0;
         while dup_j < ci {
             if (ctor_name_ids.get(dup_j) orelse -1) == cname_id {
-                while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+                rollback_decls(var env, saved_decls);
                 while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
                 while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
                 set_env_err(var r, var env, "duplicate constructor name in inductive");
@@ -2428,7 +2649,7 @@ fn kernel_add_inductive(
             dup_j = dup_j + 1;
         }
         if !is_closed_no_fvars(env, cty_id, 0) {
-            while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+            rollback_decls(var env, saved_decls);
             while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
             while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
             set_env_err(var r, var env, "constructor type is not closed");
@@ -2438,7 +2659,7 @@ fn kernel_add_inductive(
         var empty_ctx = array::new<LocalDecl>(var r);
         let c_sort = infer_type_sort(var r, var env, var empty_ctx, cty_id, true, 0);
         if c_sort < 0 or env.err.len() > 0 or is_kernel_exhausted(env) {
-            while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+            rollback_decls(var env, saved_decls);
             while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
             while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
             return false;
@@ -2450,14 +2671,14 @@ fn kernel_add_inductive(
         while pp < num_params {
             cur_c = whnf(var r, var env, var ctx, cur_c, true, 0);
             if cur_c < 0 or env.err.len() > 0 or is_kernel_exhausted(env) {
-                while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+                rollback_decls(var env, saved_decls);
                 while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
                 while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
                 return false;
             }
             let pt = get_term(env, cur_c);
             if pt.kind != TermKind::Pi {
-                while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+                rollback_decls(var env, saved_decls);
                 while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
                 while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
                 set_env_err(var r, var env, "constructor missing inductive parameter binder");
@@ -2465,7 +2686,7 @@ fn kernel_add_inductive(
             }
             let exp_pty = param_tys.get(pp) orelse -1;
             if !is_def_eq(var r, var env, var ctx, pt.a, exp_pty, 0) {
-                while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+                rollback_decls(var env, saved_decls);
                 while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
                 while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
                 set_env_err(var r, var env, "constructor parameter type mismatch");
@@ -2484,7 +2705,7 @@ fn kernel_add_inductive(
         while true {
             cur_c = whnf(var r, var env, var ctx, cur_c, true, 0);
             if cur_c < 0 or env.err.len() > 0 or is_kernel_exhausted(env) {
-                while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+                rollback_decls(var env, saved_decls);
                 while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
                 while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
                 return false;
@@ -2495,13 +2716,13 @@ fn kernel_add_inductive(
             }
             let f_sort = infer_type_sort(var r, var env, var ctx, ft.a, true, 0);
             if f_sort < 0 or env.err.len() > 0 or is_kernel_exhausted(env) {
-                while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+                rollback_decls(var env, saved_decls);
                 while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
                 while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
                 return false;
             }
             if ind_level > 0 and f_sort > ind_level {
-                while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+                rollback_decls(var env, saved_decls);
                 while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
                 while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
                 set_env_err(var r, var env, "universe predicativity violation in inductive constructor field");
@@ -2511,7 +2732,7 @@ fn kernel_add_inductive(
                 var r, var env, var ctx, name_id, num_params, num_indices, param_terms, ft.a, 0,
             );
             if !pos.ok or env.err.len() > 0 or is_kernel_exhausted(env) {
-                while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+                rollback_decls(var env, saved_decls);
                 while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
                 while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
                 return false;
@@ -2530,7 +2751,7 @@ fn kernel_add_inductive(
 
         let ret_w = whnf(var r, var env, var ctx, cur_c, true, 0);
         if ret_w < 0 or env.err.len() > 0 or is_kernel_exhausted(env) {
-            while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+            rollback_decls(var env, saved_decls);
             while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
             while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
             return false;
@@ -2539,7 +2760,7 @@ fn kernel_add_inductive(
         let ret_head_id = collect_spine(var r, env, ret_w, var ret_args);
         let ret_head = get_term(env, ret_head_id);
         if ret_head.kind != TermKind::Const or ret_head.name_id != name_id or ret_args.len() != num_params + num_indices {
-            while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+            rollback_decls(var env, saved_decls);
             while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
             while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
             set_env_err(var r, var env, "constructor return type must apply the inductive type to its params and indices");
@@ -2549,7 +2770,7 @@ fn kernel_add_inductive(
         while ai < ret_args.len() {
             let rarg = ret_args.get(ai) orelse -1;
             if occurs_const(env, rarg, name_id) {
-                while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+                rollback_decls(var env, saved_decls);
                 while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
                 while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
                 set_env_err(var r, var env, "inductive cannot occur inside its constructor return arguments");
@@ -2558,7 +2779,7 @@ fn kernel_add_inductive(
             if ai < num_params {
                 let pt = param_terms.get(ai) orelse -1;
                 if !is_def_eq(var r, var env, var ctx, rarg, pt, 0) {
-                    while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+                    rollback_decls(var env, saved_decls);
                     while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
                     while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
                     set_env_err(var r, var env, "constructor return parameter must match inductive parameter");
@@ -2580,7 +2801,7 @@ fn kernel_add_inductive(
                         let rarg = ret_args.get(num_params + ri) orelse -1;
                         let rarg_w = whnf(var r, var env, var ctx, rarg, true, 0);
                         if rarg_w < 0 or env.err.len() > 0 or is_kernel_exhausted(env) {
-                            while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+                            rollback_decls(var env, saved_decls);
                             while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
                             while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
                             return false;
@@ -2628,7 +2849,7 @@ fn kernel_add_inductive(
     while reg_i < ctor_name_ids.len() {
         let cname_id = ctor_name_ids.get(reg_i) orelse -1;
         let cty_id = ctor_ty_ids.get(reg_i) orelse -1;
-        env.decls.push(var r, Decl {
+        push_decl(var r, var env, Decl {
             kind: DeclKind::Ctor,
             name_id: cname_id,
             ty_id: cty_id,
@@ -2640,7 +2861,7 @@ fn kernel_add_inductive(
         reg_i = reg_i + 1;
     }
 
-    env.decls.push(var r, Decl {
+    push_decl(var r, var env, Decl {
         kind: DeclKind::Recursor,
         name_id: rec_name_id,
         ty_id: -1,
@@ -2655,7 +2876,7 @@ fn kernel_add_inductive(
         if env.err.len() == 0 {
             set_env_err(var r, var env, "failed to construct recursor type");
         }
-        while env.decls.len() > saved_decls { let _ = env.decls.pop(); }
+        rollback_decls(var env, saved_decls);
         while env.inductives.len() > saved_inds { let _ = env.inductives.pop(); }
         while env.ctors.len() > saved_ctors { let _ = env.ctors.pop(); }
         while env.rec_fields.len() > saved_rfs { let _ = env.rec_fields.pop(); }
@@ -2674,7 +2895,7 @@ fn kernel_add_axiom(var r: mem::Region, var env: Env, name_id: i64, ty_id: i64) 
     if env.err.len() > 0 {
         return false;
     }
-    env.fuel = 500000;
+    env.fuel = env.default_fuel;
     env.exhausted = false;
     if find_decl_idx(env, name_id) >= 0 {
         set_env_err(var r, var env, "duplicate declaration name");
@@ -2693,7 +2914,7 @@ fn kernel_add_axiom(var r: mem::Region, var env: Env, name_id: i64, ty_id: i64) 
         return false;
     }
     let didx = env.decls.len();
-    env.decls.push(var r, Decl {
+    push_decl(var r, var env, Decl {
         kind: DeclKind::Axiom,
         name_id: name_id,
         ty_id: ty_id,
@@ -2711,7 +2932,7 @@ fn kernel_add_def(var r: mem::Region, var env: Env, name_id: i64, ty_id: i64, va
     if env.err.len() > 0 {
         return false;
     }
-    env.fuel = 500000;
+    env.fuel = env.default_fuel;
     env.exhausted = false;
     if find_decl_idx(env, name_id) >= 0 {
         set_env_err(var r, var env, "duplicate declaration name");
@@ -2740,7 +2961,7 @@ fn kernel_add_def(var r: mem::Region, var env: Env, name_id: i64, ty_id: i64, va
     }
     let didx = env.decls.len();
     let h = didx + 1;
-    env.decls.push(var r, Decl {
+    push_decl(var r, var env, Decl {
         kind: DeclKind::Def,
         name_id: name_id,
         ty_id: ty_id,
@@ -2758,7 +2979,7 @@ fn kernel_add_theorem(var r: mem::Region, var env: Env, name_id: i64, ty_id: i64
     if env.err.len() > 0 {
         return false;
     }
-    env.fuel = 500000;
+    env.fuel = env.default_fuel;
     env.exhausted = false;
     if find_decl_idx(env, name_id) >= 0 {
         set_env_err(var r, var env, "duplicate declaration name");
@@ -2786,7 +3007,7 @@ fn kernel_add_theorem(var r: mem::Region, var env: Env, name_id: i64, ty_id: i64
         return false;
     }
     let didx = env.decls.len();
-    env.decls.push(var r, Decl {
+    push_decl(var r, var env, Decl {
         kind: DeclKind::Theorem,
         name_id: name_id,
         ty_id: ty_id,
@@ -3563,7 +3784,7 @@ fn kernel_add_numeric_theorem(
     env.num_certs.push(var r, move trimmed);
 
     let didx = env.decls.len();
-    env.decls.push(var r, Decl {
+    push_decl(var r, var env, Decl {
         kind: DeclKind::NumericTheorem,
         name_id: name_id,
         ty_id: ty_id,
@@ -3829,6 +4050,9 @@ enum TokKind {
     LeftArrow,
     SeqAll,
     Turnstile,
+    LAngle,
+    RAngle,
+    QHole,
     Star,
     Comma,
     Semi,
@@ -3984,6 +4208,25 @@ fn tokenize_cic(var r: mem::Region, src: []u8, var tokens: array::Array<Token>, 
         } else if ch == 226 and i + 2 < n and src[i + 1] == 138 and src[i + 2] == 162 {
             tokens.push(var r, Token { kind: TokKind::Turnstile, start: i, end: i + 3, line: line, int_val: 0 });
             i = i + 3;
+        } else if ch == 226 and i + 2 < n and src[i + 1] == 159 and src[i + 2] == 168 {
+            tokens.push(var r, Token { kind: TokKind::LAngle, start: i, end: i + 3, line: line, int_val: 0 });
+            i = i + 3;
+        } else if ch == 226 and i + 2 < n and src[i + 1] == 159 and src[i + 2] == 169 {
+            tokens.push(var r, Token { kind: TokKind::RAngle, start: i, end: i + 3, line: line, int_val: 0 });
+            i = i + 3;
+        } else if ch == 226 and i + 2 < n and src[i + 1] == 134 and src[i + 2] == 144 {
+            tokens.push(var r, Token { kind: TokKind::LeftArrow, start: i, end: i + 3, line: line, int_val: 0 });
+            i = i + 3;
+        } else if ch == 226 and i + 2 < n and src[i + 1] == 134 and src[i + 2] == 146 {
+            tokens.push(var r, Token { kind: TokKind::Arrow, start: i, end: i + 3, line: line, int_val: 0 });
+            i = i + 3;
+        } else if ch == 63 and i + 1 < n and is_ident_start(src[i + 1]) {
+            let st = i + 1;
+            i = i + 2;
+            while i < n and is_ident_cont(src[i]) {
+                i = i + 1;
+            }
+            tokens.push(var r, Token { kind: TokKind::QHole, start: st, end: i, line: line, int_val: 0 });
         } else if ch == 124 and i + 1 < n and src[i + 1] == 45 {
             tokens.push(var r, Token { kind: TokKind::Turnstile, start: i, end: i + 2, line: line, int_val: 0 });
             i = i + 2;
@@ -4113,15 +4356,18 @@ enum SExprKind {
     Sort,
     Var,
     Hole,
+    GoalHole,
     App,
     Lam,
     Pi,
     Let,
+    LetPat,
     RatLit,
     NatLit,
     NegIntLit,
     StrLit,
     ListLit,
+    AnonCtor,
     If,
     RecordLit,
     RecordUpdate,
@@ -4162,14 +4408,30 @@ struct MultiMatchArm {
     rhs_expr: i64,
 }
 
+enum RPatKind {
+    Var,
+    Rfl,
+    Tuple,
+    Alt,
+}
+
+struct RPat {
+    kind: RPatKind,
+    name_id: i64,
+    sub_start: i64,
+    sub_len: i64,
+}
+
 enum TacKind {
     Intro,
     Exact,
+    Refine,
     Apply,
     Rfl,
     Rewrite,
     Simp,
     SimpAll,
+    Simpa,
     Unfold,
     Dsimp,
     Constructor,
@@ -4181,12 +4443,17 @@ enum TacKind {
     Induction,
     Cases,
     CasesExpr,
+    Rcases,
     ByCases,
     Subst,
     Decide,
     Omega,
     HaveTerm,
     HaveBlock,
+    LetTac,
+    RenameI,
+    Exfalso,
+    Trivial,
     Assumption,
     FocusBlock,
     SeqAll,
@@ -4254,6 +4521,9 @@ struct Parser {
     pat_items: array::Array<PatItem>,
     multi_arms: array::Array<MultiMatchArm>,
     gen_names: array::Array<i64>,
+    at_hyps: array::Array<i64>,
+    rpats: array::Array<RPat>,
+    rpat_children: array::Array<i64>,
     simp_exprs: array::Array<i64>,
     simp_revs: array::Array<bool>,
     tacs: array::Array<TacNode>,
@@ -4721,6 +4991,8 @@ fn can_start_atom(p: Parser) -> bool {
         or tok.kind == TokKind::NegInt
         or tok.kind == TokKind::StrLit
         or tok.kind == TokKind::LBracket
+        or tok.kind == TokKind::LAngle
+        or tok.kind == TokKind::QHole
     {
         return true;
     }
@@ -4829,6 +5101,64 @@ fn parse_atom(var r: mem::Region, var p: Parser, var env: Env) -> i64 {
         }
         return push_sexpr(var r, var p, SExpr {
             kind: SExprKind::ListLit,
+            val: 0,
+            a: estart,
+            b: elems.len(),
+            c: -1,
+            name_id: 0,
+            binfo: bi_explicit,
+            has_explicit_lvl: false,
+            is_explicit_head: false,
+        });
+    }
+    if tok.kind == TokKind::QHole {
+        let qtok = p_advance(var p);
+        let qnm = intern_bytes(var r, var env, p_tok_bytes(p, qtok));
+        return push_sexpr(var r, var p, SExpr {
+            kind: SExprKind::GoalHole,
+            val: 0,
+            a: -1,
+            b: -1,
+            c: -1,
+            name_id: qnm,
+            binfo: bi_explicit,
+            has_explicit_lvl: false,
+            is_explicit_head: false,
+        });
+    }
+    if tok.kind == TokKind::LAngle {
+        let _ = p_advance(var p);
+        let saved_no_rec = p.no_record_lit;
+        p.no_record_lit = false;
+        var elems = array::new<i64>(var r);
+        while !p.failed and p_peek(p, 0).kind != TokKind::RAngle and p_peek(p, 0).kind != TokKind::Eof {
+            let elem = parse_expr(var r, var p, var env);
+            if p.failed {
+                p.no_record_lit = saved_no_rec;
+                return -1;
+            }
+            elems.push(var r, elem);
+            if p_peek(p, 0).kind == TokKind::Comma {
+                let _ = p_advance(var p);
+            } else if p_peek(p, 0).kind == TokKind::RAngle {
+            } else {
+                p.no_record_lit = saved_no_rec;
+                p_err(var r, var p, "expected ',' or right angle bracket in anonymous constructor");
+                return -1;
+            }
+        }
+        p.no_record_lit = saved_no_rec;
+        if !p_expect(var r, var p, TokKind::RAngle, "expected closing angle bracket for anonymous constructor") {
+            return -1;
+        }
+        let estart = p.list_elems.len();
+        var ei: i64 = 0;
+        while elems.get(ei) |e| {
+            p.list_elems.push(var r, e);
+            ei = ei + 1;
+        }
+        return push_sexpr(var r, var p, SExpr {
+            kind: SExprKind::AnonCtor,
             val: 0,
             a: estart,
             b: elems.len(),
@@ -5342,6 +5672,64 @@ fn parse_expr(var r: mem::Region, var p: Parser, var env: Env) -> i64 {
 
     if p_is_ident_eq(p, 0, "let") {
         let _ = p_advance(var p);
+        if p_peek(p, 0).kind == TokKind::LParen or p_peek(p, 0).kind == TokKind::LAngle {
+            let close_k = if p_peek(p, 0).kind == TokKind::LParen { TokKind::RParen } else { TokKind::RAngle };
+            let _ = p_advance(var p);
+            var pnames = array::new<i64>(var r);
+            while !p.failed and p_peek(p, 0).kind != close_k and p_peek(p, 0).kind != TokKind::Eof {
+                if p_peek(p, 0).kind != TokKind::Ident {
+                    p_err(var r, var p, "expected variable name in destructuring let");
+                    return -1;
+                }
+                let ntok = p_advance(var p);
+                let nm = intern_bytes(var r, var env, p_tok_bytes(p, ntok));
+                pnames.push(var r, nm);
+                if p_peek(p, 0).kind == TokKind::Comma {
+                    let _ = p_advance(var p);
+                } else if p_peek(p, 0).kind == close_k {
+                } else {
+                    p_err(var r, var p, "expected ',' or closing delimiter in destructuring let");
+                    return -1;
+                }
+            }
+            if !p_expect(var r, var p, close_k, "expected closing delimiter in destructuring let") {
+                return -1;
+            }
+            if pnames.len() < 1 {
+                p_err(var r, var p, "destructuring let requires at least one binder");
+                return -1;
+            }
+            if !p_expect(var r, var p, TokKind::ColonEq, "expected ':=' in destructuring let") {
+                return -1;
+            }
+            let val_e = parse_expr(var r, var p, var env);
+            if p.failed { return -1; }
+            if p_peek(p, 0).kind == TokKind::Semi or p_is_ident_eq(p, 0, "in") {
+                let _ = p_advance(var p);
+            } else {
+                p_err(var r, var p, "expected ';' or 'in' after destructuring let value");
+                return -1;
+            }
+            let body_e = parse_expr(var r, var p, var env);
+            if p.failed { return -1; }
+            let pstart = p.match_pats.len();
+            var pi: i64 = 0;
+            while pnames.get(pi) |pnm| {
+                p.match_pats.push(var r, pnm);
+                pi = pi + 1;
+            }
+            return push_sexpr(var r, var p, SExpr {
+                kind: SExprKind::LetPat,
+                val: pstart,
+                a: val_e,
+                b: body_e,
+                c: -1,
+                name_id: pnames.len(),
+                binfo: bi_explicit,
+                has_explicit_lvl: false,
+                is_explicit_head: false,
+            });
+        }
         if p_peek(p, 0).kind != TokKind::Ident {
             p_err(var r, var p, "expected variable name after 'let'");
             return -1;
@@ -5423,6 +5811,148 @@ fn parse_expr(var r: mem::Region, var p: Parser, var env: Env) -> i64 {
         });
     }
     return lhs;
+}
+
+fn parse_at_clause_multi(
+    var r: mem::Region,
+    var p: Parser,
+    var env: Env,
+    var at_hyp_out: i64,
+    var at_start_out: i64,
+    var also_goal_out: bool,
+) -> bool {
+    at_hyp_out = 0;
+    at_start_out = -1;
+    also_goal_out = false;
+    if !p_is_ident_eq(p, 0, "at") {
+        return true;
+    }
+    let _ = p_advance(var p);
+    if p_peek(p, 0).kind == TokKind::Star {
+        let _ = p_advance(var p);
+        at_hyp_out = -1;
+        also_goal_out = true;
+        return true;
+    }
+    if p_peek(p, 0).kind == TokKind::Turnstile {
+        let _ = p_advance(var p);
+        at_hyp_out = 0;
+        also_goal_out = true;
+        return true;
+    }
+    var hyps = array::new<i64>(var r);
+    while p_peek(p, 0).kind == TokKind::Ident {
+        let htok = p_advance(var p);
+        let hnm = intern_bytes(var r, var env, p_tok_bytes(p, htok));
+        hyps.push(var r, hnm);
+    }
+    if p_peek(p, 0).kind == TokKind::Turnstile {
+        let _ = p_advance(var p);
+        also_goal_out = true;
+    }
+    if hyps.len() == 0 and !also_goal_out {
+        p_err(var r, var p, "expected hypothesis name, '*', or '|-' after 'at'");
+        return false;
+    }
+    if hyps.len() == 1 {
+        at_hyp_out = hyps.get(0) orelse 0;
+        return true;
+    }
+    if hyps.len() > 1 {
+        let st = p.at_hyps.len();
+        var i: i64 = 0;
+        while hyps.get(i) |h| {
+            p.at_hyps.push(var r, h);
+            i = i + 1;
+        }
+        at_start_out = st;
+        at_hyp_out = -2 - hyps.len();
+    }
+    return true;
+}
+
+fn parse_rpat_atom(var r: mem::Region, var p: Parser, var env: Env) -> i64 {
+    if p.failed {
+        return -1;
+    }
+    let tok = p_peek(p, 0);
+    if tok.kind == TokKind::LParen {
+        let _ = p_advance(var p);
+        let inner = parse_rpat(var r, var p, var env);
+        if p.failed { return -1; }
+        if !p_expect(var r, var p, TokKind::RParen, "expected ')' in rcases pattern") {
+            return -1;
+        }
+        return inner;
+    }
+    if tok.kind == TokKind::LAngle {
+        let _ = p_advance(var p);
+        var subs = array::new<i64>(var r);
+        while !p.failed and p_peek(p, 0).kind != TokKind::RAngle and p_peek(p, 0).kind != TokKind::Eof {
+            let sub = parse_rpat(var r, var p, var env);
+            if p.failed { return -1; }
+            subs.push(var r, sub);
+            if p_peek(p, 0).kind == TokKind::Comma {
+                let _ = p_advance(var p);
+            } else if p_peek(p, 0).kind == TokKind::RAngle {
+            } else {
+                p_err(var r, var p, "expected ',' or closing angle bracket in rcases tuple pattern");
+                return -1;
+            }
+        }
+        if !p_expect(var r, var p, TokKind::RAngle, "expected closing angle bracket in rcases pattern") {
+            return -1;
+        }
+        let st = p.rpat_children.len();
+        var i: i64 = 0;
+        while subs.get(i) |s| {
+            p.rpat_children.push(var r, s);
+            i = i + 1;
+        }
+        let id = p.rpats.len();
+        p.rpats.push(var r, RPat { kind: RPatKind::Tuple, name_id: 0, sub_start: st, sub_len: subs.len() });
+        return id;
+    }
+    if tok.kind == TokKind::Ident {
+        let itok = p_advance(var p);
+        let bs = string::from_bytes(var r, p_tok_bytes(p, itok));
+        if mem::equal_bytes(bs.as_bytes(), "rfl") {
+            let id = p.rpats.len();
+            p.rpats.push(var r, RPat { kind: RPatKind::Rfl, name_id: 0, sub_start: 0, sub_len: 0 });
+            return id;
+        }
+        let nm = intern_bytes(var r, var env, bs.as_bytes());
+        let id = p.rpats.len();
+        p.rpats.push(var r, RPat { kind: RPatKind::Var, name_id: nm, sub_start: 0, sub_len: 0 });
+        return id;
+    }
+    p_err(var r, var p, "expected rcases pattern");
+    return -1;
+}
+
+fn parse_rpat(var r: mem::Region, var p: Parser, var env: Env) -> i64 {
+    let first = parse_rpat_atom(var r, var p, var env);
+    if p.failed { return -1; }
+    if p_peek(p, 0).kind != TokKind::Bar {
+        return first;
+    }
+    var alts = array::new<i64>(var r);
+    alts.push(var r, first);
+    while !p.failed and p_peek(p, 0).kind == TokKind::Bar {
+        let _ = p_advance(var p);
+        let nxt = parse_rpat_atom(var r, var p, var env);
+        if p.failed { return -1; }
+        alts.push(var r, nxt);
+    }
+    let st = p.rpat_children.len();
+    var i: i64 = 0;
+    while alts.get(i) |a| {
+        p.rpat_children.push(var r, a);
+        i = i + 1;
+    }
+    let id = p.rpats.len();
+    p.rpats.push(var r, RPat { kind: RPatKind::Alt, name_id: 0, sub_start: st, sub_len: alts.len() });
+    return id;
 }
 
 fn parse_at_clause(var r: mem::Region, var p: Parser, var env: Env, var at_hyp_out: i64, var also_goal_out: bool) -> bool {
@@ -5544,6 +6074,194 @@ fn parse_atom_tactic(var r: mem::Region, var p: Parser, var env: Env, var out_id
         let tid = p.tacs.len();
         p.tacs.push(var r, TacNode {
             kind: TacKind::Exact, name_id: 0, expr_a: e, expr_b: -1, flag: false, sub_start: 0, sub_len: 0,
+        });
+        out_ids.push(var r, tid);
+        return true;
+    }
+    if p_is_ident_eq(p, 0, "refine") {
+        let _ = p_advance(var p);
+        let e = parse_expr(var r, var p, var env);
+        if p.failed { return false; }
+        let tid = p.tacs.len();
+        p.tacs.push(var r, TacNode {
+            kind: TacKind::Refine, name_id: 0, expr_a: e, expr_b: -1, flag: false, sub_start: 0, sub_len: 0,
+        });
+        out_ids.push(var r, tid);
+        return true;
+    }
+    if p_is_ident_eq(p, 0, "exfalso") {
+        let _ = p_advance(var p);
+        let tid = p.tacs.len();
+        p.tacs.push(var r, TacNode {
+            kind: TacKind::Exfalso, name_id: 0, expr_a: -1, expr_b: -1, flag: false, sub_start: 0, sub_len: 0,
+        });
+        out_ids.push(var r, tid);
+        return true;
+    }
+    if p_is_ident_eq(p, 0, "trivial") {
+        let _ = p_advance(var p);
+        let tid = p.tacs.len();
+        p.tacs.push(var r, TacNode {
+            kind: TacKind::Trivial, name_id: 0, expr_a: -1, expr_b: -1, flag: false, sub_start: 0, sub_len: 0,
+        });
+        out_ids.push(var r, tid);
+        return true;
+    }
+    if p_is_ident_eq(p, 0, "rename_i") {
+        let _ = p_advance(var p);
+        let st = p.gen_names.len();
+        var cnt: i64 = 0;
+        while p_peek(p, 0).kind == TokKind::Ident {
+            let tok = p_advance(var p);
+            let nm = intern_bytes(var r, var env, p_tok_bytes(p, tok));
+            p.gen_names.push(var r, nm);
+            cnt = cnt + 1;
+        }
+        if cnt == 0 {
+            p_err(var r, var p, "expected at least one name after rename_i");
+            return false;
+        }
+        let tid = p.tacs.len();
+        p.tacs.push(var r, TacNode {
+            kind: TacKind::RenameI, name_id: 0, expr_a: -1, expr_b: -1, flag: false, sub_start: st, sub_len: cnt,
+        });
+        out_ids.push(var r, tid);
+        return true;
+    }
+    if p_is_ident_eq(p, 0, "rcases") {
+        let _ = p_advance(var p);
+        let target_e = parse_expr(var r, var p, var env);
+        if p.failed { return false; }
+        if !p_is_ident_eq(p, 0, "with") {
+            p_err(var r, var p, "expected 'with' after rcases target");
+            return false;
+        }
+        let _ = p_advance(var p);
+        let pat_id = parse_rpat(var r, var p, var env);
+        if p.failed { return false; }
+        let tid = p.tacs.len();
+        p.tacs.push(var r, TacNode {
+            kind: TacKind::Rcases, name_id: 0, expr_a: target_e, expr_b: pat_id, flag: false, sub_start: 0, sub_len: 0,
+        });
+        out_ids.push(var r, tid);
+        return true;
+    }
+    if p_is_ident_eq(p, 0, "simpa") {
+        let _ = p_advance(var p);
+        var is_only = false;
+        if p_is_ident_eq(p, 0, "only") {
+            let _ = p_advance(var p);
+            is_only = true;
+        }
+        var s_exprs = array::new<i64>(var r);
+        var s_revs = array::new<bool>(var r);
+        if p_peek(p, 0).kind == TokKind::LBracket {
+            let _ = p_advance(var p);
+            while !p.failed and p_peek(p, 0).kind != TokKind::RBracket and p_peek(p, 0).kind != TokKind::Eof {
+                var rev_dir = false;
+                if p_peek(p, 0).kind == TokKind::LeftArrow {
+                    let _ = p_advance(var p);
+                    rev_dir = true;
+                }
+                let e = parse_expr(var r, var p, var env);
+                if p.failed { return false; }
+                s_exprs.push(var r, e);
+                s_revs.push(var r, rev_dir);
+                if p_peek(p, 0).kind == TokKind::Comma {
+                    let _ = p_advance(var p);
+                } else if p_peek(p, 0).kind == TokKind::RBracket {
+                } else {
+                    p_err(var r, var p, "expected ',' or ']' in simpa list");
+                    return false;
+                }
+            }
+            if !p_expect(var r, var p, TokKind::RBracket, "expected ']' to close simpa list") {
+                return false;
+            }
+        }
+        var using_e: i64 = -1;
+        if p_is_ident_eq(p, 0, "using") {
+            let _ = p_advance(var p);
+            using_e = parse_expr(var r, var p, var env);
+            if p.failed { return false; }
+        }
+        let st_idx = p.simp_exprs.len();
+        var si: i64 = 0;
+        while si < s_exprs.len() {
+            p.simp_exprs.push(var r, s_exprs.get(si) orelse -1);
+            p.simp_revs.push(var r, s_revs.get(si) orelse false);
+            si = si + 1;
+        }
+        let tid = p.tacs.len();
+        p.tacs.push(var r, TacNode {
+            kind: TacKind::Simpa, name_id: 0, expr_a: using_e, expr_b: -1, flag: is_only, sub_start: st_idx, sub_len: s_exprs.len(),
+        });
+        out_ids.push(var r, tid);
+        return true;
+    }
+    if p_is_ident_eq(p, 0, "let") {
+        let _ = p_advance(var p);
+        if p_peek(p, 0).kind == TokKind::LParen or p_peek(p, 0).kind == TokKind::LAngle {
+            let close_k = if p_peek(p, 0).kind == TokKind::LParen { TokKind::RParen } else { TokKind::RAngle };
+            let _ = p_advance(var p);
+            var pnames = array::new<i64>(var r);
+            while !p.failed and p_peek(p, 0).kind != close_k and p_peek(p, 0).kind != TokKind::Eof {
+                if p_peek(p, 0).kind != TokKind::Ident {
+                    p_err(var r, var p, "expected variable name in destructuring let tactic");
+                    return false;
+                }
+                let ntok = p_advance(var p);
+                let nm = intern_bytes(var r, var env, p_tok_bytes(p, ntok));
+                pnames.push(var r, nm);
+                if p_peek(p, 0).kind == TokKind::Comma {
+                    let _ = p_advance(var p);
+                } else if p_peek(p, 0).kind == close_k {
+                } else {
+                    p_err(var r, var p, "expected ',' or closing delimiter in let tactic");
+                    return false;
+                }
+            }
+            if !p_expect(var r, var p, close_k, "expected closing delimiter in let tactic") {
+                return false;
+            }
+            if !p_expect(var r, var p, TokKind::ColonEq, "expected ':=' in let tactic") {
+                return false;
+            }
+            let val_e = parse_expr(var r, var p, var env);
+            if p.failed { return false; }
+            let pstart = p.match_pats.len();
+            var pi: i64 = 0;
+            while pnames.get(pi) |pnm| {
+                p.match_pats.push(var r, pnm);
+                pi = pi + 1;
+            }
+            let tid = p.tacs.len();
+            p.tacs.push(var r, TacNode {
+                kind: TacKind::LetTac, name_id: -1, expr_a: -1, expr_b: val_e, flag: false, sub_start: pstart, sub_len: pnames.len(),
+            });
+            out_ids.push(var r, tid);
+            return true;
+        }
+        if p_peek(p, 0).kind != TokKind::Ident {
+            p_err(var r, var p, "expected name after 'let' tactic");
+            return false;
+        }
+        let htok = p_advance(var p);
+        let hnm = intern_bytes(var r, var env, p_tok_bytes(p, htok));
+        var ty_e: i64 = -1;
+        if p_peek(p, 0).kind == TokKind::Colon {
+            let _ = p_advance(var p);
+            ty_e = parse_expr(var r, var p, var env);
+            if p.failed { return false; }
+        }
+        if !p_expect(var r, var p, TokKind::ColonEq, "expected ':=' after 'let' tactic") {
+            return false;
+        }
+        let val_e = parse_expr(var r, var p, var env);
+        if p.failed { return false; }
+        let tid = p.tacs.len();
+        p.tacs.push(var r, TacNode {
+            kind: TacKind::LetTac, name_id: hnm, expr_a: ty_e, expr_b: val_e, flag: false, sub_start: 0, sub_len: 0,
         });
         out_ids.push(var r, tid);
         return true;
@@ -5781,6 +6499,11 @@ fn parse_atom_tactic(var r: mem::Region, var p: Parser, var env: Env, var out_id
     if p_is_ident_eq(p, 0, "simp") or p_is_ident_eq(p, 0, "simp_all") {
         let is_all = p_is_ident_eq(p, 0, "simp_all");
         let _ = p_advance(var p);
+        var is_only = false;
+        if !is_all and p_is_ident_eq(p, 0, "only") {
+            let _ = p_advance(var p);
+            is_only = true;
+        }
         var s_exprs = array::new<i64>(var r);
         var s_revs = array::new<bool>(var r);
         if p_peek(p, 0).kind == TokKind::LBracket {
@@ -5808,9 +6531,10 @@ fn parse_atom_tactic(var r: mem::Region, var p: Parser, var env: Env, var out_id
             }
         }
         var at_hyp: i64 = 0;
+        var at_start: i64 = -1;
         var also_g = false;
         if !is_all {
-            if !parse_at_clause(var r, var p, var env, var at_hyp, var also_g) {
+            if !parse_at_clause_multi(var r, var p, var env, var at_hyp, var at_start, var also_g) {
                 return false;
             }
         }
@@ -5829,7 +6553,7 @@ fn parse_atom_tactic(var r: mem::Region, var p: Parser, var env: Env, var out_id
         var also_i: i64 = 0;
         if also_g { also_i = 1; }
         p.tacs.push(var r, TacNode {
-            kind: sk, name_id: at_hyp, expr_a: also_i, expr_b: -1, flag: false, sub_start: st_idx, sub_len: s_exprs.len(),
+            kind: sk, name_id: at_hyp, expr_a: also_i, expr_b: at_start, flag: is_only, sub_start: st_idx, sub_len: s_exprs.len(),
         });
         out_ids.push(var r, tid);
         return true;
@@ -6560,6 +7284,9 @@ struct ElabState {
     rec_gen_idxs: array::Array<i64>,
     rec_field_fvs: array::Array<i64>,
     rec_ih_fvs: array::Array<i64>,
+    allow_goal_holes: bool,
+    goal_base_ctx_len: i64,
+    goal_hole_fvs: array::Array<i64>,
 }
 
 fn new_elab_state(var r: mem::Region) -> ElabState {
@@ -6582,6 +7309,9 @@ fn new_elab_state(var r: mem::Region) -> ElabState {
         rec_gen_idxs: array::new<i64>(var r),
         rec_field_fvs: array::new<i64>(var r),
         rec_ih_fvs: array::new<i64>(var r),
+        allow_goal_holes: false,
+        goal_base_ctx_len: 0,
+        goal_hole_fvs: array::new<i64>(var r),
     };
 }
 
@@ -7743,18 +8473,22 @@ fn collect_varying_rec_params(
                     pi = pi + 1;
                 }
                 var ai: i64 = 0;
-                while ai < exp_pos.len() and ai < s_args.len() {
+                while ai < exp_pos.len() {
                     let pidx = exp_pos.get(ai) orelse -1;
                     if pidx >= 0 and pidx != scrut_idx {
-                        let sa = s_args.get(ai) orelse -1;
-                        var same_var = false;
-                        if p.sexprs.get(sa) |ase| {
-                            if ase.kind == SExprKind::Var and ase.name_id == (param_nms.get(pidx) orelse -1) {
-                                same_var = true;
-                            }
-                        }
-                        if !same_var {
+                        if ai >= s_args.len() {
                             let _ = is_varying.replace(pidx, true);
+                        } else {
+                            let sa = s_args.get(ai) orelse -1;
+                            var same_var = false;
+                            if p.sexprs.get(sa) |ase| {
+                                if ase.kind == SExprKind::Var and ase.name_id == (param_nms.get(pidx) orelse -1) {
+                                    same_var = true;
+                                }
+                            }
+                            if !same_var {
+                                let _ = is_varying.replace(pidx, true);
+                            }
                         }
                     }
                     ai = ai + 1;
@@ -7799,13 +8533,18 @@ fn collect_varying_rec_params(
         }
         return;
     }
-    if se.kind == SExprKind::ListLit {
+    if se.kind == SExprKind::ListLit or se.kind == SExprKind::AnonCtor {
         var ei: i64 = 0;
         while ei < se.b {
             let le = p.list_elems.get(se.a + ei) orelse -1;
             collect_varying_rec_params(var r, p, def_name, param_nms, param_bis, scrut_idx, le, var is_varying, depth + 1);
             ei = ei + 1;
         }
+        return;
+    }
+    if se.kind == SExprKind::LetPat {
+        collect_varying_rec_params(var r, p, def_name, param_nms, param_bis, scrut_idx, se.a, var is_varying, depth + 1);
+        collect_varying_rec_params(var r, p, def_name, param_nms, param_bis, scrut_idx, se.b, var is_varying, depth + 1);
         return;
     }
     if se.kind == SExprKind::Match {
@@ -7875,8 +8614,29 @@ fn try_elaborate_rec_call(
         }
         pi = pi + 1;
     }
+    var supplied_lim = expected_arg_pos.len();
+    var omit_gen_count: i64 = 0;
     if s_args.len() < expected_arg_pos.len() {
-        return -1;
+        let missing = expected_arg_pos.len() - s_args.len();
+        if missing > es.rec_gen_idxs.len() {
+            return -1;
+        }
+        var ok_partial = true;
+        var mk: i64 = 0;
+        while mk < missing {
+            let pidx = expected_arg_pos.get(s_args.len() + mk) orelse -1;
+            let expected_gp = es.rec_gen_idxs.len() - missing + mk;
+            if find_rec_gen_pos(es, pidx) != expected_gp {
+                ok_partial = false;
+                break;
+            }
+            mk = mk + 1;
+        }
+        if !ok_partial {
+            return -1;
+        }
+        supplied_lim = s_args.len();
+        omit_gen_count = missing;
     }
     let saved_ml = es.meta_fvs.len();
     let saved_pl = es.meta_ctx_pool.len();
@@ -7889,7 +8649,7 @@ fn try_elaborate_rec_call(
         gi_init = gi_init + 1;
     }
     var ai: i64 = 0;
-    while ai < expected_arg_pos.len() {
+    while ai < supplied_lim {
         let param_idx = expected_arg_pos.get(ai) orelse -1;
         let param_fv = es.rec_param_fvs.get(param_idx) orelse -1;
         let gen_pos = find_rec_gen_pos(es, param_idx);
@@ -7948,7 +8708,8 @@ fn try_elaborate_rec_call(
         return -1;
     }
     var gi: i64 = 0;
-    while gi < es.rec_gen_idxs.len() {
+    let apply_gen_lim = es.rec_gen_idxs.len() - omit_gen_count;
+    while gi < apply_gen_lim {
         let ga = gen_arg_vals.get(gi) orelse -1;
         if ga >= 0 {
             if !head_se.is_explicit_head and cur_fn_ty >= 0 {
@@ -8474,6 +9235,214 @@ fn compile_multi_match(
     return rec_app;
 }
 
+fn elaborate_anon_ctor_slice(
+    var r: mem::Region,
+    p: Parser,
+    var env: Env,
+    var es: ElabState,
+    var ctx: array::Array<LocalDecl>,
+    elem_start: i64,
+    elem_len: i64,
+    expected_ty: i64,
+) -> i64 {
+    if expected_ty < 0 {
+        set_env_err(var r, var env, "anonymous constructor requires an expected inductive type");
+        return -1;
+    }
+    let ew = elab_whnf(var r, var env, es, ctx, expected_ty, true);
+    if ew < 0 { return -1; }
+    var exp_args = array::new<i64>(var r);
+    let eh_id = collect_spine(var r, env, ew, var exp_args);
+    let eh = get_term(env, eh_id);
+    if eh.kind != TermKind::Const {
+        set_env_err(var r, var env, "anonymous constructor expected type is not an inductive type");
+        return -1;
+    }
+    let didx = find_decl_idx(env, eh.name_id);
+    if didx < 0 {
+        set_env_err(var r, var env, "anonymous constructor expected type is undeclared");
+        return -1;
+    }
+    let d = env.decls.get(didx) orelse return -1;
+    if d.kind != DeclKind::Inductive {
+        set_env_err(var r, var env, "anonymous constructor expected type is not an inductive");
+        return -1;
+    }
+    let ind = env.inductives.get(d.ind_idx) orelse return -1;
+    if ind.ctor_len != 1 {
+        set_env_err(var r, var env, "anonymous constructor requires a single-constructor inductive type");
+        return -1;
+    }
+    let ctor = env.ctors.get(ind.ctor_start) orelse return -1;
+    let nf = ctor.num_fields;
+    let right_nest = elem_len > nf and nf == 2;
+    if elem_len != nf and !right_nest {
+        set_env_err(var r, var env, "anonymous constructor element count does not match constructor fields");
+        return -1;
+    }
+    var res = mk_const(var r, var env, ctor.name_id, 0);
+    var cur_ty = ctor.ty_id;
+    var pi: i64 = 0;
+    while pi < ind.num_params {
+        cur_ty = elab_whnf(var r, var env, es, ctx, cur_ty, true);
+        if cur_ty < 0 { return -1; }
+        let pt = get_term(env, cur_ty);
+        if pt.kind != TermKind::Pi {
+            set_env_err(var r, var env, "internal error: expected Pi for constructor param in anon ctor");
+            return -1;
+        }
+        var pval: i64 = -1;
+        if pi < exp_args.len() {
+            pval = exp_args.get(pi) orelse -1;
+        } else {
+            let mfv = fresh_meta(var r, var env, var es, ctx, pt.a, pt.binfo == bi_inst);
+            pval = mk_fvar(var r, var env, mfv, pt.name_id);
+        }
+        res = mk_app(var r, var env, res, pval);
+        cur_ty = subst_bvar(var r, var env, pt.b, 0, pval);
+        pi = pi + 1;
+    }
+    var fi: i64 = 0;
+    while fi < nf {
+        cur_ty = elab_whnf(var r, var env, es, ctx, cur_ty, true);
+        if cur_ty < 0 { return -1; }
+        let ft = get_term(env, cur_ty);
+        if ft.kind != TermKind::Pi {
+            set_env_err(var r, var env, "internal error: expected Pi for constructor field in anon ctor");
+            return -1;
+        }
+        var fval: i64 = -1;
+        if right_nest and fi == 1 {
+            fval = elaborate_anon_ctor_slice(var r, p, var env, var es, var ctx, elem_start + 1, elem_len - 1, ft.a);
+        } else {
+            let fse = p.list_elems.get(elem_start + fi) orelse -1;
+            fval = elaborate_with_es(var r, p, var env, var es, var ctx, fse, ft.a);
+        }
+        if fval < 0 { return -1; }
+        let fty = elab_infer_type(var r, var env, es, ctx, fval);
+        if fty >= 0 {
+            var bf = array::new<i64>(var r);
+            let _ = unify_terms(var r, var env, var es, var ctx, fty, ft.a, var bf, 0);
+        }
+        res = mk_app(var r, var env, res, fval);
+        cur_ty = subst_bvar(var r, var env, ft.b, 0, fval);
+        fi = fi + 1;
+    }
+    var bf = array::new<i64>(var r);
+    let _ = unify_terms(var r, var env, var es, var ctx, cur_ty, expected_ty, var bf, 0);
+    return res;
+}
+
+fn elaborate_let_pat_slice(
+    var r: mem::Region,
+    p: Parser,
+    var env: Env,
+    var es: ElabState,
+    var ctx: array::Array<LocalDecl>,
+    val_t: i64,
+    pat_start: i64,
+    pat_len: i64,
+    body_se: i64,
+    expected_ty: i64,
+) -> i64 {
+    let val_ty_raw = elab_infer_type(var r, var env, es, ctx, val_t);
+    if val_ty_raw < 0 {
+        set_env_err(var r, var env, "destructuring let: failed to infer value type");
+        return -1;
+    }
+    let val_ty = elab_whnf(var r, var env, es, ctx, val_ty_raw, true);
+    if val_ty < 0 { return -1; }
+    var vargs = array::new<i64>(var r);
+    let vh_id = collect_spine(var r, env, val_ty, var vargs);
+    let vh = get_term(env, vh_id);
+    if vh.kind != TermKind::Const {
+        set_env_err(var r, var env, "destructuring let value does not have a structure/inductive type");
+        return -1;
+    }
+    let sidx = find_struct_idx(env, vh.name_id);
+    if sidx < 0 {
+        set_env_err(var r, var env, "destructuring let currently requires a structure type (such as Prod)");
+        return -1;
+    }
+    let sinfo = env.structs.get(sidx) orelse return -1;
+    let nf = sinfo.field_len;
+    let right_nest = pat_len > nf and nf == 2;
+    if pat_len != nf and !right_nest {
+        set_env_err(var r, var env, "destructuring let binder count does not match structure fields");
+        return -1;
+    }
+    let sname = get_name_copy(var r, env, sinfo.name_id);
+    let tmp_nm = fresh_auto_name(var r, var env, "_lp_");
+    let tmp_fv = fresh_fvar_id(var env);
+    let tmp_fvt = mk_fvar(var r, var env, tmp_fv, tmp_nm);
+    let saved_ctx = ctx.len();
+    ctx.push(var r, LocalDecl { fvar_id: tmp_fv, name_id: tmp_nm, ty_id: val_ty, has_val: true, val_id: val_t });
+
+    var bind_fvs = array::new<i64>(var r);
+    var bind_nms = array::new<i64>(var r);
+    var bind_tys = array::new<i64>(var r);
+    var bind_vals = array::new<i64>(var r);
+    var last_proj: i64 = -1;
+
+    var fi: i64 = 0;
+    while fi < nf {
+        let f_short = get_name_copy(var r, env, env.struct_fields.get(sinfo.field_start + fi) orelse 0);
+        let proj_nm = intern_qual(var r, var env, sname.as_bytes(), f_short.as_bytes());
+        var proj_t = mk_const(var r, var env, proj_nm, 0);
+        var pi: i64 = 0;
+        while pi < sinfo.num_params {
+            proj_t = mk_app(var r, var env, proj_t, vargs.get(pi) orelse -1);
+            pi = pi + 1;
+        }
+        proj_t = mk_app(var r, var env, proj_t, tmp_fvt);
+        if right_nest and fi == 1 {
+            last_proj = proj_t;
+        } else {
+            let pnm = p.match_pats.get(pat_start + fi) orelse 0;
+            let pty = elab_infer_type(var r, var env, es, ctx, proj_t);
+            if pty < 0 {
+                restore_ctx(var ctx, saved_ctx);
+                return -1;
+            }
+            let pfv = fresh_fvar_id(var env);
+            ctx.push(var r, LocalDecl { fvar_id: pfv, name_id: pnm, ty_id: pty, has_val: true, val_id: proj_t });
+            bind_fvs.push(var r, pfv);
+            bind_nms.push(var r, pnm);
+            bind_tys.push(var r, pty);
+            bind_vals.push(var r, proj_t);
+        }
+        fi = fi + 1;
+    }
+
+    var body_t: i64 = -1;
+    if right_nest {
+        body_t = elaborate_let_pat_slice(var r, p, var env, var es, var ctx, last_proj, pat_start + 1, pat_len - 1, body_se, expected_ty);
+    } else {
+        body_t = elaborate_with_es(var r, p, var env, var es, var ctx, body_se, expected_ty);
+    }
+    solve_pending_instances(var r, var env, var es);
+    restore_ctx(var ctx, saved_ctx);
+    if body_t < 0 { return -1; }
+    var res = zonk_term(var r, var env, es, body_t, 0);
+    if res < 0 { return -1; }
+    var bi: i64 = bind_fvs.len() - 1;
+    while bi >= 0 {
+        let bfv = bind_fvs.get(bi) orelse -1;
+        let bnm = bind_nms.get(bi) orelse 0;
+        let bty = zonk_term(var r, var env, es, bind_tys.get(bi) orelse -1, 0);
+        let bval = zonk_term(var r, var env, es, bind_vals.get(bi) orelse -1, 0);
+        if bty < 0 or bval < 0 { return -1; }
+        let abs_b = abstract_fvar(var r, var env, res, bfv, 0);
+        res = mk_let(var r, var env, bnm, bty, bval, abs_b);
+        bi = bi - 1;
+    }
+    let z_vty = zonk_term(var r, var env, es, val_ty, 0);
+    let z_val = zonk_term(var r, var env, es, val_t, 0);
+    if z_vty < 0 or z_val < 0 { return -1; }
+    let abs_tmp = abstract_fvar(var r, var env, res, tmp_fv, 0);
+    return mk_let(var r, var env, tmp_nm, z_vty, z_val, abs_tmp);
+}
+
 fn elaborate_with_es(
     var r: mem::Region,
     p: Parser,
@@ -8950,6 +9919,61 @@ fn elaborate_with_es(
         }
         let mfv = fresh_meta(var r, var env, var es, ctx, mty, false);
         return mk_fvar(var r, var env, mfv, 0);
+    }
+
+    if se.kind == SExprKind::GoalHole {
+        if !es.allow_goal_holes {
+            set_env_err(var r, var env, "goal placeholder '?_' is only allowed inside 'refine'");
+            return -1;
+        }
+        var mty = expected_ty;
+        if mty < 0 {
+            let s1 = mk_sort(var r, var env, 1);
+            let t_fv = fresh_meta(var r, var env, var es, ctx, s1, false);
+            mty = mk_fvar(var r, var env, t_fv, 0);
+        }
+        if ctx.len() > es.goal_base_ctx_len {
+            var base_c = array::new<LocalDecl>(var r);
+            var ci: i64 = 0;
+            while ci < es.goal_base_ctx_len {
+                if ctx.get(ci) |ld| { base_c.push(var r, ld); }
+                ci = ci + 1;
+            }
+            var pi_mty = mty;
+            var bi: i64 = ctx.len() - 1;
+            while bi >= es.goal_base_ctx_len {
+                if ctx.get(bi) |ld| {
+                    let abs_t = abstract_fvar(var r, var env, pi_mty, ld.fvar_id, 0);
+                    pi_mty = mk_pi(var r, var env, ld.name_id, ld.ty_id, abs_t);
+                }
+                bi = bi - 1;
+            }
+            let mfv = fresh_meta(var r, var env, var es, base_c, pi_mty, false);
+            es.goal_hole_fvs.push(var r, mfv);
+            var app_t = mk_fvar(var r, var env, mfv, se.name_id);
+            var fi: i64 = es.goal_base_ctx_len;
+            while fi < ctx.len() {
+                if ctx.get(fi) |ld| {
+                    let lfvt = mk_fvar(var r, var env, ld.fvar_id, ld.name_id);
+                    app_t = mk_app(var r, var env, app_t, lfvt);
+                }
+                fi = fi + 1;
+            }
+            return app_t;
+        }
+        let mfv = fresh_meta(var r, var env, var es, ctx, mty, false);
+        es.goal_hole_fvs.push(var r, mfv);
+        return mk_fvar(var r, var env, mfv, se.name_id);
+    }
+
+    if se.kind == SExprKind::AnonCtor {
+        return elaborate_anon_ctor_slice(var r, p, var env, var es, var ctx, se.a, se.b, expected_ty);
+    }
+
+    if se.kind == SExprKind::LetPat {
+        let val_t = elaborate_with_es(var r, p, var env, var es, var ctx, se.a, -1);
+        if val_t < 0 { return -1; }
+        return elaborate_let_pat_slice(var r, p, var env, var es, var ctx, val_t, se.val, se.name_id, se.b, expected_ty);
     }
 
     if se.kind == SExprKind::RecordLit {
@@ -9889,9 +10913,12 @@ fn elaborate(
 enum StepKind {
     Unfilled,
     Exact,
+    Refine,
     Lam,
     Apply,
     Have,
+    Let,
+    Exfalso,
     Rewrite,
     Rec,
     Id,
@@ -11710,6 +12737,64 @@ fn unfold_const_in_term(
     return unfold_const_in_term_mode(var r, var env, var ctx, term_id, def_name, false, var changed, depth);
 }
 
+fn dsimp_try_proj_step(
+    var r: mem::Region,
+    var env: Env,
+    var ctx: array::Array<LocalDecl>,
+    term_id: i64,
+) -> i64 {
+    var args = array::new<i64>(var r);
+    let hid = collect_spine(var r, env, term_id, var args);
+    let ht = get_term(env, hid);
+    if ht.kind != TermKind::Const or args.len() == 0 {
+        return -1;
+    }
+    let is_pair_proj = name_equals(env, ht.name_id, "fst") or name_equals(env, ht.name_id, "snd");
+    let is_bool_op = name_equals(env, ht.name_id, "not_bool")
+        or name_equals(env, ht.name_id, "and_bool")
+        or name_equals(env, ht.name_id, "or_bool");
+    if is_bool_op {
+        let a0 = args.get(0) orelse return -1;
+        let a0w = whnf(var r, var env, var ctx, a0, false, 0);
+        if a0w >= 0 {
+            let a0t = get_term(env, a0w);
+            if a0t.kind == TermKind::Const and (name_equals(env, a0t.name_id, "Bool.true") or name_equals(env, a0t.name_id, "Bool.false")) {
+                let u = unfold_one_def(var r, var env, term_id);
+                if u >= 0 {
+                    let uw = whnf(var r, var env, var ctx, u, false, 0);
+                    if uw >= 0 { return uw; }
+                }
+            }
+        }
+        return -1;
+    }
+    if is_pair_proj or is_struct_proj_head(var r, env, term_id) {
+        let recv = args.get(args.len() - 1) orelse return -1;
+        let recv_w = whnf(var r, var env, var ctx, recv, false, 0);
+        if recv_w < 0 { return -1; }
+        let rh = spine_head(env, recv_w);
+        let rht = get_term(env, rh);
+        if rht.kind != TermKind::Const { return -1; }
+        let rdidx = find_decl_idx(env, rht.name_id);
+        if rdidx < 0 { return -1; }
+        let rd = env.decls.get(rdidx) orelse return -1;
+        if rd.kind != DeclKind::Ctor { return -1; }
+        var u = unfold_one_def(var r, var env, term_id);
+        if u < 0 { return -1; }
+        u = whnf(var r, var env, var ctx, u, false, 0);
+        if u < 0 { return -1; }
+        if is_pair_proj {
+            let u2 = unfold_one_def(var r, var env, u);
+            if u2 >= 0 {
+                let u2w = whnf(var r, var env, var ctx, u2, false, 0);
+                if u2w >= 0 { return u2w; }
+            }
+        }
+        return u;
+    }
+    return -1;
+}
+
 fn dsimp_term(
     var r: mem::Region,
     var env: Env,
@@ -11725,6 +12810,10 @@ fn dsimp_term(
     if w >= 0 {
         cur = w;
     }
+    let proj_r = dsimp_try_proj_step(var r, var env, var ctx, cur);
+    if proj_r >= 0 and !term_eq(env, proj_r, cur) {
+        return dsimp_term(var r, var env, var ctx, proj_r, depth + 1);
+    }
     let t = get_term(env, cur);
     if t.kind == TermKind::App {
         let na = dsimp_term(var r, var env, var ctx, t.a, depth + 1);
@@ -11734,8 +12823,13 @@ fn dsimp_term(
         }
         let app_t = mk_app(var r, var env, na, nb);
         let w2 = whnf(var r, var env, var ctx, app_t, false, 0);
-        if w2 >= 0 { return w2; }
-        return app_t;
+        var res = app_t;
+        if w2 >= 0 { res = w2; }
+        let proj_r2 = dsimp_try_proj_step(var r, var env, var ctx, res);
+        if proj_r2 >= 0 and !term_eq(env, proj_r2, res) {
+            return dsimp_term(var r, var env, var ctx, proj_r2, depth + 1);
+        }
+        return res;
     }
     if t.kind == TermKind::Lam or t.kind == TermKind::Pi {
         let na = dsimp_term(var r, var env, var ctx, t.a, depth + 1);
@@ -11793,6 +12887,45 @@ fn apply_conv_goal(
     return true;
 }
 
+fn clone_ctx_replacing_hyp(
+    var r: mem::Region,
+    env: Env,
+    g_ctx: array::Array<LocalDecl>,
+    g_target: i64,
+    hyp_idx: i64,
+    new_decl: LocalDecl,
+) -> array::Array<LocalDecl> {
+    var keep_old = false;
+    if g_ctx.get(hyp_idx) |old_ld| {
+        if has_fvar(env, g_target, old_ld.fvar_id) {
+            keep_old = true;
+        }
+        var ci: i64 = 0;
+        while !keep_old and ci < g_ctx.len() {
+            if ci != hyp_idx {
+                if g_ctx.get(ci) |ld| {
+                    if has_fvar(env, ld.ty_id, old_ld.fvar_id) or (ld.has_val and has_fvar(env, ld.val_id, old_ld.fvar_id)) {
+                        keep_old = true;
+                    }
+                }
+            }
+            ci = ci + 1;
+        }
+    }
+    var out = array::new<LocalDecl>(var r);
+    var i: i64 = 0;
+    while i < g_ctx.len() {
+        if i != hyp_idx or keep_old {
+            if g_ctx.get(i) |ld| {
+                out.push(var r, ld);
+            }
+        }
+        i = i + 1;
+    }
+    out.push(var r, new_decl);
+    return move out;
+}
+
 fn apply_conv_hyp(
     var r: mem::Region,
     var env: Env,
@@ -11809,8 +12942,14 @@ fn apply_conv_hyp(
     }
     let h_val = mk_fvar(var r, var env, ld.fvar_id, ld.name_id);
     let fv = fresh_fvar_id(var env);
-    var next_ctx = clone_ctx(var r, g_ctx);
-    next_ctx.push(var r, LocalDecl { fvar_id: fv, name_id: ld.name_id, ty_id: new_ty, has_val: false, val_id: -1 });
+    let next_ctx = clone_ctx_replacing_hyp(
+        var r,
+        env,
+        g_ctx,
+        g_target,
+        hyp_idx,
+        LocalDecl { fvar_id: fv, name_id: ld.name_id, ty_id: new_ty, has_val: false, val_id: -1 },
+    );
     let child_gid = add_subgoal(var r, var st, move next_ctx, g_target);
     let cstart = st.step_children.len();
     st.step_children.push(var r, child_gid);
@@ -11869,6 +13008,10 @@ fn try_rewrite_hyp_with_term(
     let h_u = infer_type_sort(var r, var env, var g_ctx, hdecl.ty_id, false, 0);
     if h_u < 0 { return false; }
 
+    var eff_hty = hdecl.ty_id;
+    let h_bw = whnf(var r, var env, var g_ctx, hdecl.ty_id, false, 0);
+    if h_bw >= 0 { eff_hty = h_bw; }
+
     var pat = eq_lhs;
     var rep = eq_rhs;
     if rev_dir {
@@ -11879,12 +13022,12 @@ fn try_rewrite_hyp_with_term(
     let z_fv = fresh_fvar_id(var env);
     let z_term = mk_fvar(var r, var env, z_fv, z_nm);
     var found = false;
-    let h_z = abstract_pattern_once(var r, var env, var g_ctx, hdecl.ty_id, pat, eq_a, z_term, var found, 0);
+    let h_z = abstract_pattern_once(var r, var env, var g_ctx, eff_hty, pat, eq_a, z_term, var found, 0);
     if !found or is_kernel_exhausted(env) {
         return false;
     }
     let new_ty = subst_fvar_depth(var r, var env, h_z, z_fv, rep, 0);
-    if require_progress and term_eq(env, new_ty, hdecl.ty_id) {
+    if require_progress and term_eq(env, new_ty, eff_hty) {
         return false;
     }
     var mot_ctx = clone_ctx(var r, g_ctx);
@@ -11941,8 +13084,14 @@ fn try_rewrite_hyp_with_term(
         return false;
     }
     let nfv = fresh_fvar_id(var env);
-    var next_ctx = clone_ctx(var r, g_ctx);
-    next_ctx.push(var r, LocalDecl { fvar_id: nfv, name_id: hdecl.name_id, ty_id: new_ty, has_val: false, val_id: -1 });
+    let next_ctx = clone_ctx_replacing_hyp(
+        var r,
+        env,
+        g_ctx,
+        g_target,
+        hyp_idx,
+        LocalDecl { fvar_id: nfv, name_id: hdecl.name_id, ty_id: new_ty, has_val: false, val_id: -1 },
+    );
     let child_gid = add_subgoal(var r, var st, move next_ctx, g_target);
     let cstart = st.step_children.len();
     st.step_children.push(var r, child_gid);
@@ -12056,6 +13205,9 @@ fn try_rewrite_goal_with_term(
     }
     let goal_u = infer_type_sort(var r, var env, var g_ctx, g_target, false, 0);
     if goal_u < 0 { return false; }
+    var eff_target = g_target;
+    let g_bw = whnf(var r, var env, var g_ctx, g_target, false, 0);
+    if g_bw >= 0 { eff_target = g_bw; }
     var pat = eq_lhs;
     var rep = eq_rhs;
     if rev_dir { pat = eq_rhs; rep = eq_lhs; }
@@ -12063,10 +13215,10 @@ fn try_rewrite_goal_with_term(
     let z_fv = fresh_fvar_id(var env);
     let z_term = mk_fvar(var r, var env, z_fv, z_nm);
     var found = false;
-    let g_z = abstract_pattern_once(var r, var env, var g_ctx, g_target, pat, eq_a, z_term, var found, 0);
+    let g_z = abstract_pattern_once(var r, var env, var g_ctx, eff_target, pat, eq_a, z_term, var found, 0);
     if !found or is_kernel_exhausted(env) { return false; }
     let new_target = subst_fvar_depth(var r, var env, g_z, z_fv, rep, 0);
-    if require_progress and term_eq(env, new_target, g_target) { return false; }
+    if require_progress and term_eq(env, new_target, eff_target) { return false; }
     var mot_ctx = clone_ctx(var r, g_ctx);
     mot_ctx.push(var r, LocalDecl { fvar_id: z_fv, name_id: z_nm, ty_id: eq_a, has_val: false, val_id: -1 });
     let mot_u = infer_type_sort(var r, var env, var mot_ctx, g_z, true, 0);
@@ -12133,6 +13285,52 @@ fn try_rewrite_goal_with_term(
         extra_len: 0,
     });
     return true;
+}
+
+fn beta_reduce_minor_goal(
+    var r: mem::Region,
+    var env: Env,
+    base_ctx: array::Array<LocalDecl>,
+    ty_id: i64,
+    num_fields: i64,
+    num_ih: i64,
+) -> i64 {
+    var ctx = clone_ctx(var r, base_ctx);
+    var cur = ty_id;
+    var b_fvs = array::new<i64>(var r);
+    var b_nms = array::new<i64>(var r);
+    var b_tys = array::new<i64>(var r);
+    var bi: i64 = 0;
+    let total = num_fields + num_ih;
+    while bi < total {
+        let w = whnf(var r, var env, var ctx, cur, false, 0);
+        if w < 0 { return ty_id; }
+        let pt = get_term(env, w);
+        if pt.kind != TermKind::Pi {
+            break;
+        }
+        let dom_ty = pt.a;
+        let fv = fresh_fvar_id(var env);
+        let fvt = mk_fvar(var r, var env, fv, pt.name_id);
+        ctx.push(var r, LocalDecl { fvar_id: fv, name_id: pt.name_id, ty_id: dom_ty, has_val: false, val_id: -1 });
+        b_fvs.push(var r, fv);
+        b_nms.push(var r, pt.name_id);
+        b_tys.push(var r, dom_ty);
+        cur = subst_bvar(var r, var env, pt.b, 0, fvt);
+        bi = bi + 1;
+    }
+    let bw = whnf(var r, var env, var ctx, cur, false, 0);
+    if bw >= 0 { cur = bw; }
+    var ri: i64 = b_fvs.len() - 1;
+    while ri >= 0 {
+        let fv = b_fvs.get(ri) orelse -1;
+        let nm = b_nms.get(ri) orelse 0;
+        let bty = b_tys.get(ri) orelse -1;
+        let abs_c = abstract_fvar(var r, var env, cur, fv, 0);
+        cur = mk_pi(var r, var env, nm, bty, abs_c);
+        ri = ri - 1;
+    }
+    return cur;
 }
 
 fn run_ind_or_cases_on_var(
@@ -12422,6 +13620,9 @@ fn run_ind_or_cases_on_var(
             nf_rec = ctor.num_fields;
             nih_rec = ctor.rec_len;
         }
+
+        var eff_ih = if is_ind { ctor.rec_len } else { 0 };
+        sg_ty = beta_reduce_minor_goal(var r, var env, base_ctx, sg_ty, ctor.num_fields, eff_ih);
 
         let sg_ctx = clone_ctx(var r, base_ctx);
         let root_sg = add_subgoal(var r, var st, move sg_ctx, sg_ty);
@@ -12856,17 +14057,16 @@ fn find_split_scrutinee(
     return -1;
 }
 
-fn run_subst_tactic(
+fn run_subst_at_idx(
     var r: mem::Region,
     var env: Env,
     var st: TacState,
     g_step: i64,
     var g_ctx: array::Array<LocalDecl>,
     g_target: i64,
-    target_name: i64,
+    tidx: i64,
 ) -> bool {
-    let tidx = find_local_by_name(g_ctx, target_name);
-    if tidx < 0 {
+    if tidx < 0 or tidx >= g_ctx.len() {
         set_env_err(var r, var env, "subst: variable or hypothesis not found in context");
         return false;
     }
@@ -13125,6 +14325,23 @@ fn run_subst_tactic(
     return true;
 }
 
+fn run_subst_tactic(
+    var r: mem::Region,
+    var env: Env,
+    var st: TacState,
+    g_step: i64,
+    var g_ctx: array::Array<LocalDecl>,
+    g_target: i64,
+    target_name: i64,
+) -> bool {
+    let tidx = find_local_by_name(g_ctx, target_name);
+    if tidx < 0 {
+        set_env_err(var r, var env, "subst: variable or hypothesis not found in context");
+        return false;
+    }
+    return run_subst_at_idx(var r, var env, var st, g_step, var g_ctx, g_target, tidx);
+}
+
 const omega_max_vars: i64 = 32;
 const omega_max_orig: i64 = 64;
 
@@ -13346,6 +14563,10 @@ fn omega_reify_nat(
     if depth > 48 or nat_tm < 0 {
         return ReifyLin { ok: false, lin_tm: -1, const_val: 0, coeffs: move empty_c, eq_pf: -1 };
     }
+    let nat_simp = dsimp_term(var r, var env, var ctx, nat_tm, 0);
+    if nat_simp >= 0 and !term_eq(env, nat_simp, nat_tm) {
+        return omega_reify_nat(var r, var env, var ctx, var ov, env_list, nat_simp, build_pfs, depth + 1);
+    }
     var args = array::new<i64>(var r);
     let hid = collect_spine(var r, env, nat_tm, var args);
     let h = get_term(env, hid);
@@ -13468,6 +14689,10 @@ fn omega_reify_z(
     let empty_c = omega_zero_coeffs(var r);
     if depth > 48 or z_tm < 0 {
         return ReifyLin { ok: false, lin_tm: -1, const_val: 0, coeffs: move empty_c, eq_pf: -1 };
+    }
+    let z_simp = dsimp_term(var r, var env, var ctx, z_tm, 0);
+    if z_simp >= 0 and !term_eq(env, z_simp, z_tm) {
+        return omega_reify_z(var r, var env, var ctx, var ov, env_list, z_simp, build_pfs, depth + 1);
     }
     var args = array::new<i64>(var r);
     let hid = collect_spine(var r, env, z_tm, var args);
@@ -13962,6 +15187,87 @@ fn omega_harvest_atom(
                 }
                 return;
             }
+            if eat.kind == TermKind::Const and name_equals(env, eat.name_id, "Bool") {
+                let lw_b = dsimp_term(var r, var env, var ctx, eq_l, 0);
+                let rw_b = dsimp_term(var r, var env, var ctx, eq_r, 0);
+                var cmp_tm: i64 = -1;
+                var want_true = true;
+                var flipped = false;
+                let rt_b = get_term(env, rw_b);
+                let lt_b = get_term(env, lw_b);
+                if rt_b.kind == TermKind::Const and (name_equals(env, rt_b.name_id, "Bool.true") or name_equals(env, rt_b.name_id, "Bool.false")) {
+                    cmp_tm = lw_b;
+                    want_true = name_equals(env, rt_b.name_id, "Bool.true");
+                } else if lt_b.kind == TermKind::Const and (name_equals(env, lt_b.name_id, "Bool.true") or name_equals(env, lt_b.name_id, "Bool.false")) {
+                    cmp_tm = rw_b;
+                    want_true = name_equals(env, lt_b.name_id, "Bool.true");
+                    flipped = true;
+                }
+                if cmp_tm >= 0 {
+                    var cargs = array::new<i64>(var r);
+                    let chid = collect_spine(var r, env, cmp_tm, var cargs);
+                    let ch = get_term(env, chid);
+                    if ch.kind == TermKind::Const and cargs.len() == 2 {
+                        let ca = cargs.get(0) orelse -1;
+                        let cb = cargs.get(1) orelse -1;
+                        var use_pf = pf_tm;
+                        if !collect_only and flipped {
+                            let bool_nm_o = intern_bytes(var r, var env, "Bool");
+                            let bool_c = mk_const(var r, var env, bool_nm_o, 0);
+                            use_pf = omega_mk_app4(var r, var env, "eq_symm", bool_c, eq_l, eq_r, pf_tm);
+                        }
+                        if name_equals(env, ch.name_id, "nat_leb") {
+                            if want_true {
+                                let nle_ty = omega_mk_app2(var r, var env, "NatLe", ca, cb);
+                                omega_harvest_atom(var r, var env, var ctx, var ov, env_list, use_pf, nle_ty, collect_only, var row_lin_tms, var row_pfs, var row_coeffs, var row_consts, var ne_pfs, var ne_a, var ne_b, depth + 1);
+                            } else {
+                                let nlt_ty = omega_mk_app2(var r, var env, "NatLt", cb, ca);
+                                var nlt_pf: i64 = -1;
+                                if !collect_only {
+                                    nlt_pf = omega_mk_app3(var r, var env, "nat_leb_false_to_lt", ca, cb, use_pf);
+                                }
+                                omega_harvest_atom(var r, var env, var ctx, var ov, env_list, nlt_pf, nlt_ty, collect_only, var row_lin_tms, var row_pfs, var row_coeffs, var row_consts, var ne_pfs, var ne_a, var ne_b, depth + 1);
+                            }
+                            return;
+                        }
+                        if name_equals(env, ch.name_id, "nat_ltb") {
+                            if want_true {
+                                let nlt_ty = omega_mk_app2(var r, var env, "NatLt", ca, cb);
+                                omega_harvest_atom(var r, var env, var ctx, var ov, env_list, use_pf, nlt_ty, collect_only, var row_lin_tms, var row_pfs, var row_coeffs, var row_consts, var ne_pfs, var ne_a, var ne_b, depth + 1);
+                            } else {
+                                let nle_ty = omega_mk_app2(var r, var env, "NatLe", cb, ca);
+                                var nle_pf: i64 = -1;
+                                if !collect_only {
+                                    let sa = omega_mk_app1(var r, var env, "Nat.succ", ca);
+                                    nle_pf = omega_mk_app3(var r, var env, "nat_leb_false_to_lt", sa, cb, use_pf);
+                                }
+                                omega_harvest_atom(var r, var env, var ctx, var ov, env_list, nle_pf, nle_ty, collect_only, var row_lin_tms, var row_pfs, var row_coeffs, var row_consts, var ne_pfs, var ne_a, var ne_b, depth + 1);
+                            }
+                            return;
+                        }
+                        if name_equals(env, ch.name_id, "nat_beq") {
+                            let nat_nm_o = intern_bytes(var r, var env, "Nat");
+                            let nat_c = mk_const(var r, var env, nat_nm_o, 0);
+                            let eq_ab = omega_mk_app3(var r, var env, "Eq", nat_c, ca, cb);
+                            if want_true {
+                                var eq_pf: i64 = -1;
+                                if !collect_only {
+                                    eq_pf = omega_mk_app3(var r, var env, "nat_beq_eq", ca, cb, use_pf);
+                                }
+                                omega_harvest_atom(var r, var env, var ctx, var ov, env_list, eq_pf, eq_ab, collect_only, var row_lin_tms, var row_pfs, var row_coeffs, var row_consts, var ne_pfs, var ne_a, var ne_b, depth + 1);
+                            } else {
+                                let neq_ab = omega_mk_app1(var r, var env, "Not", eq_ab);
+                                var neq_pf: i64 = -1;
+                                if !collect_only {
+                                    neq_pf = omega_mk_app3(var r, var env, "nat_beq_false_ne", ca, cb, use_pf);
+                                }
+                                omega_harvest_atom(var r, var env, var ctx, var ov, env_list, neq_pf, neq_ab, collect_only, var row_lin_tms, var row_pfs, var row_coeffs, var row_consts, var ne_pfs, var ne_a, var ne_b, depth + 1);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
             if eat.kind == TermKind::Const and name_equals(env, eat.name_id, "Nat") {
                 let za = omega_mk_app1(var r, var env, "nat_to_z", eq_l);
                 let zb = omega_mk_app1(var r, var env, "nat_to_z", eq_r);
@@ -14371,6 +15677,28 @@ fn try_omega_term(
             if eat.kind == TermKind::Const and name_equals(env, eat.name_id, "Z") {
                 return omega_prove_z_eq(var r, var env, var ctx, eq_l, eq_r);
             }
+            if eat.kind == TermKind::Const and name_equals(env, eat.name_id, "Bool") {
+                let lw_b = dsimp_term(var r, var env, var ctx, eq_l, 0);
+                let rw_b = dsimp_term(var r, var env, var ctx, eq_r, 0);
+                let rt_b = get_term(env, rw_b);
+                if rt_b.kind == TermKind::Const and name_equals(env, rt_b.name_id, "Bool.true") {
+                    var cargs = array::new<i64>(var r);
+                    let chid = collect_spine(var r, env, lw_b, var cargs);
+                    let ch = get_term(env, chid);
+                    if ch.kind == TermKind::Const and cargs.len() == 2 {
+                        let ca = cargs.get(0) orelse -1;
+                        let cb = cargs.get(1) orelse -1;
+                        if name_equals(env, ch.name_id, "nat_leb") {
+                            let nle_ty = omega_mk_app2(var r, var env, "NatLe", ca, cb);
+                            return try_omega_term(var r, var env, var ctx, nle_ty, depth + 1);
+                        }
+                        if name_equals(env, ch.name_id, "nat_ltb") {
+                            let nlt_ty = omega_mk_app2(var r, var env, "NatLt", ca, cb);
+                            return try_omega_term(var r, var env, var ctx, nlt_ty, depth + 1);
+                        }
+                    }
+                }
+            }
             if eat.kind == TermKind::Const and name_equals(env, eat.name_id, "Nat") {
                 let za = omega_mk_app1(var r, var env, "nat_to_z", eq_l);
                 let zb = omega_mk_app1(var r, var env, "nat_to_z", eq_r);
@@ -14457,6 +15785,1043 @@ fn try_omega_term(
         return build_false_elim(var r, var env, var ctx, fpf, target);
     }
     return -1;
+}
+
+fn i64_in_arr(arr: array::Array<i64>, v: i64) -> bool {
+    var i: i64 = 0;
+    while arr.get(i) |x| {
+        if x == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn collect_unsolved_metas_in_term(
+    var r: mem::Region,
+    env: Env,
+    es: ElabState,
+    id: i64,
+    var out: array::Array<i64>,
+    depth: i64,
+) -> void {
+    if id < 0 or depth > 256 {
+        return;
+    }
+    let t = get_term(env, id);
+    if t.kind == TermKind::FVar {
+        let mi = find_meta_idx(es, t.val);
+        if mi >= 0 {
+            let mv = es.meta_vals.get(mi) orelse -1;
+            if mv >= 0 {
+                collect_unsolved_metas_in_term(var r, env, es, mv, var out, depth + 1);
+            } else if !i64_in_arr(out, t.val) {
+                out.push(var r, t.val);
+            }
+        }
+        return;
+    }
+    if t.kind == TermKind::Sort or t.kind == TermKind::BVar or t.kind == TermKind::Const {
+        return;
+    }
+    collect_unsolved_metas_in_term(var r, env, es, t.a, var out, depth + 1);
+    collect_unsolved_metas_in_term(var r, env, es, t.b, var out, depth + 1);
+    if t.kind == TermKind::Let {
+        collect_unsolved_metas_in_term(var r, env, es, t.c, var out, depth + 1);
+    }
+}
+
+fn run_let_bind_one(
+    var r: mem::Region,
+    var env: Env,
+    var st: TacState,
+    name_id: i64,
+    hty: i64,
+    hval: i64,
+    var out_fv: i64,
+) -> bool {
+    if st.open_stack.len() == 0 {
+        return false;
+    }
+    let gid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
+    var g_ctx = array::new<LocalDecl>(var r);
+    var g_target: i64 = -1;
+    var g_step: i64 = -1;
+    if st.goals.at(gid) |g| {
+        g_ctx = clone_ctx(var r, g.ctx);
+        g_target = g.target;
+        g_step = g.step_idx;
+    } else {
+        return false;
+    }
+    let fv = fresh_fvar_id(var env);
+    out_fv = fv;
+    var next_ctx = clone_ctx(var r, g_ctx);
+    next_ctx.push(var r, LocalDecl { fvar_id: fv, name_id: name_id, ty_id: hty, has_val: true, val_id: hval });
+    let child_gid = add_subgoal(var r, var st, move next_ctx, g_target);
+    let cstart = st.step_children.len();
+    st.step_children.push(var r, child_gid);
+    let _ = st.open_stack.pop();
+    st.open_stack.push(var r, child_gid);
+    let _ = st.steps.replace(g_step, ProofStep {
+        kind: StepKind::Let,
+        term_a: hty,
+        term_b: hval,
+        term_c: -1,
+        fvar_id: fv,
+        name_id: name_id,
+        child_start: cstart,
+        child_len: 1,
+        arg_start: 0,
+        arg_len: 0,
+        extra_start: 0,
+        extra_len: 0,
+    });
+    return true;
+}
+
+fn run_let_pat_slice(
+    var r: mem::Region,
+    var env: Env,
+    var st: TacState,
+    val_t: i64,
+    pnames: array::Array<i64>,
+    pstart: i64,
+    plen: i64,
+) -> bool {
+    if st.open_stack.len() == 0 {
+        return false;
+    }
+    let gid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
+    var g_ctx = array::new<LocalDecl>(var r);
+    if st.goals.at(gid) |g| {
+        g_ctx = clone_ctx(var r, g.ctx);
+    } else {
+        return false;
+    }
+    let val_ty_raw = infer_type_core(var r, var env, var g_ctx, val_t, true, 0);
+    if val_ty_raw < 0 { return false; }
+    let val_ty = whnf(var r, var env, var g_ctx, val_ty_raw, true, 0);
+    if val_ty < 0 { return false; }
+    var vargs = array::new<i64>(var r);
+    let vh_id = collect_spine(var r, env, val_ty, var vargs);
+    let vh = get_term(env, vh_id);
+    if vh.kind != TermKind::Const {
+        set_env_err(var r, var env, "let pattern requires a structure type");
+        return false;
+    }
+    let sidx = find_struct_idx(env, vh.name_id);
+    if sidx < 0 {
+        set_env_err(var r, var env, "let pattern target is not a declared structure");
+        return false;
+    }
+    let sinfo = env.structs.get(sidx) orelse return false;
+    if plen != sinfo.field_len and !(sinfo.field_len == 2 and plen > 2) {
+        set_env_err(var r, var env, "let pattern arity does not match structure fields");
+        return false;
+    }
+    let tmp_nm = fresh_auto_name(var r, var env, "_lp_");
+    var tmp_fv: i64 = -1;
+    if !run_let_bind_one(var r, var env, var st, tmp_nm, val_ty, val_t, var tmp_fv) {
+        return false;
+    }
+    let tmp_fvt = mk_fvar(var r, var env, tmp_fv, tmp_nm);
+    let sname_str = get_name_copy(var r, env, sinfo.name_id);
+    var fi: i64 = 0;
+    while fi < sinfo.field_len {
+        let short_fnm = get_name_copy(var r, env, env.struct_fields.get(sinfo.field_start + fi) orelse 0);
+        let proj_nm = intern_qual(var r, var env, sname_str.as_bytes(), short_fnm.as_bytes());
+        var proj_tm = mk_const(var r, var env, proj_nm, 0);
+        var pi: i64 = 0;
+        while pi < sinfo.num_params {
+            proj_tm = mk_app(var r, var env, proj_tm, vargs.get(pi) orelse -1);
+            pi = pi + 1;
+        }
+        proj_tm = mk_app(var r, var env, proj_tm, tmp_fvt);
+        if fi == 1 and sinfo.field_len == 2 and plen > 2 {
+            if !run_let_pat_slice(var r, var env, var st, proj_tm, pnames, pstart + 1, plen - 1) {
+                return false;
+            }
+        } else {
+            let pnm = pnames.get(pstart + fi) orelse 0;
+            if !name_equals(env, pnm, "_") {
+                let cgid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
+                var cur_ctx = array::new<LocalDecl>(var r);
+                if st.goals.at(cgid) |cg| {
+                    cur_ctx = clone_ctx(var r, cg.ctx);
+                }
+                let pty = infer_type_core(var r, var env, var cur_ctx, proj_tm, true, 0);
+                if pty < 0 { return false; }
+                var dfv: i64 = -1;
+                if !run_let_bind_one(var r, var env, var st, pnm, pty, proj_tm, var dfv) {
+                    return false;
+                }
+            }
+        }
+        fi = fi + 1;
+    }
+    return true;
+}
+
+fn run_rcases_intro_n(
+    var r: mem::Region,
+    var env: Env,
+    var st: TacState,
+    count: i64,
+    var out_fvs: array::Array<i64>,
+) -> bool {
+    var k: i64 = 0;
+    while k < count {
+        if st.open_stack.len() == 0 {
+            return false;
+        }
+        let gid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
+        var g_ctx = array::new<LocalDecl>(var r);
+        var g_target: i64 = -1;
+        var g_step: i64 = -1;
+        if st.goals.at(gid) |g| {
+            g_ctx = clone_ctx(var r, g.ctx);
+            g_target = g.target;
+            g_step = g.step_idx;
+        } else {
+            return false;
+        }
+        let w = whnf(var r, var env, var g_ctx, g_target, true, 0);
+        if w < 0 { return false; }
+        let wt = get_term(env, w);
+        if wt.kind != TermKind::Pi {
+            set_env_err(var r, var env, "rcases: expected Pi binder while introducing fields");
+            return false;
+        }
+        let fv = fresh_fvar_id(var env);
+        let fvt = mk_fvar(var r, var env, fv, wt.name_id);
+        var next_ctx = clone_ctx(var r, g_ctx);
+        next_ctx.push(var r, LocalDecl { fvar_id: fv, name_id: wt.name_id, ty_id: wt.a, has_val: false, val_id: -1 });
+        let next_target = subst_bvar(var r, var env, wt.b, 0, fvt);
+        let child_gid = add_subgoal(var r, var st, move next_ctx, next_target);
+        let cstart = st.step_children.len();
+        st.step_children.push(var r, child_gid);
+        let _ = st.open_stack.pop();
+        st.open_stack.push(var r, child_gid);
+        let _ = st.steps.replace(g_step, ProofStep {
+            kind: StepKind::Lam,
+            term_a: wt.a,
+            term_b: -1,
+            term_c: -1,
+            fvar_id: fv,
+            name_id: wt.name_id,
+            child_start: cstart,
+            child_len: 1,
+            arg_start: 0,
+            arg_len: 0,
+            extra_start: 0,
+            extra_len: 0,
+        });
+        out_fvs.push(var r, fv);
+        k = k + 1;
+    }
+    return true;
+}
+
+fn run_rcases_on_fvs_slice(
+    var r: mem::Region,
+    p: Parser,
+    var env: Env,
+    var st: TacState,
+    fvs: array::Array<i64>,
+    pat_start: i64,
+    pat_len: i64,
+) -> bool {
+    if st.open_stack.len() == 0 {
+        return true;
+    }
+    let gid = st.open_stack.pop() orelse return false;
+    var saved_rest = array::new<i64>(var r);
+    while st.open_stack.len() > 0 {
+        if st.open_stack.pop() |og| {
+            saved_rest.push(var r, og);
+        }
+    }
+    var active = array::new<i64>(var r);
+    active.push(var r, gid);
+
+    let nf = fvs.len();
+    var fi: i64 = 0;
+    while fi < nf {
+        var next_active = array::new<i64>(var r);
+        let is_tail_nest = fi == 1 and nf == 2 and pat_len > 2;
+        let fv = fvs.get(fi) orelse -1;
+        var ai: i64 = 0;
+        while active.get(ai) |ag| {
+            st.open_stack.push(var r, ag);
+            var ok = false;
+            if is_tail_nest {
+                ok = run_rcases_tuple_slice(var r, p, var env, var st, fv, pat_start + 1, pat_len - 1);
+            } else {
+                let cpat = p.rpat_children.get(pat_start + fi) orelse -1;
+                ok = run_rcases_pat_on_fv(var r, p, var env, var st, fv, cpat);
+            }
+            if !ok {
+                return false;
+            }
+            var produced = array::new<i64>(var r);
+            while st.open_stack.len() > 0 {
+                if st.open_stack.pop() |ng| {
+                    produced.push(var r, ng);
+                }
+            }
+            var pi: i64 = produced.len() - 1;
+            while pi >= 0 {
+                if produced.get(pi) |ng| {
+                    next_active.push(var r, ng);
+                }
+                pi = pi - 1;
+            }
+            ai = ai + 1;
+        }
+        active = move next_active;
+        fi = fi + 1;
+    }
+
+    var ri: i64 = saved_rest.len() - 1;
+    while ri >= 0 {
+        if saved_rest.get(ri) |og| {
+            st.open_stack.push(var r, og);
+        }
+        ri = ri - 1;
+    }
+    var avi: i64 = active.len() - 1;
+    while avi >= 0 {
+        if active.get(avi) |ag| {
+            st.open_stack.push(var r, ag);
+        }
+        avi = avi - 1;
+    }
+    return true;
+}
+
+fn run_rcases_tuple_slice(
+    var r: mem::Region,
+    p: Parser,
+    var env: Env,
+    var st: TacState,
+    var_fv: i64,
+    slice_start: i64,
+    slice_len: i64,
+) -> bool {
+    if st.open_stack.len() == 0 {
+        return true;
+    }
+    let gid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
+    var g_ctx = array::new<LocalDecl>(var r);
+    var g_target: i64 = -1;
+    var g_step: i64 = -1;
+    if st.goals.at(gid) |g| {
+        g_ctx = clone_ctx(var r, g.ctx);
+        g_target = g.target;
+        g_step = g.step_idx;
+    } else {
+        return false;
+    }
+    let vidx = find_local_by_fvar(g_ctx, var_fv);
+    if vidx < 0 {
+        set_env_err(var r, var env, "rcases: target variable not found in context");
+        return false;
+    }
+    let vdecl = g_ctx.get(vidx) orelse return false;
+    let vty_w = whnf(var r, var env, var g_ctx, vdecl.ty_id, true, 0);
+    if vty_w < 0 { return false; }
+    var vargs = array::new<i64>(var r);
+    let vh_id = collect_spine(var r, env, vty_w, var vargs);
+    let vh = get_term(env, vh_id);
+    if vh.kind != TermKind::Const {
+        set_env_err(var r, var env, "rcases tuple pattern requires an inductive type");
+        return false;
+    }
+    let vdidx = find_decl_idx(env, vh.name_id);
+    if vdidx < 0 { return false; }
+    let vd = env.decls.get(vdidx) orelse return false;
+    if vd.kind != DeclKind::Inductive {
+        set_env_err(var r, var env, "rcases tuple pattern requires an inductive type");
+        return false;
+    }
+    let ind = env.inductives.get(vd.ind_idx) orelse return false;
+    if ind.ctor_len == 0 {
+        let empty_gen = array::new<i64>(var r);
+        return run_ind_or_cases_on_var(var r, var env, var st, g_step, var g_ctx, g_target, vidx, false, empty_gen, false, 0);
+    }
+    if ind.ctor_len != 1 {
+        set_env_err(var r, var env, "rcases tuple pattern requires a single-constructor inductive type");
+        return false;
+    }
+    let ctor = env.ctors.get(ind.ctor_start) orelse return false;
+    let nf = ctor.num_fields;
+    if slice_len != nf and !(nf == 2 and slice_len > 2) {
+        set_env_err(var r, var env, "rcases tuple pattern arity does not match constructor fields");
+        return false;
+    }
+    let before_len = g_ctx.len();
+    let empty_gen = array::new<i64>(var r);
+    if !run_ind_or_cases_on_var(var r, var env, var st, g_step, var g_ctx, g_target, vidx, false, empty_gen, false, 0) {
+        return false;
+    }
+    let top_gid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
+    var sub_len: i64 = 0;
+    if st.goals.at(top_gid) |sg| {
+        sub_len = sg.ctx.len();
+    }
+    var rcnt = before_len - 1 - ind.num_indices - sub_len;
+    if rcnt < 0 { rcnt = 0; }
+    var field_fvs = array::new<i64>(var r);
+    if !run_rcases_intro_n(var r, var env, var st, nf, var field_fvs) {
+        return false;
+    }
+    var dep_fvs = array::new<i64>(var r);
+    if rcnt > 0 {
+        if !run_rcases_intro_n(var r, var env, var st, rcnt, var dep_fvs) {
+            return false;
+        }
+    }
+    if nf == 0 {
+        return true;
+    }
+    return run_rcases_on_fvs_slice(var r, p, var env, var st, field_fvs, slice_start, slice_len);
+}
+
+fn run_rcases_alt_slice(
+    var r: mem::Region,
+    p: Parser,
+    var env: Env,
+    var st: TacState,
+    var_fv: i64,
+    slice_start: i64,
+    slice_len: i64,
+) -> bool {
+    if st.open_stack.len() == 0 {
+        return true;
+    }
+    let gid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
+    var g_ctx = array::new<LocalDecl>(var r);
+    var g_target: i64 = -1;
+    var g_step: i64 = -1;
+    if st.goals.at(gid) |g| {
+        g_ctx = clone_ctx(var r, g.ctx);
+        g_target = g.target;
+        g_step = g.step_idx;
+    } else {
+        return false;
+    }
+    let vidx = find_local_by_fvar(g_ctx, var_fv);
+    if vidx < 0 {
+        set_env_err(var r, var env, "rcases: target variable not found in context");
+        return false;
+    }
+    let vdecl = g_ctx.get(vidx) orelse return false;
+    let vty_w = whnf(var r, var env, var g_ctx, vdecl.ty_id, true, 0);
+    if vty_w < 0 { return false; }
+    var vargs = array::new<i64>(var r);
+    let vh_id = collect_spine(var r, env, vty_w, var vargs);
+    let vh = get_term(env, vh_id);
+    if vh.kind != TermKind::Const {
+        set_env_err(var r, var env, "rcases alternation requires an inductive type");
+        return false;
+    }
+    let vdidx = find_decl_idx(env, vh.name_id);
+    if vdidx < 0 { return false; }
+    let vd = env.decls.get(vdidx) orelse return false;
+    if vd.kind != DeclKind::Inductive {
+        set_env_err(var r, var env, "rcases alternation requires an inductive type");
+        return false;
+    }
+    let ind = env.inductives.get(vd.ind_idx) orelse return false;
+    let nc = ind.ctor_len;
+    if slice_len != nc and !(nc == 2 and slice_len > 2) {
+        set_env_err(var r, var env, "rcases alternation count does not match constructors");
+        return false;
+    }
+
+    let _ = st.open_stack.pop();
+    var saved_rest = array::new<i64>(var r);
+    while st.open_stack.len() > 0 {
+        if st.open_stack.pop() |og| {
+            saved_rest.push(var r, og);
+        }
+    }
+    st.open_stack.push(var r, gid);
+
+    let before_len = g_ctx.len();
+    let empty_gen = array::new<i64>(var r);
+    if !run_ind_or_cases_on_var(var r, var env, var st, g_step, var g_ctx, g_target, vidx, false, empty_gen, false, 0) {
+        return false;
+    }
+    var branch_gids = array::new<i64>(var r);
+    while st.open_stack.len() > 0 {
+        if st.open_stack.pop() |bg| {
+            branch_gids.push(var r, bg);
+        }
+    }
+
+    var survivors = array::new<i64>(var r);
+    var ci: i64 = 0;
+    while ci < nc and ci < branch_gids.len() {
+        let bg = branch_gids.get(ci) orelse return false;
+        st.open_stack.push(var r, bg);
+        let ctor = env.ctors.get(ind.ctor_start + ci) orelse return false;
+        let nf = ctor.num_fields;
+        var sub_len: i64 = 0;
+        if st.goals.at(bg) |bsg| {
+            sub_len = bsg.ctx.len();
+        }
+        var rcnt = before_len - 1 - ind.num_indices - sub_len;
+        if rcnt < 0 { rcnt = 0; }
+        var field_fvs = array::new<i64>(var r);
+        if nf > 0 {
+            if !run_rcases_intro_n(var r, var env, var st, nf, var field_fvs) {
+                return false;
+            }
+        }
+        var dep_fvs = array::new<i64>(var r);
+        if rcnt > 0 {
+            if !run_rcases_intro_n(var r, var env, var st, rcnt, var dep_fvs) {
+                return false;
+            }
+        }
+        let is_right_alt = ci == 1 and nc == 2 and slice_len > 2;
+        if nf == 1 {
+            let fv0 = field_fvs.get(0) orelse -1;
+            if is_right_alt {
+                if !run_rcases_alt_slice(var r, p, var env, var st, fv0, slice_start + 1, slice_len - 1) {
+                    return false;
+                }
+            } else {
+                let bpat = p.rpat_children.get(slice_start + ci) orelse -1;
+                if !run_rcases_pat_on_fv(var r, p, var env, var st, fv0, bpat) {
+                    return false;
+                }
+            }
+        } else if nf > 1 {
+            let bpat = p.rpat_children.get(slice_start + ci) orelse -1;
+            if p.rpats.get(bpat) |bp| {
+                if bp.kind == RPatKind::Tuple {
+                    if bp.sub_len != nf and !(nf == 2 and bp.sub_len > 2) {
+                        set_env_err(var r, var env, "rcases branch tuple arity mismatch");
+                        return false;
+                    }
+                    if !run_rcases_on_fvs_slice(var r, p, var env, var st, field_fvs, bp.sub_start, bp.sub_len) {
+                        return false;
+                    }
+                } else if bp.kind == RPatKind::Var and name_equals(env, bp.name_id, "_") {
+                } else {
+                    set_env_err(var r, var env, "rcases multi-field branch requires tuple pattern or '_'");
+                    return false;
+                }
+            }
+        }
+        var bprod = array::new<i64>(var r);
+        while st.open_stack.len() > 0 {
+            if st.open_stack.pop() |ng| {
+                bprod.push(var r, ng);
+            }
+        }
+        var bpi: i64 = bprod.len() - 1;
+        while bpi >= 0 {
+            if bprod.get(bpi) |ng| {
+                survivors.push(var r, ng);
+            }
+            bpi = bpi - 1;
+        }
+        ci = ci + 1;
+    }
+
+    var ri: i64 = saved_rest.len() - 1;
+    while ri >= 0 {
+        if saved_rest.get(ri) |og| {
+            st.open_stack.push(var r, og);
+        }
+        ri = ri - 1;
+    }
+    var svi: i64 = survivors.len() - 1;
+    while svi >= 0 {
+        if survivors.get(svi) |sg| {
+            st.open_stack.push(var r, sg);
+        }
+        svi = svi - 1;
+    }
+    return true;
+}
+
+fn run_rcases_pat_on_fv(
+    var r: mem::Region,
+    p: Parser,
+    var env: Env,
+    var st: TacState,
+    var_fv: i64,
+    pat_id: i64,
+) -> bool {
+    if st.open_stack.len() == 0 {
+        return true;
+    }
+    let pat = p.rpats.get(pat_id) orelse return false;
+    if pat.kind == RPatKind::Var {
+        if name_equals(env, pat.name_id, "_") {
+            return true;
+        }
+        let gid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
+        var g_ctx = array::new<LocalDecl>(var r);
+        var g_target: i64 = -1;
+        var g_step: i64 = -1;
+        if st.goals.at(gid) |g| {
+            g_ctx = clone_ctx(var r, g.ctx);
+            g_target = g.target;
+            g_step = g.step_idx;
+        } else {
+            return false;
+        }
+        let vidx = find_local_by_fvar(g_ctx, var_fv);
+        if vidx < 0 {
+            return true;
+        }
+        if g_ctx.get(vidx) |ld| {
+            let _ = g_ctx.replace(vidx, LocalDecl {
+                fvar_id: ld.fvar_id,
+                name_id: pat.name_id,
+                ty_id: ld.ty_id,
+                has_val: ld.has_val,
+                val_id: ld.val_id,
+            });
+        }
+        let child_gid = add_subgoal(var r, var st, move g_ctx, g_target);
+        let cstart = st.step_children.len();
+        st.step_children.push(var r, child_gid);
+        let _ = st.open_stack.pop();
+        st.open_stack.push(var r, child_gid);
+        let _ = st.steps.replace(g_step, ProofStep {
+            kind: StepKind::Id,
+            term_a: -1,
+            term_b: -1,
+            term_c: -1,
+            fvar_id: -1,
+            name_id: 0,
+            child_start: cstart,
+            child_len: 1,
+            arg_start: 0,
+            arg_len: 0,
+            extra_start: 0,
+            extra_len: 0,
+        });
+        return true;
+    }
+    if pat.kind == RPatKind::Rfl {
+        let gid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
+        var g_ctx = array::new<LocalDecl>(var r);
+        var g_target: i64 = -1;
+        var g_step: i64 = -1;
+        if st.goals.at(gid) |g| {
+            g_ctx = clone_ctx(var r, g.ctx);
+            g_target = g.target;
+            g_step = g.step_idx;
+        } else {
+            return false;
+        }
+        let vidx = find_local_by_fvar(g_ctx, var_fv);
+        if vidx < 0 {
+            set_env_err(var r, var env, "rcases rfl: equality hypothesis not found");
+            return false;
+        }
+        let vdecl = g_ctx.get(vidx) orelse return false;
+        let tw = whnf(var r, var env, var g_ctx, vdecl.ty_id, true, 0);
+        if tw >= 0 {
+            var targs = array::new<i64>(var r);
+            let thid = collect_spine(var r, env, tw, var targs);
+            let th = get_term(env, thid);
+            if th.kind == TermKind::Const and name_equals(env, th.name_id, "Eq") and targs.len() == 3 {
+                let el = targs.get(1) orelse -1;
+                let er = targs.get(2) orelse -1;
+                let saved_eq = string::from_bytes(var r, env.err.as_bytes());
+                let eq_ok = is_def_eq(var r, var env, var g_ctx, el, er, 0);
+                restore_err_if_ok(var env, move saved_eq);
+                if eq_ok {
+                    return true;
+                }
+            }
+        }
+        let saved_ec = string::from_bytes(var r, env.err.as_bytes());
+        let contra = try_close_by_contradiction(var r, var env, var g_ctx, g_target);
+        restore_err_if_ok(var env, move saved_ec);
+        if contra >= 0 and kernel_check_type(var r, var env, var g_ctx, contra, g_target) {
+            let _ = st.open_stack.pop();
+            let _ = st.steps.replace(g_step, ProofStep {
+                kind: StepKind::Exact,
+                term_a: contra,
+                term_b: -1,
+                term_c: -1,
+                fvar_id: -1,
+                name_id: 0,
+                child_start: 0,
+                child_len: 0,
+                arg_start: 0,
+                arg_len: 0,
+                extra_start: 0,
+                extra_len: 0,
+            });
+            return true;
+        }
+        return run_subst_at_idx(var r, var env, var st, g_step, var g_ctx, g_target, vidx);
+    }
+    if pat.kind == RPatKind::Tuple {
+        return run_rcases_tuple_slice(var r, p, var env, var st, var_fv, pat.sub_start, pat.sub_len);
+    }
+    if pat.kind == RPatKind::Alt {
+        return run_rcases_alt_slice(var r, p, var env, var st, var_fv, pat.sub_start, pat.sub_len);
+    }
+    set_env_err(var r, var env, "rcases: unsupported pattern");
+    return false;
+}
+
+fn simp_hyp_is_targeted(
+    p: Parser,
+    is_simp_all: bool,
+    target_hyp_nm: i64,
+    at_start: i64,
+    hyp_name_id: i64,
+) -> bool {
+    if is_simp_all or target_hyp_nm == -1 {
+        return true;
+    }
+    if target_hyp_nm > 0 {
+        return hyp_name_id == target_hyp_nm;
+    }
+    if target_hyp_nm <= -2 and at_start >= 0 {
+        let cnt = -2 - target_hyp_nm;
+        var i: i64 = 0;
+        while i < cnt {
+            if (p.at_hyps.get(at_start + i) orelse -1) == hyp_name_id {
+                return true;
+            }
+            i = i + 1;
+        }
+    }
+    return false;
+}
+
+fn run_simp_core(
+    var r: mem::Region,
+    p: Parser,
+    var env: Env,
+    var st: TacState,
+    is_simp_all: bool,
+    is_only: bool,
+    target_hyp_nm: i64,
+    at_start: i64,
+    also_goal: bool,
+    sub_start: i64,
+    sub_len: i64,
+    allow_noop: bool,
+) -> bool {
+    let do_hyps = is_simp_all or target_hyp_nm != 0;
+    var steps_done: i64 = 0;
+    var iter: i64 = 0;
+    while iter < 32 {
+        if st.open_stack.len() == 0 {
+            return true;
+        }
+        let cur_gid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
+        var cur_ctx = array::new<LocalDecl>(var r);
+        var cur_target: i64 = -1;
+        var cur_step: i64 = -1;
+        if st.goals.at(cur_gid) |cg| {
+            cur_ctx = clone_ctx(var r, cg.ctx);
+            cur_target = cg.target;
+            cur_step = cg.step_idx;
+        } else {
+            return false;
+        }
+
+        if also_goal {
+            let saved_e0 = string::from_bytes(var r, env.err.as_bytes());
+            if try_close_rfl_or_true(var r, var env, var st, cur_step, var cur_ctx, cur_target) {
+                return true;
+            }
+            restore_err_if_ok(var env, move saved_e0);
+            if is_kernel_exhausted(env) { return false; }
+        }
+
+        if do_hyps or is_simp_all {
+            let saved_ct = string::from_bytes(var r, env.err.as_bytes());
+            let contra_pf = try_close_by_contradiction(var r, var env, var cur_ctx, cur_target);
+            restore_err_if_ok(var env, move saved_ct);
+            if is_kernel_exhausted(env) { return false; }
+            if contra_pf >= 0 and kernel_check_type(var r, var env, var cur_ctx, contra_pf, cur_target) {
+                let _ = st.open_stack.pop();
+                let _ = st.steps.replace(cur_step, ProofStep {
+                    kind: StepKind::Exact, term_a: contra_pf, term_b: -1, term_c: -1, fvar_id: -1, name_id: 0,
+                    child_start: 0, child_len: 0, arg_start: 0, arg_len: 0, extra_start: 0, extra_len: 0,
+                });
+                return true;
+            }
+        }
+
+        if also_goal and (is_simp_all or target_hyp_nm == -1) {
+            let saved_ec = string::from_bytes(var r, env.err.as_bytes());
+            let dec_pf = try_decide_term(var r, var env, var cur_ctx, cur_target, 0);
+            restore_err_if_ok(var env, move saved_ec);
+            if is_kernel_exhausted(env) { return false; }
+            if dec_pf >= 0 and kernel_check_type(var r, var env, var cur_ctx, dec_pf, cur_target) {
+                let _ = st.open_stack.pop();
+                let _ = st.steps.replace(cur_step, ProofStep {
+                    kind: StepKind::Exact, term_a: dec_pf, term_b: -1, term_c: -1, fvar_id: -1, name_id: 0,
+                    child_start: 0, child_len: 0, arg_start: 0, arg_len: 0, extra_start: 0, extra_len: 0,
+                });
+                return true;
+            }
+        }
+
+        var made_step = false;
+        var li: i64 = 0;
+        while li < sub_len {
+            let lem_expr = p.simp_exprs.get(sub_start + li) orelse -1;
+            let lem_rev = p.simp_revs.get(sub_start + li) orelse false;
+            var is_def_item = false;
+            var def_nm_id: i64 = -1;
+            if !lem_rev {
+                if p.sexprs.get(lem_expr) |lse| {
+                    if lse.kind == SExprKind::Var and find_local_by_name(cur_ctx, lse.name_id) < 0 {
+                        let dd_i = find_decl_idx(env, lse.name_id);
+                        if dd_i >= 0 {
+                            if env.decls.get(dd_i) |dd| {
+                                if dd.kind == DeclKind::Def {
+                                    var rty = dd.ty_id;
+                                    var pg: i64 = 0;
+                                    while pg < 32 and rty >= 0 {
+                                        let rt = get_term(env, rty);
+                                        if rt.kind != TermKind::Pi { break; }
+                                        rty = rt.b;
+                                        pg = pg + 1;
+                                    }
+                                    var is_eq_lem = false;
+                                    if rty >= 0 {
+                                        var rargs = array::new<i64>(var r);
+                                        let rhid = collect_spine(var r, env, rty, var rargs);
+                                        let rht = get_term(env, rhid);
+                                        if rht.kind == TermKind::Const and name_equals(env, rht.name_id, "Eq") {
+                                            is_eq_lem = true;
+                                        }
+                                    }
+                                    if !is_eq_lem {
+                                        is_def_item = true;
+                                        def_nm_id = lse.name_id;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if is_def_item {
+                if also_goal {
+                    var ch = false;
+                    let ntg = unfold_const_in_term(var r, var env, var cur_ctx, cur_target, def_nm_id, var ch, 0);
+                    if ch and !term_eq(env, ntg, cur_target) and apply_conv_goal(var r, var env, var st, cur_step, var cur_ctx, cur_target, ntg) {
+                        made_step = true;
+                        steps_done = steps_done + 1;
+                        break;
+                    }
+                }
+                if do_hyps {
+                    var seen_nms = array::new<i64>(var r);
+                    var hi: i64 = cur_ctx.len() - 1;
+                    while hi >= 0 {
+                        if cur_ctx.get(hi) |hld| {
+                            var shadowed = false;
+                            if hld.name_id > 0 {
+                                if i64_in_arr(seen_nms, hld.name_id) {
+                                    shadowed = true;
+                                } else {
+                                    seen_nms.push(var r, hld.name_id);
+                                }
+                            }
+                            if !shadowed and simp_hyp_is_targeted(p, is_simp_all, target_hyp_nm, at_start, hld.name_id) {
+                                var ch = false;
+                                let nty = unfold_const_in_term(var r, var env, var cur_ctx, hld.ty_id, def_nm_id, var ch, 0);
+                                if ch and !term_eq(env, nty, hld.ty_id) and apply_conv_hyp(var r, var env, var st, cur_step, var cur_ctx, cur_target, hi, nty) {
+                                    made_step = true;
+                                    steps_done = steps_done + 1;
+                                    break;
+                                }
+                            }
+                        }
+                        hi = hi - 1;
+                    }
+                    if made_step { break; }
+                }
+            } else {
+                if also_goal {
+                    let saved_e1 = string::from_bytes(var r, env.err.as_bytes());
+                    var try_ctx = clone_ctx(var r, cur_ctx);
+                    if try_rewrite_goal_with_expr(
+                        var r, p, var env, var st, cur_step, var try_ctx, cur_target, lem_expr, lem_rev, true,
+                    ) {
+                        made_step = true;
+                        steps_done = steps_done + 1;
+                        break;
+                    }
+                    restore_err_if_ok(var env, move saved_e1);
+                    if is_kernel_exhausted(env) { return false; }
+                }
+                if do_hyps {
+                    var seen_nms = array::new<i64>(var r);
+                    var hi: i64 = cur_ctx.len() - 1;
+                    while hi >= 0 {
+                        if cur_ctx.get(hi) |hld| {
+                            var shadowed = false;
+                            if hld.name_id > 0 {
+                                if i64_in_arr(seen_nms, hld.name_id) {
+                                    shadowed = true;
+                                } else {
+                                    seen_nms.push(var r, hld.name_id);
+                                }
+                            }
+                            if !shadowed and simp_hyp_is_targeted(p, is_simp_all, target_hyp_nm, at_start, hld.name_id) {
+                                let saved_eh = string::from_bytes(var r, env.err.as_bytes());
+                                var try_ctx = clone_ctx(var r, cur_ctx);
+                                if try_rewrite_hyp_with_expr(
+                                    var r, p, var env, var st, cur_step, var try_ctx, cur_target, hi, lem_expr, lem_rev, true,
+                                ) {
+                                    made_step = true;
+                                    steps_done = steps_done + 1;
+                                    break;
+                                }
+                                restore_err_if_ok(var env, move saved_eh);
+                                if is_kernel_exhausted(env) { return false; }
+                            }
+                        }
+                        hi = hi - 1;
+                    }
+                    if made_step { break; }
+                }
+            }
+            li = li + 1;
+        }
+
+        if !made_step and also_goal {
+            let ntg = dsimp_term(var r, var env, var cur_ctx, cur_target, 0);
+            if ntg >= 0 and !term_eq(env, ntg, cur_target) and apply_conv_goal(var r, var env, var st, cur_step, var cur_ctx, cur_target, ntg) {
+                made_step = true;
+                steps_done = steps_done + 1;
+            }
+        }
+
+        if !made_step and do_hyps {
+            var seen_nms = array::new<i64>(var r);
+            var hi: i64 = cur_ctx.len() - 1;
+            while hi >= 0 {
+                if cur_ctx.get(hi) |hld| {
+                    var shadowed = false;
+                    if hld.name_id > 0 {
+                        if i64_in_arr(seen_nms, hld.name_id) {
+                            shadowed = true;
+                        } else {
+                            seen_nms.push(var r, hld.name_id);
+                        }
+                    }
+                    if !shadowed and simp_hyp_is_targeted(p, is_simp_all, target_hyp_nm, at_start, hld.name_id) {
+                        let nty = dsimp_term(var r, var env, var cur_ctx, hld.ty_id, 0);
+                        if nty >= 0 and !term_eq(env, nty, hld.ty_id) and apply_conv_hyp(var r, var env, var st, cur_step, var cur_ctx, cur_target, hi, nty) {
+                            made_step = true;
+                            steps_done = steps_done + 1;
+                            break;
+                        }
+                    }
+                }
+                hi = hi - 1;
+            }
+        }
+
+        if !made_step and is_simp_all and !is_only {
+            var hi: i64 = cur_ctx.len() - 1;
+            while hi >= 0 {
+                if cur_ctx.get(hi) |hld| {
+                    let hw = whnf(var r, var env, var cur_ctx, hld.ty_id, true, 0);
+                    if hw >= 0 {
+                        var hargs = array::new<i64>(var r);
+                        let hhid = collect_spine(var r, env, hw, var hargs);
+                        let hh = get_term(env, hhid);
+                        if hh.kind == TermKind::Const and name_equals(env, hh.name_id, "Eq") and hargs.len() == 3 {
+                            let el = hargs.get(1) orelse -1;
+                            let er = hargs.get(2) orelse -1;
+                            if !term_eq(env, el, er) {
+                                let h_tm = mk_fvar(var r, var env, hld.fvar_id, hld.name_id);
+                                let saved_es = string::from_bytes(var r, env.err.as_bytes());
+                                var try_ctx = clone_ctx(var r, cur_ctx);
+                                if try_rewrite_goal_with_term(var r, var env, var st, cur_step, var try_ctx, cur_target, h_tm, false, true) {
+                                    made_step = true;
+                                    steps_done = steps_done + 1;
+                                    break;
+                                }
+                                restore_err_if_ok(var env, move saved_es);
+                            }
+                        }
+                    }
+                }
+                hi = hi - 1;
+            }
+        }
+
+        if !made_step {
+            break;
+        }
+        iter = iter + 1;
+    }
+
+    if st.open_stack.len() > 0 {
+        let cur_gid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
+        var cur_ctx = array::new<LocalDecl>(var r);
+        var cur_target: i64 = -1;
+        var cur_step: i64 = -1;
+        if st.goals.at(cur_gid) |cg| {
+            cur_ctx = clone_ctx(var r, cg.ctx);
+            cur_target = cg.target;
+            cur_step = cg.step_idx;
+        }
+        if also_goal {
+            let saved_e2 = string::from_bytes(var r, env.err.as_bytes());
+            if try_close_rfl_or_true(var r, var env, var st, cur_step, var cur_ctx, cur_target) {
+                return true;
+            }
+            restore_err_if_ok(var env, move saved_e2);
+        }
+        let saved_c2 = string::from_bytes(var r, env.err.as_bytes());
+        let contra_pf = try_close_by_contradiction(var r, var env, var cur_ctx, cur_target);
+        restore_err_if_ok(var env, move saved_c2);
+        if contra_pf >= 0 and kernel_check_type(var r, var env, var cur_ctx, contra_pf, cur_target) {
+            let _ = st.open_stack.pop();
+            let _ = st.steps.replace(cur_step, ProofStep {
+                kind: StepKind::Exact, term_a: contra_pf, term_b: -1, term_c: -1, fvar_id: -1, name_id: 0,
+                child_start: 0, child_len: 0, arg_start: 0, arg_len: 0, extra_start: 0, extra_len: 0,
+            });
+            return true;
+        }
+        if also_goal and is_simp_all {
+            let saved_e3 = string::from_bytes(var r, env.err.as_bytes());
+            let dec_pf = try_decide_term(var r, var env, var cur_ctx, cur_target, 0);
+            restore_err_if_ok(var env, move saved_e3);
+            if dec_pf >= 0 and kernel_check_type(var r, var env, var cur_ctx, dec_pf, cur_target) {
+                let _ = st.open_stack.pop();
+                let _ = st.steps.replace(cur_step, ProofStep {
+                    kind: StepKind::Exact, term_a: dec_pf, term_b: -1, term_c: -1, fvar_id: -1, name_id: 0,
+                    child_start: 0, child_len: 0, arg_start: 0, arg_len: 0, extra_start: 0, extra_len: 0,
+                });
+                return true;
+            }
+        }
+    }
+    if steps_done > 0 or allow_noop {
+        return true;
+    }
+    set_env_err(var r, var env, "simp failed to simplify or close goal");
+    return false;
 }
 
 fn run_single_tactic(
@@ -14672,6 +17037,377 @@ fn run_single_tactic(
             extra_len: 0,
         });
         return true;
+    }
+
+    if tn.kind == TacKind::Refine {
+        var es = new_elab_state(var r);
+        es.allow_goal_holes = true;
+        es.goal_base_ctx_len = g_ctx.len();
+        let raw_tm = elaborate_with_es(var r, p, var env, var es, var g_ctx, tn.expr_a, g_target);
+        if raw_tm < 0 {
+            return false;
+        }
+        let raw_ty = elab_infer_type(var r, var env, es, g_ctx, raw_tm);
+        if raw_ty >= 0 {
+            var bf = array::new<i64>(var r);
+            let _ = unify_terms(var r, var env, var es, var g_ctx, raw_ty, g_target, var bf, 0);
+        }
+        solve_pending_instances(var r, var env, var es);
+        let ztm = zonk_term(var r, var env, es, raw_tm, 0);
+        if ztm < 0 {
+            return false;
+        }
+        var ordered_fvs = array::new<i64>(var r);
+        var gi: i64 = 0;
+        while es.goal_hole_fvs.get(gi) |gfv| {
+            let mi = find_meta_idx(es, gfv);
+            if mi >= 0 and (es.meta_vals.get(mi) orelse -1) < 0 and has_fvar(env, ztm, gfv) and !i64_in_arr(ordered_fvs, gfv) {
+                ordered_fvs.push(var r, gfv);
+            }
+            gi = gi + 1;
+        }
+        collect_unsolved_metas_in_term(var r, env, es, ztm, var ordered_fvs, 0);
+
+        var check_ctx = clone_ctx(var r, g_ctx);
+        var ordered_tys = array::new<i64>(var r);
+        var mi_i: i64 = 0;
+        while ordered_fvs.get(mi_i) |mfv| {
+            let mi = find_meta_idx(es, mfv);
+            if mi < 0 {
+                set_env_err(var r, var env, "refine: internal error resolving placeholder type");
+                return false;
+            }
+            let mty = zonk_term(var r, var env, es, es.meta_tys.get(mi) orelse -1, 0);
+            if mty < 0 or find_unsolved_meta_in_term(env, es, mty, 0) != -1 {
+                set_env_err(var r, var env, "refine: subgoal type contains unsolved metavariable");
+                return false;
+            }
+            ordered_tys.push(var r, mty);
+            check_ctx.push(var r, LocalDecl { fvar_id: mfv, name_id: 0, ty_id: mty, has_val: false, val_id: -1 });
+            mi_i = mi_i + 1;
+        }
+        if !kernel_check_type(var r, var env, var check_ctx, ztm, g_target) {
+            return false;
+        }
+        let _ = st.open_stack.pop();
+        if ordered_fvs.len() == 0 {
+            let _ = st.steps.replace(g_step, ProofStep {
+                kind: StepKind::Exact,
+                term_a: ztm,
+                term_b: -1,
+                term_c: -1,
+                fvar_id: -1,
+                name_id: 0,
+                child_start: 0,
+                child_len: 0,
+                arg_start: 0,
+                arg_len: 0,
+                extra_start: 0,
+                extra_len: 0,
+            });
+            return true;
+        }
+        let cstart = st.step_children.len();
+        let astart = st.step_args.len();
+        var new_gids = array::new<i64>(var r);
+        var si: i64 = 0;
+        while si < ordered_fvs.len() {
+            let mfv = ordered_fvs.get(si) orelse -1;
+            let mty = ordered_tys.get(si) orelse -1;
+            let sg_ctx = clone_ctx(var r, g_ctx);
+            let sg = add_subgoal(var r, var st, move sg_ctx, mty);
+            st.step_children.push(var r, sg);
+            st.step_args.push(var r, mfv);
+            new_gids.push(var r, sg);
+            si = si + 1;
+        }
+        var pi: i64 = new_gids.len() - 1;
+        while pi >= 0 {
+            if new_gids.get(pi) |sg| {
+                st.open_stack.push(var r, sg);
+            }
+            pi = pi - 1;
+        }
+        let _ = st.steps.replace(g_step, ProofStep {
+            kind: StepKind::Refine,
+            term_a: ztm,
+            term_b: -1,
+            term_c: -1,
+            fvar_id: -1,
+            name_id: 0,
+            child_start: cstart,
+            child_len: ordered_fvs.len(),
+            arg_start: astart,
+            arg_len: ordered_fvs.len(),
+            extra_start: 0,
+            extra_len: 0,
+        });
+        return true;
+    }
+
+    if tn.kind == TacKind::Exfalso {
+        let false_nm = intern_bytes(var r, var env, "False");
+        if find_decl_idx(env, false_nm) < 0 {
+            set_env_err(var r, var env, "exfalso requires False declaration");
+            return false;
+        }
+        let false_c = mk_const(var r, var env, false_nm, 0);
+        let c_ctx = clone_ctx(var r, g_ctx);
+        let child_gid = add_subgoal(var r, var st, move c_ctx, false_c);
+        let cstart = st.step_children.len();
+        st.step_children.push(var r, child_gid);
+        let _ = st.open_stack.pop();
+        st.open_stack.push(var r, child_gid);
+        let _ = st.steps.replace(g_step, ProofStep {
+            kind: StepKind::Exfalso,
+            term_a: g_target,
+            term_b: -1,
+            term_c: -1,
+            fvar_id: -1,
+            name_id: 0,
+            child_start: cstart,
+            child_len: 1,
+            arg_start: 0,
+            arg_len: 0,
+            extra_start: 0,
+            extra_len: 0,
+        });
+        return true;
+    }
+
+    if tn.kind == TacKind::Trivial {
+        let saved_e0 = string::from_bytes(var r, env.err.as_bytes());
+        if try_close_rfl_or_true(var r, var env, var st, g_step, var g_ctx, g_target) {
+            return true;
+        }
+        restore_err_if_ok(var env, move saved_e0);
+        let saved_e1 = string::from_bytes(var r, env.err.as_bytes());
+        let contra = try_close_by_contradiction(var r, var env, var g_ctx, g_target);
+        restore_err_if_ok(var env, move saved_e1);
+        if contra >= 0 and kernel_check_type(var r, var env, var g_ctx, contra, g_target) {
+            let _ = st.open_stack.pop();
+            let _ = st.steps.replace(g_step, ProofStep {
+                kind: StepKind::Exact, term_a: contra, term_b: -1, term_c: -1, fvar_id: -1, name_id: 0,
+                child_start: 0, child_len: 0, arg_start: 0, arg_len: 0, extra_start: 0, extra_len: 0,
+            });
+            return true;
+        }
+        var ai: i64 = g_ctx.len() - 1;
+        while ai >= 0 {
+            if g_ctx.get(ai) |ld| {
+                if is_def_eq(var r, var env, var g_ctx, ld.ty_id, g_target, 0) {
+                    let fvt = mk_fvar(var r, var env, ld.fvar_id, ld.name_id);
+                    let _ = st.open_stack.pop();
+                    let _ = st.steps.replace(g_step, ProofStep {
+                        kind: StepKind::Exact, term_a: fvt, term_b: -1, term_c: -1, fvar_id: -1, name_id: 0,
+                        child_start: 0, child_len: 0, arg_start: 0, arg_len: 0, extra_start: 0, extra_len: 0,
+                    });
+                    return true;
+                }
+            }
+            ai = ai - 1;
+        }
+        set_env_err(var r, var env, "trivial failed to close goal");
+        return false;
+    }
+
+    if tn.kind == TacKind::RenameI {
+        if g_ctx.len() < tn.sub_len {
+            set_env_err(var r, var env, "rename_i: not enough hypotheses in context");
+            return false;
+        }
+        var next_ctx = clone_ctx(var r, g_ctx);
+        let base_idx = next_ctx.len() - tn.sub_len;
+        var ri: i64 = 0;
+        while ri < tn.sub_len {
+            let new_nm = p.gen_names.get(tn.sub_start + ri) orelse 0;
+            if !name_equals(env, new_nm, "_") {
+                if next_ctx.get(base_idx + ri) |ld| {
+                    let _ = next_ctx.replace(base_idx + ri, LocalDecl {
+                        fvar_id: ld.fvar_id,
+                        name_id: new_nm,
+                        ty_id: ld.ty_id,
+                        has_val: ld.has_val,
+                        val_id: ld.val_id,
+                    });
+                }
+            }
+            ri = ri + 1;
+        }
+        let child_gid = add_subgoal(var r, var st, move next_ctx, g_target);
+        let cstart = st.step_children.len();
+        st.step_children.push(var r, child_gid);
+        let _ = st.open_stack.pop();
+        st.open_stack.push(var r, child_gid);
+        let _ = st.steps.replace(g_step, ProofStep {
+            kind: StepKind::Id,
+            term_a: -1,
+            term_b: -1,
+            term_c: -1,
+            fvar_id: -1,
+            name_id: 0,
+            child_start: cstart,
+            child_len: 1,
+            arg_start: 0,
+            arg_len: 0,
+            extra_start: 0,
+            extra_len: 0,
+        });
+        return true;
+    }
+
+    if tn.kind == TacKind::LetTac {
+        if tn.name_id == -1 {
+            let val_t = elaborate(var r, p, var env, var g_ctx, tn.expr_b, -1);
+            if val_t < 0 { return false; }
+            return run_let_pat_slice(var r, var env, var st, val_t, p.match_pats, tn.sub_start, tn.sub_len);
+        }
+        var hty: i64 = -1;
+        var hval: i64 = -1;
+        if tn.expr_a >= 0 {
+            hty = elaborate(var r, p, var env, var g_ctx, tn.expr_a, -1);
+            if hty < 0 { return false; }
+            let hs = infer_type_sort(var r, var env, var g_ctx, hty, true, 0);
+            if hs < 0 { return false; }
+            hval = elaborate(var r, p, var env, var g_ctx, tn.expr_b, hty);
+            if hval < 0 { return false; }
+            if !kernel_check_type(var r, var env, var g_ctx, hval, hty) {
+                return false;
+            }
+        } else {
+            hval = elaborate(var r, p, var env, var g_ctx, tn.expr_b, -1);
+            if hval < 0 { return false; }
+            hty = infer_type_core(var r, var env, var g_ctx, hval, true, 0);
+            if hty < 0 { return false; }
+        }
+        var dfv: i64 = -1;
+        return run_let_bind_one(var r, var env, var st, tn.name_id, hty, hval, var dfv);
+    }
+
+    if tn.kind == TacKind::Rcases {
+        var target_fv: i64 = -1;
+        if p.sexprs.get(tn.expr_a) |tse| {
+            if tse.kind == SExprKind::Var {
+                let lidx = find_local_by_name(g_ctx, tse.name_id);
+                if lidx >= 0 {
+                    if g_ctx.get(lidx) |ld| {
+                        target_fv = ld.fvar_id;
+                    }
+                }
+            }
+        }
+        if target_fv < 0 {
+            let hval = elaborate(var r, p, var env, var g_ctx, tn.expr_a, -1);
+            if hval < 0 { return false; }
+            let hty = infer_type_core(var r, var env, var g_ctx, hval, true, 0);
+            if hty < 0 { return false; }
+            let fv = fresh_fvar_id(var env);
+            let rnm = fresh_auto_name(var r, var env, "_rc_");
+            var next_ctx = clone_ctx(var r, g_ctx);
+            next_ctx.push(var r, LocalDecl { fvar_id: fv, name_id: rnm, ty_id: hty, has_val: false, val_id: -1 });
+            let child_gid = add_subgoal(var r, var st, move next_ctx, g_target);
+            let cstart = st.step_children.len();
+            st.step_children.push(var r, child_gid);
+            let _ = st.open_stack.pop();
+            st.open_stack.push(var r, child_gid);
+            let _ = st.steps.replace(g_step, ProofStep {
+                kind: StepKind::Have,
+                term_a: hty,
+                term_b: hval,
+                term_c: -1,
+                fvar_id: fv,
+                name_id: rnm,
+                child_start: cstart,
+                child_len: 1,
+                arg_start: 0,
+                arg_len: 0,
+                extra_start: 0,
+                extra_len: 0,
+            });
+            target_fv = fv;
+        }
+        return run_rcases_pat_on_fv(var r, p, var env, var st, target_fv, tn.expr_b);
+    }
+
+    if tn.kind == TacKind::Simpa {
+        var using_nm: i64 = 0;
+        if tn.expr_a >= 0 {
+            let hval = elaborate(var r, p, var env, var g_ctx, tn.expr_a, -1);
+            if hval < 0 { return false; }
+            let hty = infer_type_core(var r, var env, var g_ctx, hval, true, 0);
+            if hty < 0 { return false; }
+            let fv = fresh_fvar_id(var env);
+            using_nm = fresh_auto_name(var r, var env, "_simpa_");
+            var next_ctx = clone_ctx(var r, g_ctx);
+            next_ctx.push(var r, LocalDecl { fvar_id: fv, name_id: using_nm, ty_id: hty, has_val: false, val_id: -1 });
+            let child_gid = add_subgoal(var r, var st, move next_ctx, g_target);
+            let cstart = st.step_children.len();
+            st.step_children.push(var r, child_gid);
+            let _ = st.open_stack.pop();
+            st.open_stack.push(var r, child_gid);
+            let _ = st.steps.replace(g_step, ProofStep {
+                kind: StepKind::Have,
+                term_a: hty,
+                term_b: hval,
+                term_c: -1,
+                fvar_id: fv,
+                name_id: using_nm,
+                child_start: cstart,
+                child_len: 1,
+                arg_start: 0,
+                arg_len: 0,
+                extra_start: 0,
+                extra_len: 0,
+            });
+        }
+        let _ = run_simp_core(var r, p, var env, var st, false, tn.flag, using_nm, -1, true, tn.sub_start, tn.sub_len, true);
+        if st.open_stack.len() == 0 {
+            return true;
+        }
+        let cgid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
+        var cur_ctx = array::new<LocalDecl>(var r);
+        var cur_target: i64 = -1;
+        var cur_step: i64 = -1;
+        if st.goals.at(cgid) |cg| {
+            cur_ctx = clone_ctx(var r, cg.ctx);
+            cur_target = cg.target;
+            cur_step = cg.step_idx;
+        } else {
+            return false;
+        }
+        if using_nm > 0 {
+            let uidx = find_local_by_name(cur_ctx, using_nm);
+            if uidx >= 0 {
+                if cur_ctx.get(uidx) |uld| {
+                    if is_def_eq(var r, var env, var cur_ctx, uld.ty_id, cur_target, 0) {
+                        let fvt = mk_fvar(var r, var env, uld.fvar_id, uld.name_id);
+                        let _ = st.open_stack.pop();
+                        let _ = st.steps.replace(cur_step, ProofStep {
+                            kind: StepKind::Exact, term_a: fvt, term_b: -1, term_c: -1, fvar_id: -1, name_id: 0,
+                            child_start: 0, child_len: 0, arg_start: 0, arg_len: 0, extra_start: 0, extra_len: 0,
+                        });
+                        return true;
+                    }
+                }
+            }
+        }
+        var ai: i64 = cur_ctx.len() - 1;
+        while ai >= 0 {
+            if cur_ctx.get(ai) |ld| {
+                if is_def_eq(var r, var env, var cur_ctx, ld.ty_id, cur_target, 0) {
+                    let fvt = mk_fvar(var r, var env, ld.fvar_id, ld.name_id);
+                    let _ = st.open_stack.pop();
+                    let _ = st.steps.replace(cur_step, ProofStep {
+                        kind: StepKind::Exact, term_a: fvt, term_b: -1, term_c: -1, fvar_id: -1, name_id: 0,
+                        child_start: 0, child_len: 0, arg_start: 0, arg_len: 0, extra_start: 0, extra_len: 0,
+                    });
+                    return true;
+                }
+            }
+            ai = ai - 1;
+        }
+        set_env_err(var r, var env, "simpa failed to close goal");
+        return false;
     }
 
     if tn.kind == TacKind::Assumption {
@@ -15357,235 +18093,11 @@ fn run_single_tactic(
                 cur_target = next_target;
             }
         }
-
         let target_hyp_nm = tn.name_id;
         let also_goal = is_simp_all or target_hyp_nm == 0 or target_hyp_nm == -1 or tn.expr_a == 1;
-        let do_hyps = is_simp_all or target_hyp_nm != 0;
-
-        var steps_done: i64 = 0;
-        var iter: i64 = 0;
-        while iter < 32 {
-            if st.open_stack.len() == 0 {
-                return true;
-            }
-            let cur_gid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
-            var cur_ctx = array::new<LocalDecl>(var r);
-            var cur_target: i64 = -1;
-            var cur_step: i64 = -1;
-            if st.goals.at(cur_gid) |cg| {
-                cur_ctx = clone_ctx(var r, cg.ctx);
-                cur_target = cg.target;
-                cur_step = cg.step_idx;
-            } else {
-                return false;
-            }
-
-            if also_goal {
-                let saved_e0 = string::from_bytes(var r, env.err.as_bytes());
-                if try_close_rfl_or_true(var r, var env, var st, cur_step, var cur_ctx, cur_target) {
-                    return true;
-                }
-                restore_err_if_ok(var env, move saved_e0);
-                if is_kernel_exhausted(env) { return false; }
-
-                if is_simp_all or target_hyp_nm == -1 {
-                    let saved_ec = string::from_bytes(var r, env.err.as_bytes());
-                    let dec_pf = try_decide_term(var r, var env, var cur_ctx, cur_target, 0);
-                    restore_err_if_ok(var env, move saved_ec);
-                    if is_kernel_exhausted(env) { return false; }
-                    if dec_pf >= 0 and kernel_check_type(var r, var env, var cur_ctx, dec_pf, cur_target) {
-                        let _ = st.open_stack.pop();
-                        let _ = st.steps.replace(cur_step, ProofStep {
-                            kind: StepKind::Exact, term_a: dec_pf, term_b: -1, term_c: -1, fvar_id: -1, name_id: 0,
-                            child_start: 0, child_len: 0, arg_start: 0, arg_len: 0, extra_start: 0, extra_len: 0,
-                        });
-                        return true;
-                    }
-                }
-            }
-
-            var made_step = false;
-            var li: i64 = 0;
-            while li < tn.sub_len {
-                let lem_expr = p.simp_exprs.get(tn.sub_start + li) orelse -1;
-                let lem_rev = p.simp_revs.get(tn.sub_start + li) orelse false;
-                var is_def_item = false;
-                var def_nm_id: i64 = -1;
-                if !lem_rev {
-                    if p.sexprs.get(lem_expr) |lse| {
-                        if lse.kind == SExprKind::Var and find_local_by_name(cur_ctx, lse.name_id) < 0 {
-                            let dd_i = find_decl_idx(env, lse.name_id);
-                            if dd_i >= 0 {
-                                if env.decls.get(dd_i) |dd| {
-                                    if dd.kind == DeclKind::Def {
-                                        var rty = dd.ty_id;
-                                        var pg: i64 = 0;
-                                        while pg < 32 and rty >= 0 {
-                                            let rt = get_term(env, rty);
-                                            if rt.kind != TermKind::Pi { break; }
-                                            rty = rt.b;
-                                            pg = pg + 1;
-                                        }
-                                        var is_eq_lem = false;
-                                        if rty >= 0 {
-                                            var rargs = array::new<i64>(var r);
-                                            let rhid = collect_spine(var r, env, rty, var rargs);
-                                            let rht = get_term(env, rhid);
-                                            if rht.kind == TermKind::Const and name_equals(env, rht.name_id, "Eq") {
-                                                is_eq_lem = true;
-                                            }
-                                        }
-                                        if !is_eq_lem {
-                                            is_def_item = true;
-                                            def_nm_id = lse.name_id;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if is_def_item {
-                    if also_goal {
-                        var ch = false;
-                        let ntg = unfold_const_in_term(var r, var env, var cur_ctx, cur_target, def_nm_id, var ch, 0);
-                        if ch and !term_eq(env, ntg, cur_target) and apply_conv_goal(var r, var env, var st, cur_step, var cur_ctx, cur_target, ntg) {
-                            made_step = true;
-                            steps_done = steps_done + 1;
-                            break;
-                        }
-                    }
-                    if do_hyps {
-                        var hi: i64 = cur_ctx.len() - 1;
-                        while hi >= 0 {
-                            if cur_ctx.get(hi) |hld| {
-                                if target_hyp_nm <= 0 or hld.name_id == target_hyp_nm {
-                                    var ch = false;
-                                    let nty = unfold_const_in_term(var r, var env, var cur_ctx, hld.ty_id, def_nm_id, var ch, 0);
-                                    if ch and !term_eq(env, nty, hld.ty_id) and apply_conv_hyp(var r, var env, var st, cur_step, var cur_ctx, cur_target, hi, nty) {
-                                        made_step = true;
-                                        steps_done = steps_done + 1;
-                                        break;
-                                    }
-                                    if target_hyp_nm > 0 { break; }
-                                }
-                            }
-                            hi = hi - 1;
-                        }
-                        if made_step { break; }
-                    }
-                } else {
-                    if also_goal {
-                        let saved_e1 = string::from_bytes(var r, env.err.as_bytes());
-                        var try_ctx = clone_ctx(var r, cur_ctx);
-                        if try_rewrite_goal_with_expr(
-                            var r, p, var env, var st, cur_step, var try_ctx, cur_target, lem_expr, lem_rev, true,
-                        ) {
-                            made_step = true;
-                            steps_done = steps_done + 1;
-                            break;
-                        }
-                        restore_err_if_ok(var env, move saved_e1);
-                        if is_kernel_exhausted(env) { return false; }
-                    }
-                    if do_hyps {
-                        var hi: i64 = cur_ctx.len() - 1;
-                        while hi >= 0 {
-                            if cur_ctx.get(hi) |hld| {
-                                if target_hyp_nm <= 0 or hld.name_id == target_hyp_nm {
-                                    let saved_eh = string::from_bytes(var r, env.err.as_bytes());
-                                    var try_ctx = clone_ctx(var r, cur_ctx);
-                                    if try_rewrite_hyp_with_expr(
-                                        var r, p, var env, var st, cur_step, var try_ctx, cur_target, hi, lem_expr, lem_rev, true,
-                                    ) {
-                                        made_step = true;
-                                        steps_done = steps_done + 1;
-                                        break;
-                                    }
-                                    restore_err_if_ok(var env, move saved_eh);
-                                    if is_kernel_exhausted(env) { return false; }
-                                    if target_hyp_nm > 0 { break; }
-                                }
-                            }
-                            hi = hi - 1;
-                        }
-                        if made_step { break; }
-                    }
-                }
-                li = li + 1;
-            }
-
-            if !made_step and is_simp_all {
-                var hi: i64 = cur_ctx.len() - 1;
-                while hi >= 0 {
-                    if cur_ctx.get(hi) |hld| {
-                        let hw = whnf(var r, var env, var cur_ctx, hld.ty_id, true, 0);
-                        if hw >= 0 {
-                            var hargs = array::new<i64>(var r);
-                            let hhid = collect_spine(var r, env, hw, var hargs);
-                            let hh = get_term(env, hhid);
-                            if hh.kind == TermKind::Const and name_equals(env, hh.name_id, "Eq") and hargs.len() == 3 {
-                                let el = hargs.get(1) orelse -1;
-                                let er = hargs.get(2) orelse -1;
-                                if !term_eq(env, el, er) {
-                                    let h_tm = mk_fvar(var r, var env, hld.fvar_id, hld.name_id);
-                                    let saved_es = string::from_bytes(var r, env.err.as_bytes());
-                                    var try_ctx = clone_ctx(var r, cur_ctx);
-                                    if try_rewrite_goal_with_term(var r, var env, var st, cur_step, var try_ctx, cur_target, h_tm, false, true) {
-                                        made_step = true;
-                                        steps_done = steps_done + 1;
-                                        break;
-                                    }
-                                    restore_err_if_ok(var env, move saved_es);
-                                }
-                            }
-                        }
-                    }
-                    hi = hi - 1;
-                }
-            }
-
-            if !made_step {
-                break;
-            }
-            iter = iter + 1;
-        }
-
-        if st.open_stack.len() > 0 and also_goal {
-            let cur_gid = st.open_stack.get(st.open_stack.len() - 1) orelse return false;
-            var cur_ctx = array::new<LocalDecl>(var r);
-            var cur_target: i64 = -1;
-            var cur_step: i64 = -1;
-            if st.goals.at(cur_gid) |cg| {
-                cur_ctx = clone_ctx(var r, cg.ctx);
-                cur_target = cg.target;
-                cur_step = cg.step_idx;
-            }
-            let saved_e2 = string::from_bytes(var r, env.err.as_bytes());
-            if try_close_rfl_or_true(var r, var env, var st, cur_step, var cur_ctx, cur_target) {
-                return true;
-            }
-            restore_err_if_ok(var env, move saved_e2);
-            if is_simp_all {
-                let saved_e3 = string::from_bytes(var r, env.err.as_bytes());
-                let dec_pf = try_decide_term(var r, var env, var cur_ctx, cur_target, 0);
-                restore_err_if_ok(var env, move saved_e3);
-                if dec_pf >= 0 and kernel_check_type(var r, var env, var cur_ctx, dec_pf, cur_target) {
-                    let _ = st.open_stack.pop();
-                    let _ = st.steps.replace(cur_step, ProofStep {
-                        kind: StepKind::Exact, term_a: dec_pf, term_b: -1, term_c: -1, fvar_id: -1, name_id: 0,
-                        child_start: 0, child_len: 0, arg_start: 0, arg_len: 0, extra_start: 0, extra_len: 0,
-                    });
-                    return true;
-                }
-            }
-        }
-        if steps_done > 0 {
-            return true;
-        }
-        set_env_err(var r, var env, "simp failed to simplify or close goal");
-        return false;
+        return run_simp_core(
+            var r, p, var env, var st, is_simp_all, tn.flag, target_hyp_nm, tn.expr_b, also_goal, tn.sub_start, tn.sub_len, false,
+        );
     }
 
     if tn.kind == TacKind::Induction or tn.kind == TacKind::Cases {
@@ -15728,6 +18240,32 @@ fn build_proof_term(var r: mem::Region, var env: Env, st: TacState, gid: i64) ->
     if step.kind == StepKind::Exact {
         return step.term_a;
     }
+    if step.kind == StepKind::Refine {
+        var res = step.term_a;
+        var i: i64 = 0;
+        while i < step.child_len {
+            let cgid = st.step_children.get(step.child_start + i) orelse return -1;
+            let ct = build_proof_term(var r, var env, st, cgid);
+            if ct < 0 { return -1; }
+            let mfv = st.step_args.get(step.arg_start + i) orelse return -1;
+            res = subst_fvar_depth(var r, var env, res, mfv, ct, 0);
+            i = i + 1;
+        }
+        return res;
+    }
+    if step.kind == StepKind::Let {
+        let cgid = st.step_children.get(step.child_start) orelse return -1;
+        let body = build_proof_term(var r, var env, st, cgid);
+        if body < 0 { return -1; }
+        let abs_b = abstract_fvar(var r, var env, body, step.fvar_id, 0);
+        return mk_let(var r, var env, step.name_id, step.term_a, step.term_b, abs_b);
+    }
+    if step.kind == StepKind::Exfalso {
+        let cgid = st.step_children.get(step.child_start) orelse return -1;
+        let fpf = build_proof_term(var r, var env, st, cgid);
+        if fpf < 0 { return -1; }
+        return build_false_elim(var r, var env, var g_ctx, fpf, step.term_a);
+    }
     if step.kind == StepKind::Lam {
         let cgid = st.step_children.get(step.child_start) orelse return -1;
         let body = build_proof_term(var r, var env, st, cgid);
@@ -15846,6 +18384,264 @@ fn build_proof_term(var r: mem::Region, var env: Env, st: TacState, gid: i64) ->
     return -1;
 }
 
+fn sexpr_uses_name(p: Parser, expr_id: i64, target_nm: i64, depth: i64) -> bool {
+    if expr_id < 0 or depth > 128 {
+        return false;
+    }
+    let se = p.sexprs.get(expr_id) orelse return false;
+    if se.kind == SExprKind::Var {
+        return se.name_id == target_nm;
+    }
+    if se.kind == SExprKind::App or se.kind == SExprKind::Lam or se.kind == SExprKind::Pi {
+        return sexpr_uses_name(p, se.a, target_nm, depth + 1)
+            or sexpr_uses_name(p, se.b, target_nm, depth + 1);
+    }
+    if se.kind == SExprKind::Let or se.kind == SExprKind::If {
+        return sexpr_uses_name(p, se.a, target_nm, depth + 1)
+            or sexpr_uses_name(p, se.b, target_nm, depth + 1)
+            or sexpr_uses_name(p, se.c, target_nm, depth + 1);
+    }
+    if se.kind == SExprKind::RecordLit {
+        var i: i64 = 0;
+        while i < se.b {
+            if sexpr_uses_name(p, p.rec_field_exprs.get(se.a + i) orelse -1, target_nm, depth + 1) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if se.kind == SExprKind::RecordUpdate {
+        if sexpr_uses_name(p, se.c, target_nm, depth + 1) {
+            return true;
+        }
+        var i: i64 = 0;
+        while i < se.b {
+            if sexpr_uses_name(p, p.rec_field_exprs.get(se.a + i) orelse -1, target_nm, depth + 1) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if se.kind == SExprKind::ListLit or se.kind == SExprKind::AnonCtor {
+        var i: i64 = 0;
+        while i < se.b {
+            if sexpr_uses_name(p, p.list_elems.get(se.a + i) orelse -1, target_nm, depth + 1) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if se.kind == SExprKind::LetPat {
+        return sexpr_uses_name(p, se.a, target_nm, depth + 1)
+            or sexpr_uses_name(p, se.b, target_nm, depth + 1);
+    }
+    if se.kind == SExprKind::Match {
+        if sexpr_uses_name(p, se.a, target_nm, depth + 1) {
+            return true;
+        }
+        var i: i64 = 0;
+        while i < se.c {
+            if p.match_arms.get(se.b + i) |arm| {
+                if sexpr_uses_name(p, arm.rhs_expr, target_nm, depth + 1) {
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    if se.kind == SExprKind::MultiMatch {
+        var si: i64 = 0;
+        while si < se.val {
+            if sexpr_uses_name(p, p.match_scruts.get(se.a + si) orelse -1, target_nm, depth + 1) {
+                return true;
+            }
+            si = si + 1;
+        }
+        var i: i64 = 0;
+        while i < se.c {
+            if p.multi_arms.get(se.b + i) |arm| {
+                if sexpr_uses_name(p, arm.rhs_expr, target_nm, depth + 1) {
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn find_param_name_idx(param_nms: array::Array<i64>, nm: i64) -> i64 {
+    var i: i64 = 0;
+    while param_nms.get(i) |pnm| {
+        if pnm == nm {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn lift_wrapped_rec_match(
+    var r: mem::Region,
+    var p: Parser,
+    body_expr: i64,
+    param_nms: array::Array<i64>,
+    def_name: i64,
+) -> i64 {
+    let bse = p.sexprs.get(body_expr) orelse return body_expr;
+    if !sexpr_uses_name(p, body_expr, def_name, 0) {
+        return body_expr;
+    }
+    if bse.kind == SExprKind::If {
+        if p.sexprs.get(bse.c) |cse| {
+            if cse.kind == SExprKind::Match {
+                if p.sexprs.get(cse.a) |sse| {
+                    if sse.kind == SExprKind::Var and find_param_name_idx(param_nms, sse.name_id) >= 0 {
+                        if !sexpr_uses_name(p, bse.a, sse.name_id, 0) and !sexpr_uses_name(p, bse.b, sse.name_id, 0) {
+                            let new_arm_start = p.match_arms.len();
+                            var ai: i64 = 0;
+                            while ai < cse.c {
+                                if p.match_arms.get(cse.b + ai) |arm| {
+                                    let wrapped_rhs = push_sexpr(var r, var p, SExpr {
+                                        kind: SExprKind::If,
+                                        val: 0,
+                                        a: bse.a,
+                                        b: bse.b,
+                                        c: arm.rhs_expr,
+                                        name_id: 0,
+                                        binfo: bi_explicit,
+                                        has_explicit_lvl: false,
+                                        is_explicit_head: false,
+                                    });
+                                    p.match_arms.push(var r, MatchArm {
+                                        ctor_name_id: arm.ctor_name_id,
+                                        is_wildcard: arm.is_wildcard,
+                                        pat_start: arm.pat_start,
+                                        pat_len: arm.pat_len,
+                                        rhs_expr: wrapped_rhs,
+                                    });
+                                }
+                                ai = ai + 1;
+                            }
+                            return push_sexpr(var r, var p, SExpr {
+                                kind: SExprKind::Match,
+                                val: 0,
+                                a: cse.a,
+                                b: new_arm_start,
+                                c: cse.c,
+                                name_id: 0,
+                                binfo: bi_explicit,
+                                has_explicit_lvl: false,
+                                is_explicit_head: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if p.sexprs.get(bse.b) |tse| {
+            if tse.kind == SExprKind::Match {
+                if p.sexprs.get(tse.a) |sse| {
+                    if sse.kind == SExprKind::Var and find_param_name_idx(param_nms, sse.name_id) >= 0 {
+                        if !sexpr_uses_name(p, bse.a, sse.name_id, 0) and !sexpr_uses_name(p, bse.c, sse.name_id, 0) {
+                            let new_arm_start = p.match_arms.len();
+                            var ai: i64 = 0;
+                            while ai < tse.c {
+                                if p.match_arms.get(tse.b + ai) |arm| {
+                                    let wrapped_rhs = push_sexpr(var r, var p, SExpr {
+                                        kind: SExprKind::If,
+                                        val: 0,
+                                        a: bse.a,
+                                        b: arm.rhs_expr,
+                                        c: bse.c,
+                                        name_id: 0,
+                                        binfo: bi_explicit,
+                                        has_explicit_lvl: false,
+                                        is_explicit_head: false,
+                                    });
+                                    p.match_arms.push(var r, MatchArm {
+                                        ctor_name_id: arm.ctor_name_id,
+                                        is_wildcard: arm.is_wildcard,
+                                        pat_start: arm.pat_start,
+                                        pat_len: arm.pat_len,
+                                        rhs_expr: wrapped_rhs,
+                                    });
+                                }
+                                ai = ai + 1;
+                            }
+                            return push_sexpr(var r, var p, SExpr {
+                                kind: SExprKind::Match,
+                                val: 0,
+                                a: tse.a,
+                                b: new_arm_start,
+                                c: tse.c,
+                                name_id: 0,
+                                binfo: bi_explicit,
+                                has_explicit_lvl: false,
+                                is_explicit_head: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if bse.kind == SExprKind::Let {
+        if p.sexprs.get(bse.c) |cse| {
+            if cse.kind == SExprKind::Match {
+                if p.sexprs.get(cse.a) |sse| {
+                    if sse.kind == SExprKind::Var and sse.name_id != bse.name_id and find_param_name_idx(param_nms, sse.name_id) >= 0 {
+                        if !sexpr_uses_name(p, bse.a, sse.name_id, 0) and !sexpr_uses_name(p, bse.b, sse.name_id, 0) {
+                            let new_arm_start = p.match_arms.len();
+                            var ai: i64 = 0;
+                            while ai < cse.c {
+                                if p.match_arms.get(cse.b + ai) |arm| {
+                                    let wrapped_rhs = push_sexpr(var r, var p, SExpr {
+                                        kind: SExprKind::Let,
+                                        val: 0,
+                                        a: bse.a,
+                                        b: bse.b,
+                                        c: arm.rhs_expr,
+                                        name_id: bse.name_id,
+                                        binfo: bi_explicit,
+                                        has_explicit_lvl: false,
+                                        is_explicit_head: false,
+                                    });
+                                    p.match_arms.push(var r, MatchArm {
+                                        ctor_name_id: arm.ctor_name_id,
+                                        is_wildcard: arm.is_wildcard,
+                                        pat_start: arm.pat_start,
+                                        pat_len: arm.pat_len,
+                                        rhs_expr: wrapped_rhs,
+                                    });
+                                }
+                                ai = ai + 1;
+                            }
+                            return push_sexpr(var r, var p, SExpr {
+                                kind: SExprKind::Match,
+                                val: 0,
+                                a: cse.a,
+                                b: new_arm_start,
+                                c: cse.c,
+                                name_id: 0,
+                                binfo: bi_explicit,
+                                has_explicit_lvl: false,
+                                is_explicit_head: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return body_expr;
+}
+
 fn push_cic_result(
     var r: mem::Region,
     var results: array::Array<CicResult>,
@@ -15903,6 +18699,9 @@ fn check_cic_into_env(
         pat_items: array::new<PatItem>(var r),
         multi_arms: array::new<MultiMatchArm>(var r),
         gen_names: array::new<i64>(var r),
+        at_hyps: array::new<i64>(var r),
+        rpats: array::new<RPat>(var r),
+        rpat_children: array::new<i64>(var r),
         simp_exprs: array::new<i64>(var r),
         simp_revs: array::new<bool>(var r),
         tacs: array::new<TacNode>(var r),
@@ -15984,7 +18783,7 @@ fn check_cic_into_env(
             if ok_p {
                 let saved_decls = env.decls.len();
                 let temp_ind_idx = env.inductives.len();
-                env.decls.push(var r, Decl {
+                push_decl(var r, var env, Decl {
                     kind: DeclKind::Inductive,
                     name_id: td.name_id,
                     ty_id: ind_ty_id,
@@ -16019,9 +18818,7 @@ fn check_cic_into_env(
                     }
                     ci = ci + 1;
                 }
-                while env.decls.len() > saved_decls {
-                    let _ = env.decls.pop();
-                }
+                rollback_decls(var env, saved_decls);
             }
 
             if ok_p and (env.err.len() > 0 or is_kernel_exhausted(env)) {
@@ -16172,7 +18969,7 @@ fn check_cic_into_env(
                     env.struct_param_bis.push(var r, pbi);
                     pbi_i = pbi_i + 1;
                 }
-                env.structs.push(var r, StructInfo {
+                push_struct(var r, var env, StructInfo {
                     name_id: td.name_id,
                     ind_idx: struct_ind_idx,
                     ctor_name_id: mk_nm,
@@ -16497,7 +19294,8 @@ fn check_cic_into_env(
                     var raw_val: i64 = -1;
                     if td.kind == TopDeclKind::Def {
                         var es = new_elab_state(var r);
-                        if parser.sexprs.get(td.body_expr) |bse| {
+                        let eff_body_expr = lift_wrapped_rec_match(var r, var parser, td.body_expr, param_nms, td.name_id);
+                        if parser.sexprs.get(eff_body_expr) |bse| {
                             var scrut_se_id: i64 = -1;
                             if bse.kind == SExprKind::Match {
                                 scrut_se_id = bse.a;
@@ -16525,7 +19323,7 @@ fn check_cic_into_env(
                                                     rpi = rpi + 1;
                                                 }
                                                 collect_varying_rec_params(
-                                                    var r, parser, td.name_id, param_nms, param_bis, si, td.body_expr, var is_var, 0,
+                                                    var r, parser, td.name_id, param_nms, param_bis, si, eff_body_expr, var is_var, 0,
                                                 );
                                                 let scrut_ty_t = param_tys.get(si) orelse -1;
                                                 var changed = true;
@@ -16569,7 +19367,7 @@ fn check_cic_into_env(
                                 }
                             }
                         }
-                        let raw_v0 = elaborate_with_es(var r, parser, var env, var es, var ctx, td.body_expr, raw_ty);
+                        let raw_v0 = elaborate_with_es(var r, parser, var env, var es, var ctx, eff_body_expr, raw_ty);
                         if raw_v0 >= 0 {
                             raw_val = finalize_elab_term(var r, var env, var es, raw_v0);
                         }
@@ -17611,6 +20409,9 @@ pub fn eval_cic_source(
         pat_items: array::new<PatItem>(var r),
         multi_arms: array::new<MultiMatchArm>(var r),
         gen_names: array::new<i64>(var r),
+        at_hyps: array::new<i64>(var r),
+        rpats: array::new<RPat>(var r),
+        rpat_children: array::new<i64>(var r),
         simp_exprs: array::new<i64>(var r),
         simp_revs: array::new<bool>(var r),
         tacs: array::new<TacNode>(var r),

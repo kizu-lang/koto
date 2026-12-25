@@ -253,3 +253,698 @@ theorem wf_induction
     Acc.rec A R (fun (z : A) (h : Acc A R z) => P z)
         (fun (z : A) (f : (y : A) -> R y z -> Acc A R y) (ih : (y : A) -> R y z -> P y) => step z ih)
         x hacc
+
+inductive Except (E A : Type) : Type {
+    error : E -> Except E A,
+    ok : A -> Except E A
+}
+
+theorem option_some_inj {A : Type} {x y : A} (h : Eq (Option.some A x) (Option.some A y)) : Eq x y {
+    exact eq_cong (fun (o : Option A) => match o { | none => x, | some v => v }) h
+}
+
+theorem except_ok_inj {E A : Type} {x y : A} (h : Eq (Except.ok E A x) (Except.ok E A y)) : Eq x y {
+    exact eq_cong (fun (r : Except E A) => match r { | error _ => x, | ok v => v }) h
+}
+
+theorem except_error_inj {E A : Type} {e1 e2 : E} (h : Eq (Except.error E A e1) (Except.error E A e2)) : Eq e1 e2 {
+    exact eq_cong (fun (r : Except E A) => match r { | error e => e, | ok _ => e1 }) h
+}
+
+theorem prod_mk_inj_fst {A B : Type} {a1 a2 : A} {b1 b2 : B}
+    (h : Eq (Prod.mk A B a1 b1) (Prod.mk A B a2 b2)) : Eq a1 a2
+{
+    exact eq_cong (@fst A B) h
+}
+
+theorem prod_mk_inj_snd {A B : Type} {a1 a2 : A} {b1 b2 : B}
+    (h : Eq (Prod.mk A B a1 b1) (Prod.mk A B a2 b2)) : Eq b1 b2
+{
+    exact eq_cong (@snd A B) h
+}
+
+theorem prod_mk_inj {A B : Type} {a1 a2 : A} {b1 b2 : B}
+    (h : Eq (Prod.mk A B a1 b1) (Prod.mk A B a2 b2)) : And (Eq a1 a2) (Eq b1 b2)
+{
+    exact ⟨prod_mk_inj_fst h, prod_mk_inj_snd h⟩
+}
+
+theorem prod_ext {A B : Type} {p q : Prod A B}
+    (h1 : Eq (fst p) (fst q)) (h2 : Eq (snd p) (snd q)) : Eq p q
+{
+    cases p;
+    intros a1 b1;
+    cases q;
+    intros a2 b2;
+    intros ha hb;
+    exact prod_eq ha hb
+}
+
+theorem list_cons_inj_head {A : Type} {x y : A} {xs ys : List A}
+    (h : Eq (List.cons A x xs) (List.cons A y ys)) : Eq x y
+{
+    exact eq_cong (fun (l : List A) => match l { | nil => x, | cons v _ => v }) h
+}
+
+def list_tail {A : Type} (xs : List A) : List A :=
+    match xs {
+        | nil => List.nil A,
+        | cons _ tl => tl
+    }
+
+theorem list_cons_inj_tail {A : Type} {x y : A} {xs ys : List A}
+    (h : Eq (List.cons A x xs) (List.cons A y ys)) : Eq xs ys
+{
+    exact eq_cong (@list_tail A) h
+}
+
+def list_is_empty {A : Type} (xs : List A) : Bool :=
+    match xs {
+        | nil => Bool.true,
+        | cons _ _ => Bool.false
+    }
+
+def list_all {A : Type} (p : A -> Bool) (xs : List A) : Bool :=
+    match xs {
+        | nil => Bool.true,
+        | cons x tl => and_bool (p x) (list_all p tl)
+    }
+
+def list_any {A : Type} (p : A -> Bool) (xs : List A) : Bool :=
+    match xs {
+        | nil => Bool.false,
+        | cons x tl => or_bool (p x) (list_any p tl)
+    }
+
+def list_zip {A B : Type} (xs : List A) (ys : List B) : List (Prod A B) :=
+    match xs {
+        | nil => List.nil (Prod A B),
+        | cons x xtl => match ys {
+            | nil => List.nil (Prod A B),
+            | cons y ytl => List.cons (Prod A B) (Prod.mk A B x y) (list_zip xtl ytl)
+        }
+    }
+
+def list_range_aux (start n : Nat) : List Nat :=
+    match n {
+        | zero => List.nil Nat,
+        | succ k => List.cons Nat start (list_range_aux (Nat.succ start) k)
+    }
+
+def list_range (n : Nat) : List Nat := list_range_aux Nat.zero n
+
+def list_get_opt {A : Type} (xs : List A) (i : Nat) : Option A :=
+    match xs {
+        | nil => Option.none A,
+        | cons x tl => match i {
+            | zero => Option.some A x,
+            | succ n => list_get_opt tl n
+        }
+    }
+
+def list_find {A : Type} (p : A -> Bool) (xs : List A) : Option A :=
+    match xs {
+        | nil => Option.none A,
+        | cons x tl => if p x then Option.some A x else list_find p tl
+    }
+
+def list_reverse_aux {A : Type} (xs acc : List A) : List A :=
+    match xs {
+        | nil => acc,
+        | cons x tl => list_reverse_aux tl (List.cons A x acc)
+    }
+
+def list_reverse {A : Type} (xs : List A) : List A := list_reverse_aux xs (List.nil A)
+
+def list_foldl {A B : Type} (f : B -> A -> B) (init : B) (xs : List A) : B :=
+    match xs {
+        | nil => init,
+        | cons x tl => list_foldl f (f init x) tl
+    }
+
+def list_foldr {A B : Type} (f : A -> B -> B) (init : B) (xs : List A) : B :=
+    match xs {
+        | nil => init,
+        | cons x tl => f x (list_foldr f init tl)
+    }
+
+def list_drop {A : Type} (n : Nat) (xs : List A) : List A :=
+    match n {
+        | zero => xs,
+        | succ k => match xs {
+            | nil => List.nil A,
+            | cons _ tl => list_drop k tl
+        }
+    }
+
+def list_take {A : Type} (n : Nat) (xs : List A) : List A :=
+    match n {
+        | zero => List.nil A,
+        | succ k => match xs {
+            | nil => List.nil A,
+            | cons x tl => List.cons A x (list_take k tl)
+        }
+    }
+
+def list_mem_bool {A : Type} [d : DecidableEq A] (x : A) (xs : List A) : Bool :=
+    match xs {
+        | nil => Bool.false,
+        | cons y tl => match @DecidableEq.decEq A d x y {
+            | isTrue _ => Bool.true,
+            | isFalse _ => list_mem_bool x tl
+        }
+    }
+
+theorem list_mem_nil {A : Type} (x : A) : Not (ListMem x (List.nil A)) {
+    intro h;
+    exact h
+}
+
+theorem list_mem_cons_iff {A : Type} (x y : A) (xs : List A)
+    : Iff (ListMem x (List.cons A y xs)) (Or (Eq x y) (ListMem x xs))
+{
+    exact iff_refl (Or (Eq x y) (ListMem x xs))
+}
+
+theorem list_mem_append_left {A : Type} (x : A) (xs ys : List A) (h : ListMem x xs)
+    : ListMem x (list_append xs ys)
+{
+    induction xs;
+    { intro h0; exact ex_falso h0 }
+    { intros a tl ih h0;
+      rcases h0 with heq | htl;
+      { left; exact heq }
+      { right; exact ih htl } }
+}
+
+theorem list_mem_append_right {A : Type} (x : A) (xs ys : List A) (h : ListMem x ys)
+    : ListMem x (list_append xs ys)
+{
+    induction xs;
+    { exact h }
+    { intros a tl ih; right; exact ih }
+}
+
+theorem list_mem_append_elim {A : Type} (x : A) (xs ys : List A) (h : ListMem x (list_append xs ys))
+    : Or (ListMem x xs) (ListMem x ys)
+{
+    induction xs;
+    { intro h0; right; exact h0 }
+    { intros a tl ih h0;
+      rcases h0 with heq | htl;
+      { left; left; exact heq }
+      { rcases ih htl with h1 | h2;
+        { left; right; exact h1 }
+        { right; exact h2 } } }
+}
+
+theorem list_mem_append_iff {A : Type} (x : A) (xs ys : List A)
+    : Iff (ListMem x (list_append xs ys)) (Or (ListMem x xs) (ListMem x ys))
+{
+    split;
+    { intro h; exact list_mem_append_elim x xs ys h }
+    { intro h;
+      rcases h with h1 | h2;
+      { exact list_mem_append_left x xs ys h1 }
+      { exact list_mem_append_right x xs ys h2 } }
+}
+
+theorem list_mem_map_intro {A B : Type} (f : A -> B) (x : A) (xs : List A) (h : ListMem x xs)
+    : ListMem (f x) (list_map f xs)
+{
+    induction xs;
+    { intro h0; exact ex_falso h0 }
+    { intros a tl ih h0;
+      rcases h0 with heq | htl;
+      { left; rw [heq]; rfl }
+      { right; exact ih htl } }
+}
+
+theorem list_mem_map_elim {A B : Type} (f : A -> B) (y : B) (xs : List A) (h : ListMem y (list_map f xs))
+    : Exists (fun (x : A) => And (ListMem x xs) (Eq (f x) y))
+{
+    induction xs;
+    { intro h0; exact ex_falso h0 }
+    { intros a tl ih h0;
+      rcases h0 with heq | htl;
+      { exists a; exact ⟨Or.inl (Eq a a) (ListMem a tl) (Eq.refl a), eq_symm heq⟩ }
+      { rcases ih htl with ⟨w, hw, hfw⟩;
+        exists w;
+        exact ⟨Or.inr (Eq w a) (ListMem w tl) hw, hfw⟩ } }
+}
+
+theorem list_mem_map_iff {A B : Type} (f : A -> B) (y : B) (xs : List A)
+    : Iff (ListMem y (list_map f xs)) (Exists (fun (x : A) => And (ListMem x xs) (Eq (f x) y)))
+{
+    split;
+    { intro h; exact list_mem_map_elim f y xs h }
+    { intro h;
+      rcases h with ⟨x, hx, hfx⟩;
+      rw [<- hfx];
+      exact list_mem_map_intro f x xs hx }
+}
+
+theorem list_mem_filter_intro {A : Type} (p : A -> Bool) (x : A) (xs : List A)
+    (hm : ListMem x xs) (hp : Eq (p x) Bool.true) : ListMem x (list_filter p xs)
+{
+    induction xs;
+    { intro h0; exact ex_falso h0 }
+    { intros a tl ih h0;
+      unfold list_filter;
+      by_cases hpa : p a;
+      { rw [hpa];
+        rcases h0 with heq | htl;
+        { left; exact heq }
+        { right; exact ih htl } }
+      { rw [hpa];
+        rcases h0 with heq | htl;
+        { rw [heq] at hp; rw [hp] at hpa; simp at hpa }
+        { exact ih htl } } }
+}
+
+theorem list_mem_filter_elim {A : Type} (p : A -> Bool) (x : A) (xs : List A)
+    (h : ListMem x (list_filter p xs)) : And (ListMem x xs) (Eq (p x) Bool.true)
+{
+    induction xs;
+    { intro h0; exact ex_falso h0 }
+    { intros a tl ih h0;
+      unfold list_filter at h0;
+      by_cases hpa : p a;
+      { rw [hpa] at h0;
+        rcases h0 with heq | htl;
+        { rw [heq]; exact ⟨Or.inl (Eq a a) (ListMem a tl) (Eq.refl a), hpa⟩ }
+        { rcases ih htl with ⟨h1, h2⟩;
+          exact ⟨Or.inr (Eq x a) (ListMem x tl) h1, h2⟩ } }
+      { rw [hpa] at h0;
+        rcases ih h0 with ⟨h1, h2⟩;
+        exact ⟨Or.inr (Eq x a) (ListMem x tl) h1, h2⟩ } }
+}
+
+theorem list_mem_filter_iff {A : Type} (p : A -> Bool) (x : A) (xs : List A)
+    : Iff (ListMem x (list_filter p xs)) (And (ListMem x xs) (Eq (p x) Bool.true))
+{
+    split;
+    { intro h; exact list_mem_filter_elim p x xs h }
+    { intro h; rcases h with ⟨hm, hp⟩; exact list_mem_filter_intro p x xs hm hp }
+}
+
+theorem list_mem_range_aux_iff (k start n : Nat)
+    : Iff (ListMem k (list_range_aux start n)) (And (NatLe start k) (NatLt k (add start n)))
+{
+    induction n generalizing start;
+    { intro s;
+      split;
+      { intro h; exact ex_falso h }
+      { intro h;
+        rcases h with ⟨h1, h2⟩;
+        rw [add_zero_right s] at h2;
+        exact ex_falso (nat_le_not_lt s k h1 h2) } }
+    { intros m ih s;
+      split;
+      { intro h;
+        rcases h with heq | htl;
+        { rw [heq];
+          split;
+          { exact nat_leb_refl s }
+          { unfold NatLt;
+            rw [add_succ_right s m];
+            exact nat_le_add_right s m } }
+        { rcases iff_mp (ih (Nat.succ s)) htl with ⟨h1, h2⟩;
+          split;
+          { exact nat_leb_trans s (Nat.succ s) k (nat_le_succ_self s) h1 }
+          { rw [add_succ_right s m];
+            exact h2 } } }
+      { intro h;
+        rcases h with ⟨h1, h2⟩;
+        by_cases heq : nat_beq k s;
+        { left; exact nat_beq_eq heq }
+        { right;
+          apply iff_mpr (ih (Nat.succ s));
+          split;
+          { have hne : Not (Eq k s) := nat_beq_false_ne heq;
+            by_cases hle2 : nat_leb (Nat.succ s) k;
+            { exact hle2 }
+            { have hlt2 : NatLt k (Nat.succ s) := nat_leb_false_to_lt (Nat.succ s) k hle2;
+              exact ex_falso (hne (nat_leb_antisymm k s hlt2 h1)) } }
+          { rw [add_succ_right s m] at h2;
+            exact h2 } } } }
+}
+
+theorem list_mem_range_iff (k n : Nat) : Iff (ListMem k (list_range n)) (NatLt k n) {
+    unfold list_range;
+    split;
+    { intro h;
+      rcases iff_mp (list_mem_range_aux_iff k Nat.zero n) h with ⟨_, hlt⟩;
+      exact hlt }
+    { intro hlt;
+      exact iff_mpr (list_mem_range_aux_iff k Nat.zero n) ⟨nat_leb_zero k, hlt⟩ }
+}
+
+theorem list_all_eq_true_iff {A : Type} (p : A -> Bool) (xs : List A)
+    : Iff (Eq (list_all p xs) Bool.true) ((x : A) -> ListMem x xs -> Eq (p x) Bool.true)
+{
+    induction xs;
+    { split;
+      { intros _ x hx; exact ex_falso hx }
+      { intro _; rfl } }
+    { intros a tl ih;
+      split;
+      { intros h x hx;
+        rcases iff_mp (bool_and_true_iff (p a) (list_all p tl)) h with ⟨ha, htl⟩;
+        rcases hx with heq | hm;
+        { rw [heq]; exact ha }
+        { exact iff_mp ih htl x hm } }
+      { intro h;
+        apply iff_mpr (bool_and_true_iff (p a) (list_all p tl));
+        split;
+        { exact h a (list_mem_cons_self a tl) }
+        { apply iff_mpr ih;
+          intros x hx;
+          exact h x (list_mem_cons_of_mem x a tl hx) } } }
+}
+
+theorem list_any_eq_true_iff {A : Type} (p : A -> Bool) (xs : List A)
+    : Iff (Eq (list_any p xs) Bool.true) (Exists (fun (x : A) => And (ListMem x xs) (Eq (p x) Bool.true)))
+{
+    induction xs;
+    { split;
+      { intro h; simp at h }
+      { intro h; rcases h with ⟨x, hx, _⟩; exact ex_falso hx } }
+    { intros a tl ih;
+      split;
+      { intro h;
+        rcases iff_mp (bool_or_true_iff (p a) (list_any p tl)) h with ha | htl;
+        { exists a; exact ⟨list_mem_cons_self a tl, ha⟩ }
+        { rcases iff_mp ih htl with ⟨w, hw, hpw⟩;
+          exists w;
+          exact ⟨list_mem_cons_of_mem w a tl hw, hpw⟩ } }
+      { intro h;
+        rcases h with ⟨w, hw, hpw⟩;
+        apply iff_mpr (bool_or_true_iff (p a) (list_any p tl));
+        rcases hw with heq | htl;
+        { left; rw [<- heq]; exact hpw }
+        { right; apply iff_mpr ih; exists w; exact ⟨htl, hpw⟩ } } }
+}
+
+theorem list_any_eq_false_iff {A : Type} (p : A -> Bool) (xs : List A)
+    : Iff (Eq (list_any p xs) Bool.false) ((x : A) -> ListMem x xs -> Eq (p x) Bool.false)
+{
+    induction xs;
+    { split;
+      { intros _ x hx; exact ex_falso hx }
+      { intro _; rfl } }
+    { intros a tl ih;
+      split;
+      { intros h x hx;
+        rcases iff_mp (bool_or_false_iff (p a) (list_any p tl)) h with ⟨ha, htl⟩;
+        rcases hx with heq | hm;
+        { rw [heq]; exact ha }
+        { exact iff_mp ih htl x hm } }
+      { intro h;
+        apply iff_mpr (bool_or_false_iff (p a) (list_any p tl));
+        split;
+        { exact h a (list_mem_cons_self a tl) }
+        { apply iff_mpr ih;
+          intros x hx;
+          exact h x (list_mem_cons_of_mem x a tl hx) } } }
+}
+
+theorem list_mem_of_get_opt {A : Type} (xs : List A) (i : Nat) (x : A)
+    (h : Eq (list_get_opt xs i) (Option.some A x)) : ListMem x xs
+{
+    induction xs generalizing i;
+    { intros i' h0; simp at h0 }
+    { intros a tl ih i';
+      cases i';
+      { intro h0;
+        left;
+        exact eq_symm (option_some_inj h0) }
+      { intros n h0;
+        right;
+        exact ih n h0 } }
+}
+
+theorem list_get_opt_lt_length {A : Type} (xs : List A) (i : Nat) (x : A)
+    (h : Eq (list_get_opt xs i) (Option.some A x)) : NatLt i (list_length xs)
+{
+    induction xs generalizing i;
+    { intros i' h0; simp at h0 }
+    { intros a tl ih i';
+      cases i';
+      { intro _; rfl }
+      { intros n h0; exact ih n h0 } }
+}
+
+theorem list_get_opt_set_same {A : Type} (xs : List A) (i : Nat) (v : A)
+    (hlt : NatLt i (list_length xs)) : Eq (list_get_opt (list_set xs i v) i) (Option.some A v)
+{
+    induction xs generalizing i;
+    { intros i' h0; simp at h0 }
+    { intros a tl ih i';
+      cases i';
+      { intro _; rfl }
+      { intros n h0; exact ih n h0 } }
+}
+
+theorem list_get_opt_set_ne {A : Type} (xs : List A) (i j : Nat) (v : A)
+    (hne : Not (Eq i j)) : Eq (list_get_opt (list_set xs i v) j) (list_get_opt xs j)
+{
+    induction xs generalizing i j;
+    { intros i' j' _; rfl }
+    { intros a tl ih i' j';
+      cases i';
+      { cases j';
+        { intro h0; exact ex_falso (h0 (Eq.refl Nat.zero)) }
+        { intros m _; rfl } }
+      { intro n;
+        cases j';
+        { intro _; rfl }
+        { intros m h0;
+          exact ih n m (fun (heq : Eq n m) => h0 (eq_cong Nat.succ heq)) } } }
+}
+
+theorem list_get_opt_none_of_ge {A : Type} (xs : List A) (i : Nat)
+    (hge : NatLe (list_length xs) i) : Eq (list_get_opt xs i) (Option.none A)
+{
+    induction xs generalizing i;
+    { intros i' _; rfl }
+    { intros a tl ih i';
+      cases i';
+      { intro h0; simp at h0 }
+      { intros n h0; exact ih n h0 } }
+}
+
+theorem list_get_opt_replicate {A : Type} (n i : Nat) (v : A)
+    (hlt : NatLt i n) : Eq (list_get_opt (list_replicate n v) i) (Option.some A v)
+{
+    induction n generalizing i;
+    { intros i' h0; simp at h0 }
+    { intros k ih i';
+      cases i';
+      { intro _; rfl }
+      { intros m h0; exact ih m h0 } }
+}
+
+theorem list_length_map {A B : Type} (f : A -> B) (xs : List A)
+    : Eq (list_length (list_map f xs)) (list_length xs)
+{
+    induction xs;
+    { rfl }
+    { intros a tl ih; rw [ih]; rfl }
+}
+
+theorem list_get_opt_map {A B : Type} (f : A -> B) (xs : List A) (i : Nat)
+    : Eq (list_get_opt (list_map f xs) i)
+         (match list_get_opt xs i { | none => Option.none B, | some x => Option.some B (f x) })
+{
+    induction xs generalizing i;
+    { intro i'; rfl }
+    { intros a tl ih i';
+      cases i';
+      { rfl }
+      { intro n; exact ih n } }
+}
+
+theorem list_of_mem_zip {A B : Type} (xs : List A) (ys : List B) (a : A) (b : B)
+    (h : ListMem (Prod.mk A B a b) (list_zip xs ys)) : And (ListMem a xs) (ListMem b ys)
+{
+    induction xs generalizing ys;
+    { intros ys' h0; exact ex_falso h0 }
+    { intros x xtl ih ys';
+      cases ys';
+      { intro h0; exact ex_falso h0 }
+      { intros y ytl h0;
+        rcases h0 with heq | htl;
+        { rcases prod_mk_inj heq with ⟨ha, hb⟩;
+          exact ⟨Or.inl (Eq a x) (ListMem a xtl) ha, Or.inl (Eq b y) (ListMem b ytl) hb⟩ }
+        { rcases ih ytl htl with ⟨h1, h2⟩;
+          exact ⟨Or.inr (Eq a x) (ListMem a xtl) h1, Or.inr (Eq b y) (ListMem b ytl) h2⟩ } } }
+}
+
+theorem list_mem_reverse_aux_iff {A : Type} (x : A) (xs acc : List A)
+    : Iff (ListMem x (list_reverse_aux xs acc)) (Or (ListMem x xs) (ListMem x acc))
+{
+    induction xs generalizing acc;
+    { intro acc';
+      split;
+      { intro h; right; exact h }
+      { intro h; rcases h with h0 | h1; { exact ex_falso h0 } { exact h1 } } }
+    { intros a tl ih acc';
+      split;
+      { intro h;
+        rcases iff_mp (ih (List.cons A a acc')) h with htl | hacc;
+        { left; right; exact htl }
+        { rcases hacc with heq | hrest;
+          { left; left; exact heq }
+          { right; exact hrest } } }
+      { intro h;
+        apply iff_mpr (ih (List.cons A a acc'));
+        rcases h with hxs | hacc;
+        { rcases hxs with heq | htl;
+          { right; left; exact heq }
+          { left; exact htl } }
+        { right; right; exact hacc } } }
+}
+
+theorem list_mem_reverse_iff {A : Type} (x : A) (xs : List A)
+    : Iff (ListMem x (list_reverse xs)) (ListMem x xs)
+{
+    unfold list_reverse;
+    split;
+    { intro h;
+      rcases iff_mp (list_mem_reverse_aux_iff x xs (List.nil A)) h with h1 | h2;
+      { exact h1 }
+      { exact ex_falso h2 } }
+    { intro h;
+      exact iff_mpr (list_mem_reverse_aux_iff x xs (List.nil A)) (Or.inl (ListMem x xs) (ListMem x (List.nil A)) h) }
+}
+
+theorem list_mem_find_some {A : Type} (p : A -> Bool) (xs : List A) (x : A)
+    (h : Eq (list_find p xs) (Option.some A x)) : And (ListMem x xs) (Eq (p x) Bool.true)
+{
+    induction xs;
+    { intro h0; simp at h0 }
+    { intros a tl ih h0;
+      unfold list_find at h0;
+      by_cases hpa : p a;
+      { rw [hpa] at h0;
+        have heq : Eq a x := option_some_inj h0;
+        rw [<- heq];
+        exact ⟨list_mem_cons_self a tl, hpa⟩ }
+      { rw [hpa] at h0;
+        rcases ih h0 with ⟨h1, h2⟩;
+        exact ⟨list_mem_cons_of_mem x a tl h1, h2⟩ } }
+}
+
+theorem list_find_none_iff {A : Type} (p : A -> Bool) (xs : List A)
+    : Iff (Eq (list_find p xs) (Option.none A)) ((x : A) -> ListMem x xs -> Eq (p x) Bool.false)
+{
+    induction xs;
+    { split;
+      { intros _ x hx; exact ex_falso hx }
+      { intro _; rfl } }
+    { intros a tl ih;
+      split;
+      { intros h x hx;
+        unfold list_find at h;
+        by_cases hpa : p a;
+        { rw [hpa] at h; simp at h }
+        { rw [hpa] at h;
+          rcases hx with heq | htl;
+          { rw [heq]; exact hpa }
+          { exact iff_mp ih h x htl } } }
+      { intro h;
+        unfold list_find;
+        rw [h a (list_mem_cons_self a tl)];
+        apply iff_mpr ih;
+        intros x hx;
+        exact h x (list_mem_cons_of_mem x a tl hx) } }
+}
+
+def dec_eq_prod_fn {A B : Type} [da : DecidableEq A] [db : DecidableEq B] (p q : Prod A B) : Dec (Eq p q) :=
+    Prod.rec@1 A B (fun (x : Prod A B) => (y : Prod A B) -> Dec (Eq x y))
+        (fun (a1 : A) (b1 : B) (y : Prod A B) =>
+            Prod.rec@1 A B (fun (z : Prod A B) => Dec (Eq (Prod.mk A B a1 b1) z))
+                (fun (a2 : A) (b2 : B) =>
+                    match @DecidableEq.decEq A da a1 a2 {
+                        | isFalse hna => Dec.isFalse (Eq (Prod.mk A B a1 b1) (Prod.mk A B a2 b2))
+                            (fun (h : Eq (Prod.mk A B a1 b1) (Prod.mk A B a2 b2)) => hna (prod_mk_inj_fst h)),
+                        | isTrue ha =>
+                            match @DecidableEq.decEq B db b1 b2 {
+                                | isFalse hnb => Dec.isFalse (Eq (Prod.mk A B a1 b1) (Prod.mk A B a2 b2))
+                                    (fun (h : Eq (Prod.mk A B a1 b1) (Prod.mk A B a2 b2)) => hnb (prod_mk_inj_snd h)),
+                                | isTrue hb => Dec.isTrue (Eq (Prod.mk A B a1 b1) (Prod.mk A B a2 b2)) (prod_eq ha hb)
+                            }
+                    })
+                y)
+        p q
+
+instance dec_eq_prod {A B : Type} [da : DecidableEq A] [db : DecidableEq B] : DecidableEq (Prod A B) := DecidableEq {
+    decEq := @dec_eq_prod_fn A B da db
+}
+
+def option_none_ne_some {A : Type} (x : A) (h : Eq (Option.none A) (Option.some A x)) : False :=
+    Eq.rec@0 (Option A) (Option.none A)
+        (fun (o : Option A) (_ : Eq (Option.none A) o) => match o { | none => True, | some _ => False })
+        True.intro (Option.some A x) h
+
+def dec_eq_option_fn {A : Type} [da : DecidableEq A] (o1 o2 : Option A) : Dec (Eq o1 o2) :=
+    Option.rec@1 A (fun (x : Option A) => (y : Option A) -> Dec (Eq x y))
+        (fun (y : Option A) =>
+            Option.rec@1 A (fun (z : Option A) => Dec (Eq (Option.none A) z))
+                (Dec.isTrue (Eq (Option.none A) (Option.none A)) (Eq.refl (Option.none A)))
+                (fun (v : A) => Dec.isFalse (Eq (Option.none A) (Option.some A v)) (option_none_ne_some v))
+                y)
+        (fun (x : A) (y : Option A) =>
+            Option.rec@1 A (fun (z : Option A) => Dec (Eq (Option.some A x) z))
+                (Dec.isFalse (Eq (Option.some A x) (Option.none A))
+                    (fun (h : Eq (Option.some A x) (Option.none A)) => option_none_ne_some x (eq_symm h)))
+                (fun (v : A) =>
+                    match @DecidableEq.decEq A da x v {
+                        | isFalse hne => Dec.isFalse (Eq (Option.some A x) (Option.some A v))
+                            (fun (h : Eq (Option.some A x) (Option.some A v)) => hne (option_some_inj h)),
+                        | isTrue heq => Dec.isTrue (Eq (Option.some A x) (Option.some A v))
+                            (eq_cong (Option.some A) heq)
+                    })
+                y)
+        o1 o2
+
+instance dec_eq_option {A : Type} [da : DecidableEq A] : DecidableEq (Option A) := DecidableEq {
+    decEq := @dec_eq_option_fn A da
+}
+
+def list_nil_ne_cons {A : Type} (x : A) (xs : List A) (h : Eq (List.nil A) (List.cons A x xs)) : False :=
+    Eq.rec@0 (List A) (List.nil A)
+        (fun (l : List A) (_ : Eq (List.nil A) l) => match l { | nil => True, | cons _ _ => False })
+        True.intro (List.cons A x xs) h
+
+def dec_eq_list_fn {A : Type} [da : DecidableEq A] (xs ys : List A) : Dec (Eq xs ys) :=
+    List.rec@1 A (fun (l1 : List A) => (l2 : List A) -> Dec (Eq l1 l2))
+        (fun (l2 : List A) =>
+            List.rec@1 A (fun (z : List A) => Dec (Eq (List.nil A) z))
+                (Dec.isTrue (Eq (List.nil A) (List.nil A)) (Eq.refl (List.nil A)))
+                (fun (y : A) (ytl : List A) (_ : Dec (Eq (List.nil A) ytl)) =>
+                    Dec.isFalse (Eq (List.nil A) (List.cons A y ytl)) (list_nil_ne_cons y ytl))
+                l2)
+        (fun (x : A) (xtl : List A) (ih : (l2 : List A) -> Dec (Eq xtl l2)) (l2 : List A) =>
+            List.rec@1 A (fun (z : List A) => Dec (Eq (List.cons A x xtl) z))
+                (Dec.isFalse (Eq (List.cons A x xtl) (List.nil A))
+                    (fun (h : Eq (List.cons A x xtl) (List.nil A)) => list_nil_ne_cons x xtl (eq_symm h)))
+                (fun (y : A) (ytl : List A) (_ : Dec (Eq (List.cons A x xtl) ytl)) =>
+                    match @DecidableEq.decEq A da x y {
+                        | isFalse hnx => Dec.isFalse (Eq (List.cons A x xtl) (List.cons A y ytl))
+                            (fun (h : Eq (List.cons A x xtl) (List.cons A y ytl)) => hnx (list_cons_inj_head h)),
+                        | isTrue hx =>
+                            match ih ytl {
+                                | isFalse hntl => Dec.isFalse (Eq (List.cons A x xtl) (List.cons A y ytl))
+                                    (fun (h : Eq (List.cons A x xtl) (List.cons A y ytl)) => hntl (list_cons_inj_tail h)),
+                                | isTrue htl => Dec.isTrue (Eq (List.cons A x xtl) (List.cons A y ytl))
+                                    (eq_trans (eq_cong (fun (v : A) => List.cons A v xtl) hx) (eq_cong (List.cons A y) htl))
+                            }
+                    })
+                l2)
+        xs ys
+
+instance dec_eq_list {A : Type} [da : DecidableEq A] : DecidableEq (List A) := DecidableEq {
+    decEq := @dec_eq_list_fn A da
+}

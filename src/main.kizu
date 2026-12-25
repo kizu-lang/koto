@@ -224,8 +224,8 @@ fn print_usage(handle: Io) -> io::Error!void {
     try io::write_stdout_line(handle, "  koto trace          <file.koto> [--init <name>] [--step <name>] [--mutant <name>] [--seed N|0xH] [--count N] [--steps N] [--itf] [-o <out.json>]");
     try io::write_stdout_line(handle, "  koto smt2           <file.koto> [-o <out.smt2>]");
     try io::write_stdout_line(handle, "  koto export-cert    <file.koto> [--jobs N] [-o <out.json>]");
-    try io::write_stdout_line(handle, "  koto import-machine [--check] [--module] <table.json|-> <out1.koto> [<out2.koto> ...]");
-    try io::write_stdout_line(handle, "  koto import-machine [--check] [--module] <name[,name2...]> <table.json|-> [-o <out.koto>]...");
+    try io::write_stdout_line(handle, "  koto import-machine [--format spec|cic] [--applied <a[,b...]>] [--check] [--module] <table.json|-> <out1.koto> [<out2.koto> ...]");
+    try io::write_stdout_line(handle, "  koto import-machine [--format spec|cic] [--applied <a[,b...]>] [--check] [--module] <name[,name2...]> <table.json|-> [-o <out.koto>]...");
     return;
 }
 
@@ -269,6 +269,8 @@ fn main() -> io::Error!process::ExitStatus {
         if mem::equal_bytes(cmd_bytes, "import-machine") {
             var check_mode = false;
             var module_only = false;
+            var cic_format = false;
+            var applied_names = array::new<string::String>(var r);
             var out_paths = array::new<string::String>(var r);
             var pos_args = array::new<string::String>(var r);
             var idx: i64 = 1;
@@ -278,6 +280,37 @@ fn main() -> io::Error!process::ExitStatus {
                     check_mode = true;
                 } else if mem::equal_bytes(ab, "--module") {
                     module_only = true;
+                } else if mem::equal_bytes(ab, "--format") {
+                    idx = idx + 1;
+                    if argv.at(idx) |fv| {
+                        let fb = fv.as_bytes();
+                        if mem::equal_bytes(fb, "cic") {
+                            cic_format = true;
+                        } else if mem::equal_bytes(fb, "spec") {
+                            cic_format = false;
+                        } else {
+                            try io::write_stderr(handle, "error: unknown --format value (expected spec or cic): ");
+                            try io::write_stderr_line(handle, fb);
+                            return process::ExitStatus::Specific(2);
+                        }
+                    } else {
+                        try io::write_stderr_line(handle, "error: missing argument for --format");
+                        return process::ExitStatus::Specific(2);
+                    }
+                } else if mem::equal_bytes(ab, "--applied") {
+                    idx = idx + 1;
+                    if argv.at(idx) |av| {
+                        let parts = split_comma_names(var r, av.as_bytes());
+                        var pi: i64 = 0;
+                        while parts.at(pi) |pt| {
+                            let cp = string::from_bytes(var r, pt.as_bytes());
+                            applied_names.push(var r, move cp);
+                            pi = pi + 1;
+                        }
+                    } else {
+                        try io::write_stderr_line(handle, "error: missing argument for --applied");
+                        return process::ExitStatus::Specific(2);
+                    }
                 } else if mem::equal_bytes(ab, "-o") or mem::equal_bytes(ab, "--out") {
                     idx = idx + 1;
                     if argv.at(idx) |op| {
@@ -414,7 +447,11 @@ fn main() -> io::Error!process::ExitStatus {
                 }
             }
 
-            let batch = machine::table_json_to_kspec_all(var r, spec_names, raw_json.as_bytes(), module_only);
+            let batch = if cic_format {
+                machine::table_json_to_cic_all(var r, spec_names, applied_names, raw_json.as_bytes())
+            } else {
+                machine::table_json_to_kspec_all(var r, spec_names, raw_json.as_bytes(), module_only)
+            };
             if !batch.ok {
                 try io::write_stderr(handle, "error: ");
                 try io::write_stderr_line(handle, batch.error_msg.as_bytes());

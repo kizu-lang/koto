@@ -1785,3 +1785,119 @@ test "Phase C1 CIC omega linear arithmetic and eval-cic Z/Str" {
         testing::expect(!cic::check_cic_source(var r, bad_src.as_bytes()).ok);
     }
 }
+
+test "Phase C2 import-machine --format cic and CIC tactics/syntax/rec/omega" {
+    region r(mem::page_backing()) {
+        let json_src =
+            \\{"states":["Idle","Open","Closed"],"events":["Acquire","Release"],"outcomes":["Allowed","Denied"],"start":"Idle","ends":["Closed"],"moves":[{"from":"Idle","event":"Acquire","outcome":"Allowed","to":"Open"},{"from":"Idle","event":"Release","outcome":"Denied","to":"Idle"},{"from":"Open","event":"Acquire","outcome":"Denied","to":"Open"},{"from":"Open","event":"Release","outcome":"Allowed","to":"Closed"},{"from":"Closed","event":"Acquire","outcome":"Denied","to":"Closed"},{"from":"Closed","event":"Release","outcome":"Denied","to":"Closed"}]}
+        ;
+        var names = array::new<string::String>(var r);
+        let nm0 = string::from_bytes(var r, "Gate");
+        names.push(var r, move nm0);
+        var applied = array::new<string::String>(var r);
+        let ap0 = string::from_bytes(var r, "Allowed");
+        applied.push(var r, move ap0);
+        let cic_out = machine::table_json_to_cic_all(var r, names, applied, json_src);
+        testing::expect(cic_out.ok);
+        testing::expect(cic_out.rendered.len() == 1);
+        var gen_src = string::new(var r);
+        if cic_out.rendered.at(0) |m0| {
+            gen_src.append_bytes(var r, m0.as_bytes());
+        }
+        testing::expect(mem::contains(gen_src.as_bytes(), "inductive GateState : Type"));
+        testing::expect(mem::contains(gen_src.as_bytes(), "def gate_table"));
+        testing::expect(mem::contains(gen_src.as_bytes(), "def gate_post"));
+
+        let io_h = io::blocking();
+        let loaded = loader::load_with_includes_result(io_h, var r, "lib/std/int.koto");
+        testing::expect(loaded.ok);
+        var src = string::from_bytes(var r, loaded.content.as_bytes());
+        var ind_pos: i64 = 0;
+        var nl_seen: i64 = 0;
+        let gb = gen_src.as_bytes();
+        while ind_pos < gen_src.len() and nl_seen < 4 {
+            if gb[ind_pos] == 10 {
+                nl_seen = nl_seen + 1;
+            }
+            ind_pos = ind_pos + 1;
+        }
+        testing::expect(nl_seen == 4);
+        src.append_byte(var r, 10);
+        src.append_bytes(var r, gb[ind_pos..gen_src.len()]);
+        src.append_bytes(var r,
+            \\
+            \\structure Counter : Type { cur : Nat, cap : Nat, flag : Bool }
+            \\inductive MiniStmt : Type {
+            \\    nop : MiniStmt,
+            \\    seq : MiniStmt -> MiniStmt -> MiniStmt,
+            \\    loop : Nat -> MiniStmt -> MiniStmt
+            \\}
+            \\def run_loop (step : Nat -> Nat) (iters : Nat) (s : Nat) : Nat :=
+            \\    match iters {
+            \\        | zero => s,
+            \\        | succ k => run_loop step k (step s)
+            \\    }
+            \\def eval_mini (st : Nat) (s : MiniStmt) : Nat :=
+            \\    match s {
+            \\        | nop => st,
+            \\        | seq a b => eval_mini (eval_mini st a) b,
+            \\        | loop iters body => run_loop (fun (x : Nat) => eval_mini x body) iters st
+            \\    }
+            \\def check_mini (c : Counter) (s : MiniStmt) : Except Nat Counter :=
+            \\    if Counter.flag c then Except.ok Nat Counter c else
+            \\    match s {
+            \\        | nop => Except.ok Nat Counter c,
+            \\        | seq a b => match check_mini c a {
+            \\            | error e => Except.error Nat Counter e,
+            \\            | ok c1 => check_mini c1 b
+            \\        },
+            \\        | loop _ body => match check_mini c body {
+            \\            | error e => Except.error Nat Counter e,
+            \\            | ok _ => Except.ok Nat Counter c
+            \\        }
+            \\    }
+            \\theorem gate_closed_absorbing (e : GateEvent) : Eq (snd (gate_post GateState.closed e)) GateOutcome.denied {
+            \\    cases e <;> rfl
+            \\}
+            \\theorem rcases_refine_simpa_demo (a b c : Nat)
+            \\    (h : Exists (fun (x : Nat) => And (Eq x a) (Eq a b)))
+            \\    : And (Eq b a) (Eq (add c 0) c)
+            \\{
+            \\    rcases h with ⟨x, hxa, rfl⟩;
+            \\    refine ⟨?_, ?_⟩;
+            \\    { rfl }
+            \\    { simpa only [add_zero_right] }
+            \\}
+            \\theorem let_pat_rename_exfalso_demo (p : Prod Nat Nat) (h : Eq Bool.true Bool.false)
+            \\    : Eq (fst p) (snd p)
+            \\{
+            \\    let (x, y) := p;
+            \\    exfalso;
+            \\    simp at h
+            \\}
+            \\theorem omega_struct_proj_demo (c : Counter) (h : NatLt (Counter.cur c) (Counter.cap c))
+            \\    : NatLe (add (Counter.cur c) 1) (Counter.cap c)
+            \\{
+            \\    omega
+            \\}
+            \\theorem let_pat_expr_demo (p : Prod Nat Nat) : Eq (let (a, b) := p; add a b) (add (fst p) (snd p)) {
+            \\    cases p;
+            \\    intros;
+            \\    rename_i u v;
+            \\    rfl
+            \\}
+            \\theorem wrapped_rec_check_demo (c : Counter) (h : Eq (Counter.flag c) Bool.true) (s : MiniStmt)
+            \\    : Eq (check_mini c s) (Except.ok Nat Counter c)
+            \\{
+            \\    cases s;
+            \\    { unfold check_mini; rw [h]; rfl }
+            \\    { intros a b; unfold check_mini; rw [h]; rfl }
+            \\    { intros n b; unfold check_mini; rw [h]; rfl }
+            \\}
+            \\def ho_rec_sample : Nat := eval_mini 0 (MiniStmt.loop 3 MiniStmt.nop)
+        );
+        let ev = cic::eval_cic_source(var r, src.as_bytes(), "ho_rec_sample", 0, 0);
+        testing::expect(ev.ok);
+        testing::expect(mem::equal_bytes(ev.json_out.as_bytes(), "0"));
+    }
+}

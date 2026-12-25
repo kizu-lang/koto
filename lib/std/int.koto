@@ -1854,3 +1854,38 @@ theorem farkas_unsat (env : List Z) (hyps : List LinExpr) (weights : List Z)
       exact z_pos_not_le_zero (LinForm.const_term (norm_lin (lin_comb weights hyps))) hp hle }
     { rw [hp] at hc; simp_all }
 }
+
+def str_append (a b : Str) : Str :=
+    match a {
+        | empty => b,
+        | cons ch tl => Str.cons ch (str_append tl b)
+    }
+
+def str_intercalate (sep : Str) (xs : List Str) : Str :=
+    match xs {
+        | nil => Str.empty,
+        | cons s tl => match tl {
+            | nil => s,
+            | cons _ _ => str_append s (str_append sep (str_intercalate sep tl))
+        }
+    }
+
+def nat_to_str_aux (fuel n : Nat) (acc : Str) : Str :=
+    match fuel {
+        | zero => acc,
+        | succ f =>
+            let d := nat_mod n 10;
+            let q := nat_div n 10;
+            let ch := z_add 48 (nat_to_z d);
+            let next := Str.cons ch acc;
+            match q {
+                | zero => next,
+                | succ _ => nat_to_str_aux f q next
+            }
+    }
+
+def nat_to_str (n : Nat) : Str :=
+    match n {
+        | zero => "0",
+        | succ _ => nat_to_str_aux n n Str.empty
+    }

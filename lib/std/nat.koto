@@ -282,6 +282,18 @@ theorem nat_leb_refl (n : Nat) : NatLe n n {
     { intros k ih; exact ih }
 }
 
+theorem nat_le_succ_self (n : Nat) : NatLe n (Nat.succ n) {
+    induction n;
+    { rfl }
+    { intros k ih; exact ih }
+}
+
+theorem nat_le_add_right (a b : Nat) : NatLe a (add a b) {
+    induction a;
+    { rfl }
+    { intros k ih; exact ih }
+}
+
 theorem nat_leb_zero (n : Nat) : NatLe Nat.zero n {
     rfl
 }
@@ -380,3 +392,285 @@ instance dec_nat_le (a b : Nat) : Decidable (NatLe a b) := Decidable {
         (fun (h : Eq (nat_leb a b) Bool.true) => h)
         (fun (h : Eq (nat_leb a b) Bool.false) => fun (hle : NatLe a b) => nat_le_not_lt a b hle (nat_leb_false_to_lt a b h))
 }
+
+def bool_beq (a b : Bool) : Bool :=
+    match a, b {
+        | false, false => Bool.true,
+        | true, true => Bool.true,
+        | _, _ => Bool.false
+    }
+
+theorem bool_beq_eq {a b : Bool} (h : Eq (bool_beq a b) Bool.true) : Eq a b {
+    cases a;
+    { cases b; { intro _; rfl } { intro h0; simp at h0 } }
+    { cases b; { intro h0; simp at h0 } { intro _; rfl } }
+}
+
+theorem bool_beq_false_ne {a b : Bool} (h : Eq (bool_beq a b) Bool.false) : Not (Eq a b) {
+    cases a;
+    { cases b; { intro h0; simp at h0 } { intros _ heq; simp at heq } }
+    { cases b; { intros _ heq; simp at heq } { intro h0; simp at h0 } }
+}
+
+def dec_eq_bool_fn (a b : Bool) : Dec (Eq a b) :=
+    dec_from_bool (Eq a b) (bool_beq a b)
+        (fun (h : Eq (bool_beq a b) Bool.true) => bool_beq_eq h)
+        (fun (h : Eq (bool_beq a b) Bool.false) => bool_beq_false_ne h)
+
+instance dec_eq_bool : DecidableEq Bool := DecidableEq {
+    decEq := dec_eq_bool_fn
+}
+
+def dec_eq_nat_fn (a b : Nat) : Dec (Eq a b) :=
+    dec_from_bool (Eq a b) (nat_beq a b)
+        (fun (h : Eq (nat_beq a b) Bool.true) => nat_beq_eq h)
+        (fun (h : Eq (nat_beq a b) Bool.false) => nat_beq_false_ne h)
+
+instance dec_eq_nat_cls : DecidableEq Nat := DecidableEq {
+    decEq := dec_eq_nat_fn
+}
+
+def decide_bool (P : Prop) [d : Decidable P] : Bool :=
+    match @Decidable.dec P d {
+        | isFalse _ => Bool.false,
+        | isTrue _ => Bool.true
+    }
+
+theorem decide_bool_true_iff (P : Prop) [d : Decidable P] : Iff (Eq (decide_bool P) Bool.true) P {
+    unfold decide_bool;
+    cases (@Decidable.dec P d);
+    { intros hnp _;
+      split;
+      { intro h; simp at h }
+      { intro hp; exact ex_falso (hnp hp) } }
+    { intros hp _;
+      split;
+      { intro _; exact hp }
+      { intro _; rfl } }
+}
+
+theorem decide_bool_false_iff (P : Prop) [d : Decidable P] : Iff (Eq (decide_bool P) Bool.false) (Not P) {
+    unfold decide_bool;
+    cases (@Decidable.dec P d);
+    { intros hnp _;
+      split;
+      { intro _; exact hnp }
+      { intro _; rfl } }
+    { intros hp _;
+      split;
+      { intro h; simp at h }
+      { intro hnp; exact ex_falso (hnp hp) } }
+}
+
+theorem bool_not_true : Eq (not_bool Bool.true) Bool.false {
+    rfl
+}
+
+theorem bool_not_false : Eq (not_bool Bool.false) Bool.true {
+    rfl
+}
+
+theorem bool_and_true_left (b : Bool) : Eq (and_bool Bool.true b) b {
+    rfl
+}
+
+theorem bool_and_true_right (b : Bool) : Eq (and_bool b Bool.true) b {
+    cases b <;> rfl
+}
+
+theorem bool_and_false_left (b : Bool) : Eq (and_bool Bool.false b) Bool.false {
+    rfl
+}
+
+theorem bool_and_false_right (b : Bool) : Eq (and_bool b Bool.false) Bool.false {
+    cases b <;> rfl
+}
+
+theorem bool_or_true_left (b : Bool) : Eq (or_bool Bool.true b) Bool.true {
+    rfl
+}
+
+theorem bool_or_true_right (b : Bool) : Eq (or_bool b Bool.true) Bool.true {
+    cases b <;> rfl
+}
+
+theorem bool_or_false_left (b : Bool) : Eq (or_bool Bool.false b) b {
+    rfl
+}
+
+theorem bool_or_false_right (b : Bool) : Eq (or_bool b Bool.false) b {
+    cases b <;> rfl
+}
+
+theorem bool_and_comm (a b : Bool) : Eq (and_bool a b) (and_bool b a) {
+    cases a <;> cases b <;> rfl
+}
+
+theorem bool_or_comm (a b : Bool) : Eq (or_bool a b) (or_bool b a) {
+    cases a <;> cases b <;> rfl
+}
+
+theorem bool_and_true_iff (a b : Bool)
+    : Iff (Eq (and_bool a b) Bool.true) (And (Eq a Bool.true) (Eq b Bool.true))
+{
+    cases a;
+    { split;
+      { intro h; simp at h }
+      { intro h; rcases h with ⟨ha, _⟩; simp at ha } }
+    { split;
+      { intro h; exact ⟨Eq.refl Bool.true, h⟩ }
+      { intro h; rcases h with ⟨_, hb⟩; exact hb } }
+}
+
+theorem bool_or_true_iff (a b : Bool)
+    : Iff (Eq (or_bool a b) Bool.true) (Or (Eq a Bool.true) (Eq b Bool.true))
+{
+    cases a;
+    { split;
+      { intro h; right; exact h }
+      { intro h; rcases h with ha | hb; { simp at ha } { exact hb } } }
+    { split;
+      { intro _; left; rfl }
+      { intro _; rfl } }
+}
+
+theorem bool_or_false_iff (a b : Bool)
+    : Iff (Eq (or_bool a b) Bool.false) (And (Eq a Bool.false) (Eq b Bool.false))
+{
+    cases a;
+    { split;
+      { intro h; exact ⟨Eq.refl Bool.false, h⟩ }
+      { intro h; rcases h with ⟨_, hb⟩; exact hb } }
+    { split;
+      { intro h; simp at h }
+      { intro h; rcases h with ⟨ha, _⟩; simp at ha } }
+}
+
+theorem bool_not_eq_true_iff (b : Bool) : Iff (Eq (not_bool b) Bool.true) (Eq b Bool.false) {
+    cases b;
+    { split <;> { intro _; rfl } }
+    { split <;> { intro h; simp at h } }
+}
+
+theorem bool_not_eq_false_iff (b : Bool) : Iff (Eq (not_bool b) Bool.false) (Eq b Bool.true) {
+    cases b;
+    { split <;> { intro h; simp at h } }
+    { split <;> { intro _; rfl } }
+}
+
+theorem bool_eq_false_of_ne_true {b : Bool} (h : Not (Eq b Bool.true)) : Eq b Bool.false {
+    cases b;
+    { intro _; rfl }
+    { intro h1; exact ex_falso (h1 (Eq.refl Bool.true)) }
+}
+
+theorem bool_eq_true_of_ne_false {b : Bool} (h : Not (Eq b Bool.false)) : Eq b Bool.true {
+    cases b;
+    { intro h1; exact ex_falso (h1 (Eq.refl Bool.false)) }
+    { intro _; rfl }
+}
+
+theorem nat_beq_symm (a b : Nat) : Eq (nat_beq a b) (nat_beq b a) {
+    induction a generalizing b;
+    { intro b'; cases b' <;> { intros; rfl } }
+    { intros k ih b';
+      cases b';
+      { rfl }
+      { intro m; exact ih m } }
+}
+
+theorem nat_beq_false_of_ne {a b : Nat} (h : Not (Eq a b)) : Eq (nat_beq a b) Bool.false {
+    by_cases hb : nat_beq a b;
+    { exact ex_falso (h (nat_beq_eq hb)) }
+    { exact hb }
+}
+
+theorem nat_beq_true_iff (a b : Nat) : Iff (Eq (nat_beq a b) Bool.true) (Eq a b) {
+    split;
+    { intro h; exact nat_beq_eq h }
+    { intro h; exact nat_eq_beq h }
+}
+
+theorem nat_leb_false_iff (a b : Nat) : Iff (Eq (nat_leb a b) Bool.false) (NatLt b a) {
+    split;
+    { intro h; exact nat_leb_false_to_lt a b h }
+    { intro hlt;
+      by_cases hb : nat_leb a b;
+      { exact ex_falso (nat_le_not_lt a b hb hlt) }
+      { exact hb } }
+}
+
+theorem nat_ltb_true_iff (a b : Nat) : Iff (Eq (nat_ltb a b) Bool.true) (NatLt a b) {
+    unfold nat_ltb;
+    unfold NatLt;
+    unfold NatLe;
+    exact iff_refl (Eq (nat_leb (Nat.succ a) b) Bool.true)
+}
+
+theorem nat_ltb_false_iff (a b : Nat) : Iff (Eq (nat_ltb a b) Bool.false) (NatLe b a) {
+    unfold nat_ltb;
+    split;
+    { intro h;
+      exact nat_leb_false_to_lt (Nat.succ a) b h }
+    { intro hle;
+      by_cases hb : nat_leb (Nat.succ a) b;
+      { exact ex_falso (nat_le_not_lt b a hle hb) }
+      { exact hb } }
+}
+
+def nat_mod2 (n : Nat) : Nat :=
+    match n {
+        | zero => Nat.zero,
+        | succ k => match nat_mod2 k {
+            | zero => Nat.succ Nat.zero,
+            | succ _ => Nat.zero
+        }
+    }
+
+def nat_div2 (n : Nat) : Nat :=
+    match n {
+        | zero => Nat.zero,
+        | succ k => add (nat_div2 k) (nat_mod2 k)
+    }
+
+def nat_shr (n k : Nat) : Nat :=
+    match k {
+        | zero => n,
+        | succ j => nat_shr (nat_div2 n) j
+    }
+
+theorem nat_shr_zero (k : Nat) : Eq (nat_shr Nat.zero k) Nat.zero {
+    induction k;
+    { rfl }
+    { intros j ih; exact ih }
+}
+
+def nat_pow (b e : Nat) : Nat :=
+    match e {
+        | zero => Nat.succ Nat.zero,
+        | succ k => mul b (nat_pow b k)
+    }
+
+def nat_div_aux (fuel a b : Nat) : Nat :=
+    match fuel {
+        | zero => Nat.zero,
+        | succ f => if nat_leb b a then Nat.succ (nat_div_aux f (nat_sub a b) b) else Nat.zero
+    }
+
+def nat_div (a b : Nat) : Nat :=
+    match b {
+        | zero => Nat.zero,
+        | succ _ => nat_div_aux a a b
+    }
+
+def nat_mod_aux (fuel a b : Nat) : Nat :=
+    match fuel {
+        | zero => a,
+        | succ f => if nat_leb b a then nat_mod_aux f (nat_sub a b) b else a
+    }
+
+def nat_mod (a b : Nat) : Nat :=
+    match b {
+        | zero => a,
+        | succ _ => nat_mod_aux a a b
+    }

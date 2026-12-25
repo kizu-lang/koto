@@ -154,3 +154,48 @@ instance dec_or {P Q : Prop} [dp : Decidable P] [dq : Decidable Q] : Decidable (
         }
     }
 }
+
+inductive Unit : Type {
+    unit : Unit
+}
+
+class DecidableEq (A : Type) : Type {
+    decEq : (x y : A) -> Dec (Eq x y)
+}
+
+instance dec_eq_of_decidable_eq {A : Type} [d : DecidableEq A] (x y : A) : Decidable (Eq x y) := Decidable {
+    dec := @DecidableEq.decEq A d x y
+}
+
+def dec_eq_unit_fn (a b : Unit) : Dec (Eq a b) :=
+    Unit.rec@1 (fun (x : Unit) => (y : Unit) -> Dec (Eq x y))
+        (fun (y : Unit) => Unit.rec@1 (fun (z : Unit) => Dec (Eq Unit.unit z))
+            (Dec.isTrue (Eq Unit.unit Unit.unit) (Eq.refl Unit.unit)) y)
+        a b
+
+instance dec_eq_unit : DecidableEq Unit := DecidableEq {
+    decEq := dec_eq_unit_fn
+}
+
+theorem iff_mp {P Q : Prop} (h : Iff P Q) : P -> Q {
+    exact and_left h
+}
+
+theorem iff_mpr {P Q : Prop} (h : Iff P Q) : Q -> P {
+    exact and_right h
+}
+
+theorem iff_intro {P Q : Prop} (mp : P -> Q) (mpr : Q -> P) : Iff P Q {
+    exact and_intro mp mpr
+}
+
+theorem ne_symm {A : Type} {x y : A} (h : Not (Eq x y)) : Not (Eq y x) {
+    intro hyx;
+    exact h (eq_symm hyx)
+}
+
+theorem or_elim {P Q R : Prop} (h : Or P Q) (hp : P -> R) (hq : Q -> R) : R {
+    cases h;
+    { intro p; exact hp p }
+    { intro q; exact hq q }
+}
