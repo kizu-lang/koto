@@ -1350,6 +1350,11 @@ fn round_ieee_with_consts(
     delta: bigint::BigRat,
     overflow_msg: []u8,
 ) -> IvRes {
+    if bigint::rat_is_zero(a.lo) and bigint::rat_is_zero(a.hi) {
+        let z = bigint::rat_zero(var r);
+        let zp = iv_point(var r, z);
+        return iv_ok(var r, move zp);
+    }
     if bigint::rat_cmp(var r, a.lo, neg_ovf) <= 0 or bigint::rat_cmp(var r, a.hi, pos_ovf) >= 0 {
         let def = bigint::rat_cmp(var r, a.hi, neg_ovf) <= 0 or bigint::rat_cmp(var r, a.lo, pos_ovf) >= 0;
         return iv_err(var r, def, overflow_msg);
@@ -5321,6 +5326,15 @@ fn ad_round_ieee(
     if !ua.smooth {
         return non_smooth_ad(var r);
     }
+    if bigint::rat_is_zero(ua.total.lo) and bigint::rat_is_zero(ua.total.hi) {
+        let z = bigint::rat_zero(var r);
+        let nt = iv_point(var r, z);
+        let ni = iv_clone(var r, ua.ideal);
+        let ng = clone_box(var r, ua.grad);
+        let nd2 = iv_clone(var r, ua.d2);
+        let ne = bigint::rat_clone(var r, ua.err);
+        return AdVal { smooth: true, total: move nt, ideal: move ni, grad: move ng, has_d2: ua.has_d2, d2: move nd2, err: move ne };
+    }
     let rt = round_ieee_with_consts(var r, ua.total, neg_ovf, pos_ovf, neg_max, pos_max, eps, delta, "overflow");
     if !rt.ok {
         return non_smooth_ad(var r);
@@ -6752,42 +6766,1018 @@ fn finalize_tight_bounds(
     return iv_clone(var r, raw_diff);
 }
 
-fn tighten_smooth_diff(
+struct Jet1D {
+    ok: bool,
+    c: array::Array<Interval>,
+}
+
+struct JetBinding {
+    name: string::String,
+    jet: Jet1D,
+}
+
+struct JetSinCos {
+    ok: bool,
+    s: Jet1D,
+    c: Jet1D,
+}
+
+fn jet_fail(var r: mem::Region) -> Jet1D {
+    return Jet1D { ok: false, c: array::new<Interval>(var r) };
+}
+
+fn jet_clone(var r: mem::Region, j: Jet1D) -> Jet1D {
+    if !j.ok {
+        return jet_fail(var r);
+    }
+    return Jet1D { ok: true, c: clone_box(var r, j.c) };
+}
+
+fn jet_const(var r: mem::Region, move iv: Interval, deg: i64) -> Jet1D {
+    var out = array::with_capacity<Interval>(var r, deg + 1);
+    out.push(var r, move iv);
+    var k: i64 = 1;
+    while k <= deg {
+        let z = zero_iv(var r);
+        out.push(var r, move z);
+        k = k + 1;
+    }
+    return Jet1D { ok: true, c: move out };
+}
+
+fn jet_var(var r: mem::Region, iv: Interval, deg: i64) -> Jet1D {
+    var out = array::with_capacity<Interval>(var r, deg + 1);
+    let c0 = iv_clone(var r, iv);
+    out.push(var r, move c0);
+    if deg >= 1 {
+        let one = bigint::rat_from_i64(var r, 1);
+        let one_pt = iv_point(var r, one);
+        out.push(var r, move one_pt);
+    }
+    var k: i64 = 2;
+    while k <= deg {
+        let z = zero_iv(var r);
+        out.push(var r, move z);
+        k = k + 1;
+    }
+    return Jet1D { ok: true, c: move out };
+}
+
+fn make_1d_jet_env(var r: mem::Region, thm_vars: array::Array<NumVarDomain>, iv: Interval, deg: i64) -> array::Array<JetBinding> {
+    var env = array::with_capacity<JetBinding>(var r, 1);
+    if thm_vars.at(0) |vd| {
+        let nm = string::from_bytes(var r, vd.name.as_bytes());
+        let jv = jet_var(var r, iv, deg);
+        env.push(var r, JetBinding { name: move nm, jet: move jv });
+    }
+    return move env;
+}
+
+fn lookup_jet_binding(var r: mem::Region, env: array::Array<JetBinding>, name: []u8) -> ?Jet1D {
+    var i = env.len() - 1;
+    while i >= 0 {
+        if env.at(i) |b| {
+            if mem::equal_bytes(b.name.as_bytes(), name) {
+                return jet_clone(var r, b.jet);
+            }
+        }
+        i = i - 1;
+    }
+    return null;
+}
+
+fn jet_neg(var r: mem::Region, ua: Jet1D, deg: i64) -> Jet1D {
+    if !ua.ok {
+        return jet_fail(var r);
+    }
+    var out = array::with_capacity<Interval>(var r, deg + 1);
+    var k: i64 = 0;
+    while k <= deg {
+        if ua.c.at(k) |ak| {
+            let nk = iv_neg(var r, ak);
+            out.push(var r, move nk);
+        }
+        k = k + 1;
+    }
+    return Jet1D { ok: true, c: move out };
+}
+
+fn jet_add(var r: mem::Region, fc: FloatConsts, ua: Jet1D, ub: Jet1D, deg: i64, widen_bits: i64) -> Jet1D {
+    if !ua.ok or !ub.ok {
+        return jet_fail(var r);
+    }
+    var out = array::with_capacity<Interval>(var r, deg + 1);
+    var k: i64 = 0;
+    while k <= deg {
+        if ua.c.at(k) |ak| {
+            if ub.c.at(k) |bk| {
+                let s0 = iv_add(var r, ak, bk);
+                let sw = maybe_widen_iv(var r, fc, move s0, widen_bits);
+                out.push(var r, move sw);
+            }
+        }
+        k = k + 1;
+    }
+    return Jet1D { ok: true, c: move out };
+}
+
+fn jet_sub(var r: mem::Region, fc: FloatConsts, ua: Jet1D, ub: Jet1D, deg: i64, widen_bits: i64) -> Jet1D {
+    if !ua.ok or !ub.ok {
+        return jet_fail(var r);
+    }
+    var out = array::with_capacity<Interval>(var r, deg + 1);
+    var k: i64 = 0;
+    while k <= deg {
+        if ua.c.at(k) |ak| {
+            if ub.c.at(k) |bk| {
+                let s0 = iv_sub(var r, ak, bk);
+                let sw = maybe_widen_iv(var r, fc, move s0, widen_bits);
+                out.push(var r, move sw);
+            }
+        }
+        k = k + 1;
+    }
+    return Jet1D { ok: true, c: move out };
+}
+
+fn jet_mul(var r: mem::Region, fc: FloatConsts, ua: Jet1D, ub: Jet1D, deg: i64, widen_bits: i64) -> Jet1D {
+    if !ua.ok or !ub.ok {
+        return jet_fail(var r);
+    }
+    var out = array::with_capacity<Interval>(var r, deg + 1);
+    var k: i64 = 0;
+    while k <= deg {
+        var acc = zero_iv(var r);
+        var j: i64 = 0;
+        while j <= k {
+            if ua.c.at(j) |aj| {
+                if ub.c.at(k - j) |bkj| {
+                    let prod = iv_mul(var r, aj, bkj);
+                    acc = if j == 0 { move prod } else { iv_add(var r, acc, prod) };
+                }
+            }
+            j = j + 1;
+        }
+        let aw = maybe_widen_iv(var r, fc, move acc, widen_bits);
+        out.push(var r, move aw);
+        k = k + 1;
+    }
+    return Jet1D { ok: true, c: move out };
+}
+
+fn jet_sqr(var r: mem::Region, fc: FloatConsts, ua: Jet1D, deg: i64, widen_bits: i64) -> Jet1D {
+    if !ua.ok {
+        return jet_fail(var r);
+    }
+    let two_q = bigint::rat_from_i64(var r, 2);
+    let two_iv = iv_point(var r, two_q);
+    var out = array::with_capacity<Interval>(var r, deg + 1);
+    var k: i64 = 0;
+    while k <= deg {
+        var acc = zero_iv(var r);
+        var j: i64 = 0;
+        while 2 * j < k {
+            if ua.c.at(j) |aj| {
+                if ua.c.at(k - j) |akj| {
+                    let p0 = iv_mul(var r, aj, akj);
+                    let term = iv_mul(var r, two_iv, p0);
+                    acc = if j == 0 { move term } else { iv_add(var r, acc, term) };
+                }
+            }
+            j = j + 1;
+        }
+        if (k & 1) == 0 {
+            if ua.c.at(k >> 1) |ah| {
+                let sq = iv_pow(var r, ah, 2);
+                if !sq.ok {
+                    return jet_fail(var r);
+                }
+                acc = iv_add(var r, acc, sq.iv);
+            }
+        }
+        let aw = maybe_widen_iv(var r, fc, move acc, widen_bits);
+        out.push(var r, move aw);
+        k = k + 1;
+    }
+    return Jet1D { ok: true, c: move out };
+}
+
+fn jet_div(var r: mem::Region, fc: FloatConsts, ua: Jet1D, ub: Jet1D, deg: i64, widen_bits: i64) -> Jet1D {
+    if !ua.ok or !ub.ok {
+        return jet_fail(var r);
+    }
+    var b0 = zero_iv(var r);
+    if ub.c.at(0) |ub0| {
+        b0 = iv_clone(var r, ub0);
+    } else {
+        return jet_fail(var r);
+    }
+    var out = array::with_capacity<Interval>(var r, deg + 1);
+    if ua.c.at(0) |ua0| {
+        let w0 = iv_div(var r, ua0, b0);
+        if !w0.ok {
+            return jet_fail(var r);
+        }
+        let w0w = maybe_widen_iv(var r, fc, move w0.iv, widen_bits);
+        out.push(var r, move w0w);
+    } else {
+        return jet_fail(var r);
+    }
+    var k: i64 = 1;
+    while k <= deg {
+        var num = zero_iv(var r);
+        if ua.c.at(k) |ak| {
+            num = iv_clone(var r, ak);
+        }
+        var j: i64 = 0;
+        while j < k {
+            if out.at(j) |wj| {
+                if ub.c.at(k - j) |bkj| {
+                    let prod = iv_mul(var r, wj, bkj);
+                    num = iv_sub(var r, num, prod);
+                }
+            }
+            j = j + 1;
+        }
+        let wk = iv_div(var r, num, b0);
+        if !wk.ok {
+            return jet_fail(var r);
+        }
+        let wkw = maybe_widen_iv(var r, fc, move wk.iv, widen_bits);
+        out.push(var r, move wkw);
+        k = k + 1;
+    }
+    return Jet1D { ok: true, c: move out };
+}
+
+fn jet_pow(var r: mem::Region, fc: FloatConsts, ua: Jet1D, exp_k: i64, deg: i64, widen_bits: i64) -> Jet1D {
+    if !ua.ok {
+        return jet_fail(var r);
+    }
+    if exp_k == 0 {
+        let one = bigint::rat_from_i64(var r, 1);
+        let one_pt = iv_point(var r, one);
+        return jet_const(var r, move one_pt, deg);
+    }
+    if exp_k == 1 {
+        return jet_clone(var r, ua);
+    }
+    if exp_k < 0 {
+        let z = bigint::rat_zero(var r);
+        if ua.c.at(0) |u0| {
+            if bigint::rat_cmp(var r, u0.lo, z) <= 0 and bigint::rat_cmp(var r, z, u0.hi) <= 0 {
+                return jet_fail(var r);
+            }
+        }
+        let pos = jet_pow(var r, fc, ua, 0 - exp_k, deg, widen_bits);
+        if !pos.ok {
+            return jet_fail(var r);
+        }
+        let one = bigint::rat_from_i64(var r, 1);
+        let one_pt = iv_point(var r, one);
+        let one_j = jet_const(var r, move one_pt, deg);
+        return jet_div(var r, fc, one_j, pos, deg, widen_bits);
+    }
+    if exp_k == 2 {
+        return jet_sqr(var r, fc, ua, deg, widen_bits);
+    }
+    var has_res = false;
+    var res = jet_fail(var r);
+    var base = jet_clone(var r, ua);
+    var n = exp_k;
+    while n > 0 {
+        if (n & 1) == 1 {
+            if !has_res {
+                res = jet_clone(var r, base);
+                has_res = true;
+            } else {
+                res = jet_mul(var r, fc, res, base, deg, widen_bits);
+                if !res.ok {
+                    return jet_fail(var r);
+                }
+            }
+        }
+        n = n >> 1;
+        if n > 0 {
+            base = jet_sqr(var r, fc, base, deg, widen_bits);
+            if !base.ok {
+                return jet_fail(var r);
+            }
+        }
+    }
+    if !has_res or !res.ok {
+        return jet_fail(var r);
+    }
+    if ua.c.at(0) |u0| {
+        let p0 = iv_pow(var r, u0, exp_k);
+        if !p0.ok {
+            return jet_fail(var r);
+        }
+        let p0w = maybe_widen_iv(var r, fc, move p0.iv, widen_bits);
+        let _ = res.c.replace(0, move p0w);
+    }
+    return move res;
+}
+
+fn jet_sqrt(var r: mem::Region, fc: FloatConsts, ua: Jet1D, deg: i64, widen_bits: i64) -> Jet1D {
+    if !ua.ok {
+        return jet_fail(var r);
+    }
+    var u0 = zero_iv(var r);
+    if ua.c.at(0) |a0| {
+        if a0.lo.num.neg or bigint::rat_is_zero(a0.lo) {
+            return jet_fail(var r);
+        }
+        u0 = iv_clone(var r, a0);
+    } else {
+        return jet_fail(var r);
+    }
+    let s0 = iv_sqrt_with_consts(var r, fc, u0);
+    if !s0.ok or s0.iv.lo.num.neg or bigint::rat_is_zero(s0.iv.lo) {
+        return jet_fail(var r);
+    }
+    let w0 = maybe_widen_iv(var r, fc, move s0.iv, widen_bits);
+    let two_q = bigint::rat_from_i64(var r, 2);
+    let two_iv = iv_point(var r, two_q);
+    let denom = iv_mul(var r, two_iv, w0);
+    var out = array::with_capacity<Interval>(var r, deg + 1);
+    out.push(var r, move w0);
+    var k: i64 = 1;
+    while k <= deg {
+        var num = zero_iv(var r);
+        if ua.c.at(k) |ak| {
+            num = iv_clone(var r, ak);
+        }
+        var j: i64 = 1;
+        while 2 * j < k {
+            if out.at(j) |wj| {
+                if out.at(k - j) |wkj| {
+                    let p0 = iv_mul(var r, wj, wkj);
+                    let term = iv_mul(var r, two_iv, p0);
+                    num = iv_sub(var r, num, term);
+                }
+            }
+            j = j + 1;
+        }
+        if (k & 1) == 0 {
+            if out.at(k >> 1) |wh| {
+                let sq = iv_pow(var r, wh, 2);
+                if !sq.ok {
+                    return jet_fail(var r);
+                }
+                num = iv_sub(var r, num, sq.iv);
+            }
+        }
+        let wk = iv_div(var r, num, denom);
+        if !wk.ok {
+            return jet_fail(var r);
+        }
+        let wkw = maybe_widen_iv(var r, fc, move wk.iv, widen_bits);
+        out.push(var r, move wkw);
+        k = k + 1;
+    }
+    return Jet1D { ok: true, c: move out };
+}
+
+fn jet_exp(var r: mem::Region, fc: FloatConsts, ua: Jet1D, deg: i64, widen_bits: i64) -> Jet1D {
+    if !ua.ok {
+        return jet_fail(var r);
+    }
+    var u0 = zero_iv(var r);
+    if ua.c.at(0) |a0| {
+        u0 = iv_clone(var r, a0);
+    } else {
+        return jet_fail(var r);
+    }
+    let e0 = iv_exp_with_consts(var r, fc, u0);
+    if !e0.ok {
+        return jet_fail(var r);
+    }
+    var out = array::with_capacity<Interval>(var r, deg + 1);
+    let e0w = maybe_widen_iv(var r, fc, move e0.iv, widen_bits);
+    out.push(var r, move e0w);
+    let one_b = bigint::big_from_i64(var r, 1);
+    var k: i64 = 1;
+    while k <= deg {
+        var acc = zero_iv(var r);
+        var j: i64 = 1;
+        while j <= k {
+            if ua.c.at(j) |aj| {
+                if out.at(k - j) |wkj| {
+                    let jq = bigint::rat_from_i64(var r, j);
+                    let j_iv = iv_point(var r, jq);
+                    let p0 = iv_mul(var r, aj, wkj);
+                    let term = iv_mul(var r, j_iv, p0);
+                    acc = if j == 1 { move term } else { iv_add(var r, acc, term) };
+                }
+            }
+            j = j + 1;
+        }
+        let kb = bigint::big_from_i64(var r, k);
+        let inv_k = bigint::rat_make(var r, one_b, kb);
+        let inv_k_iv = iv_point(var r, inv_k);
+        let wk = iv_mul(var r, inv_k_iv, acc);
+        let wkw = maybe_widen_iv(var r, fc, move wk, widen_bits);
+        out.push(var r, move wkw);
+        k = k + 1;
+    }
+    return Jet1D { ok: true, c: move out };
+}
+
+fn jet_ln(var r: mem::Region, fc: FloatConsts, ua: Jet1D, deg: i64, widen_bits: i64) -> Jet1D {
+    if !ua.ok {
+        return jet_fail(var r);
+    }
+    var u0 = zero_iv(var r);
+    if ua.c.at(0) |a0| {
+        if a0.lo.num.neg or bigint::rat_is_zero(a0.lo) {
+            return jet_fail(var r);
+        }
+        u0 = iv_clone(var r, a0);
+    } else {
+        return jet_fail(var r);
+    }
+    let l0 = iv_ln_with_consts(var r, fc, u0);
+    if !l0.ok {
+        return jet_fail(var r);
+    }
+    var out = array::with_capacity<Interval>(var r, deg + 1);
+    let l0w = maybe_widen_iv(var r, fc, move l0.iv, widen_bits);
+    out.push(var r, move l0w);
+    var k: i64 = 1;
+    while k <= deg {
+        let kq = bigint::rat_from_i64(var r, k);
+        let k_iv = iv_point(var r, kq);
+        var num = zero_iv(var r);
+        if ua.c.at(k) |ak| {
+            num = iv_mul(var r, k_iv, ak);
+        }
+        var j: i64 = 1;
+        while j < k {
+            if out.at(j) |wj| {
+                if ua.c.at(k - j) |akj| {
+                    let jq = bigint::rat_from_i64(var r, j);
+                    let j_iv = iv_point(var r, jq);
+                    let p0 = iv_mul(var r, wj, akj);
+                    let term = iv_mul(var r, j_iv, p0);
+                    num = iv_sub(var r, num, term);
+                }
+            }
+            j = j + 1;
+        }
+        let denom = iv_mul(var r, k_iv, u0);
+        let wk = iv_div(var r, num, denom);
+        if !wk.ok {
+            return jet_fail(var r);
+        }
+        let wkw = maybe_widen_iv(var r, fc, move wk.iv, widen_bits);
+        out.push(var r, move wkw);
+        k = k + 1;
+    }
+    return Jet1D { ok: true, c: move out };
+}
+
+fn jet_sincos_fail(var r: mem::Region) -> JetSinCos {
+    let fs = jet_fail(var r);
+    let fc_j = jet_fail(var r);
+    return JetSinCos { ok: false, s: move fs, c: move fc_j };
+}
+
+fn jet_sincos(var r: mem::Region, fc: FloatConsts, var tc: TrigCache, ua: Jet1D, deg: i64, widen_bits: i64) -> JetSinCos {
+    if !ua.ok {
+        return jet_sincos_fail(var r);
+    }
+    var u0 = zero_iv(var r);
+    if ua.c.at(0) |a0| {
+        u0 = iv_clone(var r, a0);
+    } else {
+        return jet_sincos_fail(var r);
+    }
+    let si = iv_sin_cached(var r, fc, var tc, u0);
+    let ci = iv_cos_cached(var r, fc, var tc, u0);
+    if !si.ok or !ci.ok {
+        return jet_sincos_fail(var r);
+    }
+    var s_out = array::with_capacity<Interval>(var r, deg + 1);
+    var c_out = array::with_capacity<Interval>(var r, deg + 1);
+    let s0w = maybe_widen_iv(var r, fc, move si.iv, widen_bits);
+    let c0w = maybe_widen_iv(var r, fc, move ci.iv, widen_bits);
+    s_out.push(var r, move s0w);
+    c_out.push(var r, move c0w);
+    let one_b = bigint::big_from_i64(var r, 1);
+    let neg_one_b = bigint::big_from_i64(var r, -1);
+    var k: i64 = 1;
+    while k <= deg {
+        var acc_s = zero_iv(var r);
+        var acc_c = zero_iv(var r);
+        var j: i64 = 1;
+        while j <= k {
+            if ua.c.at(j) |aj| {
+                let jq = bigint::rat_from_i64(var r, j);
+                let j_iv = iv_point(var r, jq);
+                let j_uj = iv_mul(var r, j_iv, aj);
+                if c_out.at(k - j) |ckj| {
+                    let ts = iv_mul(var r, j_uj, ckj);
+                    acc_s = if j == 1 { move ts } else { iv_add(var r, acc_s, ts) };
+                }
+                if s_out.at(k - j) |skj| {
+                    let tc_term = iv_mul(var r, j_uj, skj);
+                    acc_c = if j == 1 { move tc_term } else { iv_add(var r, acc_c, tc_term) };
+                }
+            }
+            j = j + 1;
+        }
+        let kb = bigint::big_from_i64(var r, k);
+        let inv_k = bigint::rat_make(var r, one_b, kb);
+        let neg_inv_k = bigint::rat_make(var r, neg_one_b, kb);
+        let inv_k_iv = iv_point(var r, inv_k);
+        let neg_inv_k_iv = iv_point(var r, neg_inv_k);
+        let sk = iv_mul(var r, inv_k_iv, acc_s);
+        let ck = iv_mul(var r, neg_inv_k_iv, acc_c);
+        let skw = maybe_widen_iv(var r, fc, move sk, widen_bits);
+        let ckw = maybe_widen_iv(var r, fc, move ck, widen_bits);
+        s_out.push(var r, move skw);
+        c_out.push(var r, move ckw);
+        k = k + 1;
+    }
+    return JetSinCos {
+        ok: true,
+        s: Jet1D { ok: true, c: move s_out },
+        c: Jet1D { ok: true, c: move c_out },
+    };
+}
+
+fn jet_atan(var r: mem::Region, fc: FloatConsts, ua: Jet1D, deg: i64, widen_bits: i64) -> Jet1D {
+    if !ua.ok {
+        return jet_fail(var r);
+    }
+    var u0 = zero_iv(var r);
+    if ua.c.at(0) |a0| {
+        u0 = iv_clone(var r, a0);
+    } else {
+        return jet_fail(var r);
+    }
+    let a0_res = iv_atan_with_consts(var r, fc, u0);
+    if !a0_res.ok {
+        return jet_fail(var r);
+    }
+    let sq = jet_sqr(var r, fc, ua, deg, widen_bits);
+    if !sq.ok {
+        return jet_fail(var r);
+    }
+    let one = bigint::rat_from_i64(var r, 1);
+    let one_pt = iv_point(var r, one);
+    let one_j = jet_const(var r, move one_pt, deg);
+    let q = jet_add(var r, fc, one_j, sq, deg, widen_bits);
+    if !q.ok {
+        return jet_fail(var r);
+    }
+    var q0 = zero_iv(var r);
+    if q.c.at(0) |qv0| {
+        q0 = iv_clone(var r, qv0);
+    } else {
+        return jet_fail(var r);
+    }
+    var out = array::with_capacity<Interval>(var r, deg + 1);
+    let a0w = maybe_widen_iv(var r, fc, move a0_res.iv, widen_bits);
+    out.push(var r, move a0w);
+    var k: i64 = 1;
+    while k <= deg {
+        let kq = bigint::rat_from_i64(var r, k);
+        let k_iv = iv_point(var r, kq);
+        var num = zero_iv(var r);
+        if ua.c.at(k) |ak| {
+            num = iv_mul(var r, k_iv, ak);
+        }
+        var j: i64 = 1;
+        while j < k {
+            if out.at(j) |wj| {
+                if q.c.at(k - j) |qkj| {
+                    let jq = bigint::rat_from_i64(var r, j);
+                    let j_iv = iv_point(var r, jq);
+                    let p0 = iv_mul(var r, wj, qkj);
+                    let term = iv_mul(var r, j_iv, p0);
+                    num = iv_sub(var r, num, term);
+                }
+            }
+            j = j + 1;
+        }
+        let denom = iv_mul(var r, k_iv, q0);
+        let wk = iv_div(var r, num, denom);
+        if !wk.ok {
+            return jet_fail(var r);
+        }
+        let wkw = maybe_widen_iv(var r, fc, move wk.iv, widen_bits);
+        out.push(var r, move wkw);
+        k = k + 1;
+    }
+    return Jet1D { ok: true, c: move out };
+}
+
+fn eval_jet1d(
+    var r: mem::Region,
+    spec: NumSpec,
+    fc: FloatConsts,
+    var tc: TrigCache,
+    eid: i64,
+    var env: array::Array<JetBinding>,
+    deg: i64,
+    widen_bits: i64,
+) -> Jet1D {
+    var op = NumOp::RatLit;
+    var int_val: i64 = 0;
+    var a: i64 = -1;
+    var b: i64 = -1;
+    if spec.exprs.at(eid) |found| {
+        op = found.op;
+        int_val = found.int_val;
+        a = found.a;
+        b = found.b;
+    } else {
+        return jet_fail(var r);
+    }
+    match op {
+        RatLit => {
+            if spec.rats.at(int_val) |q| {
+                let qpt = iv_point(var r, q);
+                return jet_const(var r, move qpt, deg);
+            }
+            return jet_fail(var r);
+        },
+        ConstPi => {
+            let pc = iv_clone(var r, fc.pi_iv);
+            let pw = maybe_widen_iv(var r, fc, move pc, widen_bits);
+            return jet_const(var r, move pw, deg);
+        },
+        ConstE => {
+            let ec = iv_clone(var r, fc.e_iv);
+            let ew = maybe_widen_iv(var r, fc, move ec, widen_bits);
+            return jet_const(var r, move ew, deg);
+        },
+        VarRef => {
+            if spec.exprs.at(eid) |found| {
+                if lookup_jet_binding(var r, env, found.name.as_bytes()) |jv| {
+                    return move jv;
+                }
+            }
+            return jet_fail(var r);
+        },
+        LetIn => {
+            let vj = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            if !vj.ok {
+                return jet_fail(var r);
+            }
+            var nm = string::new(var r);
+            if spec.exprs.at(eid) |found| {
+                nm.append_bytes(var r, found.name.as_bytes());
+            }
+            env.push(var r, JetBinding { name: move nm, jet: move vj });
+            let res = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            let _ = env.pop();
+            return move res;
+        },
+        Call => {
+            let didx = int_val;
+            if spec.defs.at(didx) |d| {
+                if d.ret_ty != NumValType::Real {
+                    return jet_fail(var r);
+                }
+                var cenv = array::with_capacity<JetBinding>(var r, d.params.len());
+                var k: i64 = 0;
+                while k < b {
+                    if d.params.at(k) |pm| {
+                        if pm.ty != NumValType::Real {
+                            return jet_fail(var r);
+                        }
+                        let aid = spec.call_args.get_or_panic(a + k);
+                        let aj = eval_jet1d(var r, spec, fc, var tc, aid, var env, deg, widen_bits);
+                        if !aj.ok {
+                            return jet_fail(var r);
+                        }
+                        let pnm = string::from_bytes(var r, pm.name.as_bytes());
+                        cenv.push(var r, JetBinding { name: move pnm, jet: move aj });
+                    }
+                    k = k + 1;
+                }
+                return eval_jet1d(var r, spec, fc, var tc, d.body_expr, var cenv, deg, widen_bits);
+            }
+            return jet_fail(var r);
+        },
+        Neg => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            return jet_neg(var r, ua, deg);
+        },
+        RoundF32 => return eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits),
+        RoundF64 => return eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits),
+        Add => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            return jet_add(var r, fc, ua, ub, deg, widen_bits);
+        },
+        F32Add => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            return jet_add(var r, fc, ua, ub, deg, widen_bits);
+        },
+        F64Add => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            return jet_add(var r, fc, ua, ub, deg, widen_bits);
+        },
+        Sub => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            return jet_sub(var r, fc, ua, ub, deg, widen_bits);
+        },
+        F32Sub => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            return jet_sub(var r, fc, ua, ub, deg, widen_bits);
+        },
+        F64Sub => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            return jet_sub(var r, fc, ua, ub, deg, widen_bits);
+        },
+        Mul => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            return jet_mul(var r, fc, ua, ub, deg, widen_bits);
+        },
+        F32Mul => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            return jet_mul(var r, fc, ua, ub, deg, widen_bits);
+        },
+        F64Mul => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            return jet_mul(var r, fc, ua, ub, deg, widen_bits);
+        },
+        Div => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            return jet_div(var r, fc, ua, ub, deg, widen_bits);
+        },
+        F32Div => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            return jet_div(var r, fc, ua, ub, deg, widen_bits);
+        },
+        F64Div => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            return jet_div(var r, fc, ua, ub, deg, widen_bits);
+        },
+        Pow => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            return jet_pow(var r, fc, ua, int_val, deg, widen_bits);
+        },
+        Sqrt => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            return jet_sqrt(var r, fc, ua, deg, widen_bits);
+        },
+        F32Sqrt => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            return jet_sqrt(var r, fc, ua, deg, widen_bits);
+        },
+        F64Sqrt => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            return jet_sqrt(var r, fc, ua, deg, widen_bits);
+        },
+        Exp => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            return jet_exp(var r, fc, ua, deg, widen_bits);
+        },
+        Ln => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            return jet_ln(var r, fc, ua, deg, widen_bits);
+        },
+        Sin => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let sc = jet_sincos(var r, fc, var tc, ua, deg, widen_bits);
+            if !sc.ok {
+                return jet_fail(var r);
+            }
+            return move sc.s;
+        },
+        Cos => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            let sc = jet_sincos(var r, fc, var tc, ua, deg, widen_bits);
+            if !sc.ok {
+                return jet_fail(var r);
+            }
+            return move sc.c;
+        },
+        Atan => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            return jet_atan(var r, fc, ua, deg, widen_bits);
+        },
+        Abs => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            if !ua.ok {
+                return jet_fail(var r);
+            }
+            var sign_mode: i64 = 0;
+            if ua.c.at(0) |u0| {
+                if !u0.lo.num.neg and !bigint::rat_is_zero(u0.lo) {
+                    sign_mode = 1;
+                } else if u0.hi.num.neg {
+                    sign_mode = -1;
+                }
+            }
+            if sign_mode == 1 {
+                return move ua;
+            }
+            if sign_mode == -1 {
+                return jet_neg(var r, ua, deg);
+            }
+            return jet_fail(var r);
+        },
+        Min => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            if !ua.ok {
+                return jet_fail(var r);
+            }
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            if !ub.ok {
+                return jet_fail(var r);
+            }
+            var pick: i64 = 0;
+            if ua.c.at(0) |u0| {
+                if ub.c.at(0) |v0| {
+                    if bigint::rat_cmp(var r, u0.hi, v0.lo) < 0 {
+                        pick = 1;
+                    } else if bigint::rat_cmp(var r, v0.hi, u0.lo) < 0 {
+                        pick = 2;
+                    }
+                }
+            }
+            if pick == 1 {
+                return move ua;
+            }
+            if pick == 2 {
+                return move ub;
+            }
+            return jet_fail(var r);
+        },
+        Max => {
+            let ua = eval_jet1d(var r, spec, fc, var tc, a, var env, deg, widen_bits);
+            if !ua.ok {
+                return jet_fail(var r);
+            }
+            let ub = eval_jet1d(var r, spec, fc, var tc, b, var env, deg, widen_bits);
+            if !ub.ok {
+                return jet_fail(var r);
+            }
+            var pick: i64 = 0;
+            if ua.c.at(0) |u0| {
+                if ub.c.at(0) |v0| {
+                    if bigint::rat_cmp(var r, u0.lo, v0.hi) > 0 {
+                        pick = 1;
+                    } else if bigint::rat_cmp(var r, v0.lo, u0.hi) > 0 {
+                        pick = 2;
+                    }
+                }
+            }
+            if pick == 1 {
+                return move ua;
+            }
+            if pick == 2 {
+                return move ub;
+            }
+            return jet_fail(var r);
+        },
+        _ => return jet_fail(var r),
+    }
+}
+
+fn eval_jet1d_or_zero(
+    var r: mem::Region,
+    spec: NumSpec,
+    fc: FloatConsts,
+    var tc: TrigCache,
+    eid: i64,
+    var env: array::Array<JetBinding>,
+    deg: i64,
+    widen_bits: i64,
+) -> Jet1D {
+    if eid < 0 {
+        let z = zero_iv(var r);
+        return jet_const(var r, move z, deg);
+    }
+    return eval_jet1d(var r, spec, fc, var tc, eid, var env, deg, widen_bits);
+}
+
+fn comb_iv_linear(var r: mem::Region, add_rhs: bool, a: Interval, b: Interval) -> Interval {
+    if add_rhs {
+        return iv_add(var r, a, b);
+    }
+    return iv_sub(var r, a, b);
+}
+
+fn jet_coeff_comb(var r: mem::Region, add_rhs: bool, lc: array::Array<Interval>, rc: array::Array<Interval>, idx: i64) -> Interval {
+    if lc.at(idx) |la| {
+        if rc.at(idx) |ra| {
+            return comb_iv_linear(var r, add_rhs, la, ra);
+        }
+    }
+    return zero_iv(var r);
+}
+
+fn quad_poly_bounds(
+    var r: mem::Region,
+    c1: Interval,
+    c2: Interval,
+    dlo: bigint::BigRat,
+    dhi: bigint::BigRat,
+    rad_sq: bigint::BigRat,
+) -> Interval {
+    let a0 = bigint::rat_midpoint(var r, c2.lo, c2.hi);
+    let b0 = bigint::rat_midpoint(var r, c1.lo, c1.hi);
+    let t_lo1 = bigint::rat_mul(var r, a0, dlo);
+    let t_lo2 = bigint::rat_add(var r, t_lo1, b0);
+    let v_lo = bigint::rat_mul(var r, t_lo2, dlo);
+    let t_hi1 = bigint::rat_mul(var r, a0, dhi);
+    let t_hi2 = bigint::rat_add(var r, t_hi1, b0);
+    let v_hi = bigint::rat_mul(var r, t_hi2, dhi);
+    var q_min = bigint::rat_min(var r, v_lo, v_hi);
+    var q_max = bigint::rat_max(var r, v_lo, v_hi);
+    if !bigint::rat_is_zero(a0) {
+        let two = bigint::rat_from_i64(var r, 2);
+        let two_a0 = bigint::rat_mul(var r, two, a0);
+        let neg_b0 = bigint::rat_neg(var r, b0);
+        if bigint::rat_div(var r, neg_b0, two_a0) |d_star| {
+            if bigint::rat_cmp(var r, dlo, d_star) <= 0 and bigint::rat_cmp(var r, d_star, dhi) <= 0 {
+                let four = bigint::rat_from_i64(var r, 4);
+                let four_a0 = bigint::rat_mul(var r, four, a0);
+                let b0_sq = bigint::rat_mul(var r, b0, b0);
+                let neg_b0_sq = bigint::rat_neg(var r, b0_sq);
+                if bigint::rat_div(var r, neg_b0_sq, four_a0) |v_star| {
+                    if !a0.num.neg {
+                        q_min = bigint::rat_min(var r, q_min, v_star);
+                    } else {
+                        q_max = bigint::rat_max(var r, q_max, v_star);
+                    }
+                }
+            }
+        }
+    }
+    let base = Interval { lo: move q_min, hi: move q_max };
+    let rc1_lo = bigint::rat_sub(var r, c1.lo, b0);
+    let rc1_hi = bigint::rat_sub(var r, c1.hi, b0);
+    let rc2_lo = bigint::rat_sub(var r, c2.lo, a0);
+    let rc2_hi = bigint::rat_sub(var r, c2.hi, a0);
+    if bigint::rat_is_zero(rc1_lo) and bigint::rat_is_zero(rc1_hi) and bigint::rat_is_zero(rc2_lo) and bigint::rat_is_zero(rc2_hi) {
+        return move base;
+    }
+    let rem_c1 = Interval { lo: move rc1_lo, hi: move rc1_hi };
+    let rem_c2 = Interval { lo: move rc2_lo, hi: move rc2_hi };
+    let delta_iv = Interval { lo: bigint::rat_clone(var r, dlo), hi: bigint::rat_clone(var r, dhi) };
+    let d2_iv = Interval { lo: bigint::rat_zero(var r), hi: bigint::rat_clone(var r, rad_sq) };
+    let p1 = iv_mul(var r, rem_c1, delta_iv);
+    let p2 = iv_mul(var r, rem_c2, d2_iv);
+    let rem = iv_add(var r, p1, p2);
+    return iv_add(var r, base, rem);
+}
+
+fn tighten_smooth_linear(
     var r: mem::Region,
     spec: NumSpec,
     fc: FloatConsts,
     var tc: TrigCache,
     lhs_id: i64,
     rhs_id: i64,
+    add_rhs: bool,
     thm_vars: array::Array<NumVarDomain>,
     box_ivs: array::Array<Interval>,
-    raw_diff: Interval,
+    raw_comb: Interval,
     widen_bits: i64,
     has_cmp_op: bool,
     cmp_op: NumOp,
 ) -> Interval {
     let nvars = thm_vars.len();
     if nvars == 0 or box_ivs.len() != nvars {
-        return iv_clone(var r, raw_diff);
+        return iv_clone(var r, raw_comb);
     }
     if !expr_can_be_smooth(spec, lhs_id) or !expr_can_be_smooth(spec, rhs_id) {
-        return iv_clone(var r, raw_diff);
+        return iv_clone(var r, raw_comb);
     }
     var ad_env = make_box_ad_env(var r, thm_vars, box_ivs);
     let ad_l = eval_ad_or_zero(var r, spec, fc, var tc, lhs_id, var ad_env, nvars, widen_bits);
     if !ad_l.smooth {
-        return iv_clone(var r, raw_diff);
+        return iv_clone(var r, raw_comb);
     }
     let ad_r = eval_ad_or_zero(var r, spec, fc, var tc, rhs_id, var ad_env, nvars, widen_bits);
     if !ad_r.smooth {
-        return iv_clone(var r, raw_diff);
+        return iv_clone(var r, raw_comb);
     }
     let tot_err = bigint::rat_add(var r, ad_l.err, ad_r.err);
-    let ideal_diff = iv_sub(var r, ad_l.ideal, ad_r.ideal);
-    var ideal_lo = bigint::rat_clone(var r, ideal_diff.lo);
-    var ideal_hi = bigint::rat_clone(var r, ideal_diff.hi);
+    let ideal_comb = comb_iv_linear(var r, add_rhs, ad_l.ideal, ad_r.ideal);
+    var ideal_lo = bigint::rat_clone(var r, ideal_comb.lo);
+    var ideal_hi = bigint::rat_clone(var r, ideal_comb.hi);
 
-    var cur_best = finalize_tight_bounds(var r, raw_diff, ideal_lo, ideal_hi, tot_err);
+    var cur_best = finalize_tight_bounds(var r, raw_comb, ideal_lo, ideal_hi, tot_err);
     if has_cmp_op and cmp_decided_bounds(var r, cmp_op, cur_best.lo, cur_best.hi) {
         return move cur_best;
     }
@@ -6810,7 +7800,7 @@ fn tighten_smooth_diff(
     while j < nvars {
         if ad_l.grad.at(j) |gl| {
             if ad_r.grad.at(j) |gr| {
-                let gd = iv_sub(var r, gl, gr);
+                let gd = comb_iv_linear(var r, add_rhs, gl, gr);
                 grad.push(var r, move gd);
             }
         }
@@ -6855,9 +7845,9 @@ fn tighten_smooth_diff(
             let l_max = eval_ideal_or_zero(var r, spec, fc, var tc, lhs_id, var ideal_env_max, widen_bits);
             let r_max = eval_ideal_or_zero(var r, spec, fc, var tc, rhs_id, var ideal_env_max, widen_bits);
             if l_max.ok and r_max.ok {
-                let d_max = iv_sub(var r, l_max.iv, r_max.iv);
+                let d_max = comb_iv_linear(var r, add_rhs, l_max.iv, r_max.iv);
                 ideal_hi = bigint::rat_min(var r, ideal_hi, d_max.hi);
-                cur_best = finalize_tight_bounds(var r, raw_diff, ideal_lo, ideal_hi, tot_err);
+                cur_best = finalize_tight_bounds(var r, raw_comb, ideal_lo, ideal_hi, tot_err);
                 if has_cmp_op and cmp_decided_bounds(var r, cmp_op, cur_best.lo, cur_best.hi) {
                     return move cur_best;
                 }
@@ -6866,9 +7856,9 @@ fn tighten_smooth_diff(
             let l_min = eval_ideal_or_zero(var r, spec, fc, var tc, lhs_id, var ideal_env_min, widen_bits);
             let r_min = eval_ideal_or_zero(var r, spec, fc, var tc, rhs_id, var ideal_env_min, widen_bits);
             if l_min.ok and r_min.ok {
-                let d_min = iv_sub(var r, l_min.iv, r_min.iv);
+                let d_min = comb_iv_linear(var r, add_rhs, l_min.iv, r_min.iv);
                 ideal_lo = bigint::rat_max(var r, ideal_lo, d_min.lo);
-                cur_best = finalize_tight_bounds(var r, raw_diff, ideal_lo, ideal_hi, tot_err);
+                cur_best = finalize_tight_bounds(var r, raw_comb, ideal_lo, ideal_hi, tot_err);
                 if has_cmp_op and cmp_decided_bounds(var r, cmp_op, cur_best.lo, cur_best.hi) {
                     return move cur_best;
                 }
@@ -6878,9 +7868,9 @@ fn tighten_smooth_diff(
             let l_min = eval_ideal_or_zero(var r, spec, fc, var tc, lhs_id, var ideal_env_min, widen_bits);
             let r_min = eval_ideal_or_zero(var r, spec, fc, var tc, rhs_id, var ideal_env_min, widen_bits);
             if l_min.ok and r_min.ok {
-                let d_min = iv_sub(var r, l_min.iv, r_min.iv);
+                let d_min = comb_iv_linear(var r, add_rhs, l_min.iv, r_min.iv);
                 ideal_lo = bigint::rat_max(var r, ideal_lo, d_min.lo);
-                cur_best = finalize_tight_bounds(var r, raw_diff, ideal_lo, ideal_hi, tot_err);
+                cur_best = finalize_tight_bounds(var r, raw_comb, ideal_lo, ideal_hi, tot_err);
                 if has_cmp_op and cmp_decided_bounds(var r, cmp_op, cur_best.lo, cur_best.hi) {
                     return move cur_best;
                 }
@@ -6889,9 +7879,9 @@ fn tighten_smooth_diff(
             let l_max = eval_ideal_or_zero(var r, spec, fc, var tc, lhs_id, var ideal_env_max, widen_bits);
             let r_max = eval_ideal_or_zero(var r, spec, fc, var tc, rhs_id, var ideal_env_max, widen_bits);
             if l_max.ok and r_max.ok {
-                let d_max = iv_sub(var r, l_max.iv, r_max.iv);
+                let d_max = comb_iv_linear(var r, add_rhs, l_max.iv, r_max.iv);
                 ideal_hi = bigint::rat_min(var r, ideal_hi, d_max.hi);
-                cur_best = finalize_tight_bounds(var r, raw_diff, ideal_lo, ideal_hi, tot_err);
+                cur_best = finalize_tight_bounds(var r, raw_comb, ideal_lo, ideal_hi, tot_err);
                 if has_cmp_op and cmp_decided_bounds(var r, cmp_op, cur_best.lo, cur_best.hi) {
                     return move cur_best;
                 }
@@ -6911,13 +7901,14 @@ fn tighten_smooth_diff(
     }
 
     if nvars == 1 and ad_l.has_d2 and ad_r.has_d2 {
+        let g2_box = comb_iv_linear(var r, add_rhs, ad_l.d2, ad_r.d2);
         var mid_ad_env = make_box_ad_env_opts(var r, thm_vars, b_mid, false);
         let ad_ml = eval_ad_or_zero(var r, spec, fc, var tc, lhs_id, var mid_ad_env, nvars, widen_bits);
         let ad_mr = eval_ad_or_zero(var r, spec, fc, var tc, rhs_id, var mid_ad_env, nvars, widen_bits);
         if ad_ml.smooth and ad_mr.smooth {
             if box_ivs.at(0) |biv0| {
                 if mids.at(0) |m0| {
-                    let g0_mid = iv_sub(var r, ad_ml.ideal, ad_mr.ideal);
+                    let g0_mid = comb_iv_linear(var r, add_rhs, ad_ml.ideal, ad_mr.ideal);
                     let dlo = bigint::rat_sub(var r, biv0.lo, m0);
                     let dhi = bigint::rat_sub(var r, biv0.hi, m0);
                     let delta = Interval {
@@ -6929,15 +7920,14 @@ fn tighten_smooth_diff(
                         let mvt = iv_add(var r, g0_mid, mvt_prod);
                         ideal_lo = bigint::rat_max(var r, ideal_lo, mvt.lo);
                         ideal_hi = bigint::rat_min(var r, ideal_hi, mvt.hi);
-                        cur_best = finalize_tight_bounds(var r, raw_diff, ideal_lo, ideal_hi, tot_err);
+                        cur_best = finalize_tight_bounds(var r, raw_comb, ideal_lo, ideal_hi, tot_err);
                         if has_cmp_op and cmp_decided_bounds(var r, cmp_op, cur_best.lo, cur_best.hi) {
                             return move cur_best;
                         }
                     }
                     if ad_ml.grad.at(0) |gml0| {
                         if ad_mr.grad.at(0) |gmr0| {
-                            let g1_mid = iv_sub(var r, gml0, gmr0);
-                            let g2_box = iv_sub(var r, ad_l.d2, ad_r.d2);
+                            let g1_mid = comb_iv_linear(var r, add_rhs, gml0, gmr0);
                             let abs_dlo = bigint::rat_abs(var r, dlo);
                             let abs_dhi = bigint::rat_abs(var r, dhi);
                             let rad = bigint::rat_max(var r, abs_dlo, abs_dhi);
@@ -6954,20 +7944,162 @@ fn tighten_smooth_diff(
                             let t2 = iv_add(var r, t2_a, quad_term);
                             ideal_lo = bigint::rat_max(var r, ideal_lo, t2.lo);
                             ideal_hi = bigint::rat_min(var r, ideal_hi, t2.hi);
-                            cur_best = finalize_tight_bounds(var r, raw_diff, ideal_lo, ideal_hi, tot_err);
+                            cur_best = finalize_tight_bounds(var r, raw_comb, ideal_lo, ideal_hi, tot_err);
+                            if has_cmp_op and cmp_decided_bounds(var r, cmp_op, cur_best.lo, cur_best.hi) {
+                                return move cur_best;
+                            }
                         }
                     }
                 }
             }
-            return move cur_best;
         }
+
+        if box_ivs.at(0) |biv0| {
+            if mids.at(0) |m0| {
+                var jenv_box_l = make_1d_jet_env(var r, thm_vars, biv0, 4);
+                let jl_box = eval_jet1d_or_zero(var r, spec, fc, var tc, lhs_id, var jenv_box_l, 4, widen_bits);
+                if jl_box.ok {
+                    var jenv_box_r = make_1d_jet_env(var r, thm_vars, biv0, 4);
+                    let jr_box = eval_jet1d_or_zero(var r, spec, fc, var tc, rhs_id, var jenv_box_r, 4, widen_bits);
+                    if jr_box.ok {
+                        let m_pt = iv_point(var r, m0);
+                        var jenv_mid_l = make_1d_jet_env(var r, thm_vars, m_pt, 3);
+                        let jl_mid = eval_jet1d_or_zero(var r, spec, fc, var tc, lhs_id, var jenv_mid_l, 3, widen_bits);
+                        if jl_mid.ok {
+                            var jenv_mid_r = make_1d_jet_env(var r, thm_vars, m_pt, 3);
+                            let jr_mid = eval_jet1d_or_zero(var r, spec, fc, var tc, rhs_id, var jenv_mid_r, 3, widen_bits);
+                            if jr_mid.ok {
+                                let c0 = jet_coeff_comb(var r, add_rhs, jl_mid.c, jr_mid.c, 0);
+                                let c1 = jet_coeff_comb(var r, add_rhs, jl_mid.c, jr_mid.c, 1);
+                                let c2 = jet_coeff_comb(var r, add_rhs, jl_mid.c, jr_mid.c, 2);
+                                let c3 = jet_coeff_comb(var r, add_rhs, jl_mid.c, jr_mid.c, 3);
+                                let c4_box = jet_coeff_comb(var r, add_rhs, jl_box.c, jr_box.c, 4);
+                                let dlo = bigint::rat_sub(var r, biv0.lo, m0);
+                                let dhi = bigint::rat_sub(var r, biv0.hi, m0);
+                                let abs_dlo = bigint::rat_abs(var r, dlo);
+                                let abs_dhi = bigint::rat_abs(var r, dhi);
+                                let rad = bigint::rat_max(var r, abs_dlo, abs_dhi);
+                                let rad_sq = bigint::rat_mul(var r, rad, rad);
+                                let rad_4 = bigint::rat_mul(var r, rad_sq, rad_sq);
+                                let dlo_sq = bigint::rat_mul(var r, dlo, dlo);
+                                let dlo_3 = bigint::rat_mul(var r, dlo_sq, dlo);
+                                let dhi_sq = bigint::rat_mul(var r, dhi, dhi);
+                                let dhi_3 = bigint::rat_mul(var r, dhi_sq, dhi);
+                                let q12 = quad_poly_bounds(var r, c1, c2, dlo, dhi, rad_sq);
+                                let delta = Interval { lo: move dlo, hi: move dhi };
+                                let d2_iv = Interval { lo: bigint::rat_zero(var r), hi: move rad_sq };
+                                let d3_iv = Interval { lo: move dlo_3, hi: move dhi_3 };
+                                let d4_iv = Interval { lo: bigint::rat_zero(var r), hi: move rad_4 };
+
+                                let m_c1 = iv_mul(var r, c1, delta);
+                                let lin_tangent = iv_add(var r, c0, m_c1);
+                                let t4_2 = iv_add(var r, c0, q12);
+                                let m_c3 = iv_mul(var r, c3, d3_iv);
+                                let t4_3 = iv_add(var r, t4_2, m_c3);
+                                let m_c4 = iv_mul(var r, c4_box, d4_iv);
+                                let t4 = iv_add(var r, t4_3, m_c4);
+                                ideal_lo = bigint::rat_max(var r, ideal_lo, t4.lo);
+                                ideal_hi = bigint::rat_min(var r, ideal_hi, t4.hi);
+                                cur_best = finalize_tight_bounds(var r, raw_comb, ideal_lo, ideal_hi, tot_err);
+                                if has_cmp_op and cmp_decided_bounds(var r, cmp_op, cur_best.lo, cur_best.hi) {
+                                    return move cur_best;
+                                }
+
+                                let q2 = bigint::rat_from_i64(var r, 2);
+                                let q3 = bigint::rat_from_i64(var r, 3);
+                                let q4 = bigint::rat_from_i64(var r, 4);
+                                let q6 = bigint::rat_from_i64(var r, 6);
+                                let q12_c = bigint::rat_from_i64(var r, 12);
+                                let two_iv = iv_point(var r, q2);
+                                let three_iv = iv_point(var r, q3);
+                                let four_iv = iv_point(var r, q4);
+                                let six_iv = iv_point(var r, q6);
+                                let twelve_iv = iv_point(var r, q12_c);
+
+                                let two_c2 = iv_mul(var r, two_iv, c2);
+                                let three_c3 = iv_mul(var r, three_iv, c3);
+                                let four_c4 = iv_mul(var r, four_iv, c4_box);
+                                let g1_m1 = iv_mul(var r, two_c2, delta);
+                                let g1_a = iv_add(var r, c1, g1_m1);
+                                let g1_m2 = iv_mul(var r, three_c3, d2_iv);
+                                let g1_b = iv_add(var r, g1_a, g1_m2);
+                                let g1_m3 = iv_mul(var r, four_c4, d3_iv);
+                                let g1_t3 = iv_add(var r, g1_b, g1_m3);
+
+                                let six_c3 = iv_mul(var r, six_iv, c3);
+                                let twelve_c4 = iv_mul(var r, twelve_iv, c4_box);
+                                let g2_m1 = iv_mul(var r, six_c3, delta);
+                                let g2_a = iv_add(var r, two_c2, g2_m1);
+                                let g2_m2 = iv_mul(var r, twelve_c4, d2_iv);
+                                let g2_t2 = iv_add(var r, g2_a, g2_m2);
+                                let g2_lo = bigint::rat_max(var r, g2_box.lo, g2_t2.lo);
+                                let g2_hi = bigint::rat_min(var r, g2_box.hi, g2_t2.hi);
+
+                                let mono_inc = bigint::rat_cmp(var r, g1_t3.lo, z) >= 0;
+                                let mono_dec = bigint::rat_cmp(var r, g1_t3.hi, z) <= 0;
+                                let is_conv = bigint::rat_cmp(var r, g2_lo, z) >= 0;
+                                let is_conc = bigint::rat_cmp(var r, g2_hi, z) <= 0;
+                                if is_conv {
+                                    ideal_lo = bigint::rat_max(var r, ideal_lo, lin_tangent.lo);
+                                }
+                                if is_conc {
+                                    ideal_hi = bigint::rat_min(var r, ideal_hi, lin_tangent.hi);
+                                }
+                                if is_conv or is_conc {
+                                    cur_best = finalize_tight_bounds(var r, raw_comb, ideal_lo, ideal_hi, tot_err);
+                                    if has_cmp_op and cmp_decided_bounds(var r, cmp_op, cur_best.lo, cur_best.hi) {
+                                        return move cur_best;
+                                    }
+                                }
+                                if mono_inc or mono_dec or is_conv or is_conc {
+                                    var b_left = array::with_capacity<Interval>(var r, 1);
+                                    let pt_l = iv_point(var r, biv0.lo);
+                                    b_left.push(var r, move pt_l);
+                                    var b_right = array::with_capacity<Interval>(var r, 1);
+                                    let pt_r = iv_point(var r, biv0.hi);
+                                    b_right.push(var r, move pt_r);
+                                    var env_a = make_box_ideal_env(var r, thm_vars, b_left);
+                                    let la = eval_ideal_or_zero(var r, spec, fc, var tc, lhs_id, var env_a, widen_bits);
+                                    let ra = eval_ideal_or_zero(var r, spec, fc, var tc, rhs_id, var env_a, widen_bits);
+                                    var env_b = make_box_ideal_env(var r, thm_vars, b_right);
+                                    let lb = eval_ideal_or_zero(var r, spec, fc, var tc, lhs_id, var env_b, widen_bits);
+                                    let rb = eval_ideal_or_zero(var r, spec, fc, var tc, rhs_id, var env_b, widen_bits);
+                                    if la.ok and ra.ok and lb.ok and rb.ok {
+                                        let ga = comb_iv_linear(var r, add_rhs, la.iv, ra.iv);
+                                        let gb = comb_iv_linear(var r, add_rhs, lb.iv, rb.iv);
+                                        if mono_inc {
+                                            ideal_lo = bigint::rat_max(var r, ideal_lo, ga.lo);
+                                            ideal_hi = bigint::rat_min(var r, ideal_hi, gb.hi);
+                                        } else if mono_dec {
+                                            ideal_lo = bigint::rat_max(var r, ideal_lo, gb.lo);
+                                            ideal_hi = bigint::rat_min(var r, ideal_hi, ga.hi);
+                                        } else {
+                                            if is_conv {
+                                                let end_hi = bigint::rat_max(var r, ga.hi, gb.hi);
+                                                ideal_hi = bigint::rat_min(var r, ideal_hi, end_hi);
+                                            }
+                                            if is_conc {
+                                                let end_lo = bigint::rat_min(var r, ga.lo, gb.lo);
+                                                ideal_lo = bigint::rat_max(var r, ideal_lo, end_lo);
+                                            }
+                                        }
+                                        cur_best = finalize_tight_bounds(var r, raw_comb, ideal_lo, ideal_hi, tot_err);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return move cur_best;
     }
 
     var ideal_env_mid = make_box_ideal_env(var r, thm_vars, b_mid);
     let l_mid = eval_ideal_or_zero(var r, spec, fc, var tc, lhs_id, var ideal_env_mid, widen_bits);
     let r_mid = eval_ideal_or_zero(var r, spec, fc, var tc, rhs_id, var ideal_env_mid, widen_bits);
     if l_mid.ok and r_mid.ok {
-        var mvt = iv_sub(var r, l_mid.iv, r_mid.iv);
+        var mvt = comb_iv_linear(var r, add_rhs, l_mid.iv, r_mid.iv);
         j = 0;
         while j < nvars {
             if box_ivs.at(j) |biv| {
@@ -6985,10 +8117,27 @@ fn tighten_smooth_diff(
         }
         ideal_lo = bigint::rat_max(var r, ideal_lo, mvt.lo);
         ideal_hi = bigint::rat_min(var r, ideal_hi, mvt.hi);
-        cur_best = finalize_tight_bounds(var r, raw_diff, ideal_lo, ideal_hi, tot_err);
+        cur_best = finalize_tight_bounds(var r, raw_comb, ideal_lo, ideal_hi, tot_err);
     }
 
     return move cur_best;
+}
+
+fn tighten_smooth_diff(
+    var r: mem::Region,
+    spec: NumSpec,
+    fc: FloatConsts,
+    var tc: TrigCache,
+    lhs_id: i64,
+    rhs_id: i64,
+    thm_vars: array::Array<NumVarDomain>,
+    box_ivs: array::Array<Interval>,
+    raw_diff: Interval,
+    widen_bits: i64,
+    has_cmp_op: bool,
+    cmp_op: NumOp,
+) -> Interval {
+    return tighten_smooth_linear(var r, spec, fc, var tc, lhs_id, rhs_id, false, thm_vars, box_ivs, raw_diff, widen_bits, has_cmp_op, cmp_op);
 }
 
 fn is_zero_crossing_abs(spec: NumSpec, eid: i64, iv: Interval) -> bool {
@@ -6998,6 +8147,15 @@ fn is_zero_crossing_abs(spec: NumSpec, eid: i64, iv: Interval) -> bool {
         }
     }
     return false;
+}
+
+fn expr_abs_arg(spec: NumSpec, eid: i64) -> i64 {
+    if spec.exprs.at(eid) |nd| {
+        if nd.op == NumOp::Abs {
+            return nd.a;
+        }
+    }
+    return -1;
 }
 
 fn eval_cmp_op(
@@ -7025,6 +8183,39 @@ fn eval_cmp_op(
     let raw_k = cmp_iv_kleene(var r, op, lr.iv, rr.iv);
     if raw_k != Kleene::Unknown or !use_top_ad {
         return bool_ok(var r, raw_k);
+    }
+    let lhs_abs_u = expr_abs_arg(spec, lhs_id);
+    let rhs_abs_u = expr_abs_arg(spec, rhs_id);
+    if ((op == NumOp::Le or op == NumOp::Lt) and lhs_abs_u >= 0) or ((op == NumOp::Ge or op == NumOp::Gt) and rhs_abs_u >= 0) {
+        let is_lhs_abs = op == NumOp::Le or op == NumOp::Lt;
+        let u_id = if is_lhs_abs { lhs_abs_u } else { rhs_abs_u };
+        let b_id = if is_lhs_abs { rhs_id } else { lhs_id };
+        let b_iv = if is_lhs_abs { iv_clone(var r, rr.iv) } else { iv_clone(var r, lr.iv) };
+        let abs_hi = if is_lhs_abs { bigint::rat_clone(var r, lr.iv.hi) } else { bigint::rat_clone(var r, rr.iv.hi) };
+        let strict = op == NumOp::Lt or op == NumOp::Gt;
+        let u_sym = Interval { lo: bigint::rat_neg(var r, abs_hi), hi: move abs_hi };
+        let cmp_pos = if strict { NumOp::Lt } else { NumOp::Le };
+        let cmp_neg = if strict { NumOp::Gt } else { NumOp::Ge };
+        let z0 = bigint::rat_zero(var r);
+
+        let raw_pos = iv_sub(var r, u_sym, b_iv);
+        let d_pos = tighten_smooth_linear(var r, spec, fc, var tc, u_id, b_id, false, thm_vars, top_box, raw_pos, widen_bits, true, cmp_pos);
+        if (!strict and bigint::rat_cmp(var r, d_pos.lo, z0) > 0) or (strict and bigint::rat_cmp(var r, d_pos.lo, z0) >= 0) {
+            return bool_ok(var r, Kleene::False);
+        }
+        let pos_ok = if strict { bigint::rat_cmp(var r, d_pos.hi, z0) < 0 } else { bigint::rat_cmp(var r, d_pos.hi, z0) <= 0 };
+
+        let raw_neg = iv_add(var r, u_sym, b_iv);
+        let d_neg = tighten_smooth_linear(var r, spec, fc, var tc, u_id, b_id, true, thm_vars, top_box, raw_neg, widen_bits, true, cmp_neg);
+        if (!strict and bigint::rat_cmp(var r, d_neg.hi, z0) < 0) or (strict and bigint::rat_cmp(var r, d_neg.hi, z0) <= 0) {
+            return bool_ok(var r, Kleene::False);
+        }
+        let neg_ok = if strict { bigint::rat_cmp(var r, d_neg.lo, z0) > 0 } else { bigint::rat_cmp(var r, d_neg.lo, z0) >= 0 };
+
+        if pos_ok and neg_ok {
+            return bool_ok(var r, Kleene::True);
+        }
+        return bool_ok(var r, Kleene::Unknown);
     }
     if is_zero_crossing_abs(spec, lhs_id, lr.iv) or is_zero_crossing_abs(spec, rhs_id, rr.iv) {
         return bool_ok(var r, raw_k);
@@ -9999,6 +11190,41 @@ pub fn parse_discover_spec(var r: mem::Region, src: []u8) -> ParseOptOut {
     return ParseOptOut { ok: true, ctx: move ctx, error_msg: string::new(var r) };
 }
 
+/// Stack-allocated trigonometric evaluation cache with zero region pointers for scratch-region branch-and-bound loops.
+pub struct OptCache {
+    tc: TrigCache,
+}
+
+/// Constructs an empty `OptCache` for `discover` branch-and-bound evaluation.
+pub fn new_opt_cache() -> OptCache {
+    return OptCache { tc: new_trig_cache() };
+}
+
+/// Evaluates an optimization goal's optional `requires` predicate over `box_ivs` using an explicit `OptCache`.
+pub fn eval_opt_requires_cached(
+    var r: mem::Region,
+    ctx: OptEvalCtx,
+    var cache: OptCache,
+    goal_idx: i64,
+    box_ivs: array::Array<Interval>,
+) -> BoolRes {
+    if ctx.goals.at(goal_idx) |g| {
+        if !g.has_req {
+            return bool_ok(var r, Kleene::True);
+        }
+        var env = make_box_val_env(var r, g.thm_vars, box_ivs);
+        let br = eval_bool_expr(var r, ctx.spec, ctx.fc, var cache.tc, g.req_expr, var env, g.thm_vars, box_ivs, true, g.widen_bits);
+        if br.val == Kleene::Unknown {
+            var cur = clone_box(var r, box_ivs);
+            if narrow_box_rec(var r, ctx.spec, ctx.fc, var cache.tc, g.thm_vars, g.req_expr, var cur, g.widen_bits) {
+                return bool_ok(var r, Kleene::False);
+            }
+        }
+        return move br;
+    }
+    return bool_dom_err(var r, true, "invalid optimization goal index");
+}
+
 /// Evaluates an optimization goal's optional `requires` predicate over `box_ivs`.
 pub fn eval_opt_requires(
     var r: mem::Region,
@@ -10023,28 +11249,139 @@ pub fn eval_opt_requires(
     return bool_dom_err(var r, true, "invalid optimization goal index");
 }
 
-/// Evaluates an optimization goal's objective over `box_ivs` using exact interval + AD centered-form + monotonicity + 2nd-order Taylor enclosure.
+/// Reports whether the optimization objective at `goal_idx` is a top-level `abs(u)` expression.
+pub fn opt_goal_is_abs(ctx: OptEvalCtx, goal_idx: i64) -> bool {
+    if ctx.goals.at(goal_idx) |g| {
+        return expr_abs_arg(ctx.spec, g.obj_expr) >= 0;
+    }
+    return false;
+}
+
+fn eval_opt_abs_inner_with_tc(
+    var r: mem::Region,
+    spec: NumSpec,
+    fc: FloatConsts,
+    goals: array::Array<OptGoalSpec>,
+    var tc: TrigCache,
+    goal_idx: i64,
+    box_ivs: array::Array<Interval>,
+) -> IvRes {
+    if goals.at(goal_idx) |g| {
+        let u_id = expr_abs_arg(spec, g.obj_expr);
+        if u_id < 0 {
+            return iv_err(var r, true, "goal objective is not abs(u)");
+        }
+        var eval_box = clone_box(var r, box_ivs);
+        if g.has_req {
+            let _ = narrow_box_rec(var r, spec, fc, var tc, g.thm_vars, g.req_expr, var eval_box, g.widen_bits);
+        }
+        var env = make_box_val_env(var r, g.thm_vars, eval_box);
+        let raw_u = eval_real_expr(var r, spec, fc, var tc, u_id, var env, g.thm_vars, eval_box, true, g.widen_bits);
+        if !raw_u.ok {
+            return move raw_u;
+        }
+        if is_zero_crossing_abs(spec, u_id, raw_u.iv) {
+            return move raw_u;
+        }
+        let tight_u = tighten_smooth_diff(var r, spec, fc, var tc, u_id, -1, g.thm_vars, eval_box, raw_u.iv, g.widen_bits, false, NumOp::Le);
+        return iv_ok(var r, move tight_u);
+    }
+    return iv_err(var r, true, "invalid optimization goal index");
+}
+
+/// Evaluates the smooth inner argument `u` of an `abs(u)` optimization objective over `box_ivs` using an explicit `OptCache`.
+pub fn eval_opt_abs_inner_box_cached(
+    var r: mem::Region,
+    ctx: OptEvalCtx,
+    var cache: OptCache,
+    goal_idx: i64,
+    box_ivs: array::Array<Interval>,
+) -> IvRes {
+    return eval_opt_abs_inner_with_tc(var r, ctx.spec, ctx.fc, ctx.goals, var cache.tc, goal_idx, box_ivs);
+}
+
+/// Evaluates the smooth inner argument `u` of an `abs(u)` optimization objective over `box_ivs` with full AD, monotonicity, and Taylor tightening.
+pub fn eval_opt_abs_inner_box(
+    var r: mem::Region,
+    var ctx: OptEvalCtx,
+    goal_idx: i64,
+    box_ivs: array::Array<Interval>,
+) -> IvRes {
+    return eval_opt_abs_inner_with_tc(var r, ctx.spec, ctx.fc, ctx.goals, var ctx.tc, goal_idx, box_ivs);
+}
+
+fn eval_opt_box_with_tc(
+    var r: mem::Region,
+    spec: NumSpec,
+    fc: FloatConsts,
+    goals: array::Array<OptGoalSpec>,
+    var tc: TrigCache,
+    goal_idx: i64,
+    box_ivs: array::Array<Interval>,
+) -> IvRes {
+    var is_abs = false;
+    if goals.at(goal_idx) |g| {
+        is_abs = expr_abs_arg(spec, g.obj_expr) >= 0;
+    }
+    if is_abs {
+        let u_res = eval_opt_abs_inner_with_tc(var r, spec, fc, goals, var tc, goal_idx, box_ivs);
+        if !u_res.ok {
+            return move u_res;
+        }
+        let abs_iv = iv_abs(var r, u_res.iv);
+        return iv_ok(var r, move abs_iv);
+    }
+    if goals.at(goal_idx) |g| {
+        var eval_box = clone_box(var r, box_ivs);
+        if g.has_req {
+            let _ = narrow_box_rec(var r, spec, fc, var tc, g.thm_vars, g.req_expr, var eval_box, g.widen_bits);
+        }
+        var env = make_box_val_env(var r, g.thm_vars, eval_box);
+        let raw = eval_real_expr(var r, spec, fc, var tc, g.obj_expr, var env, g.thm_vars, eval_box, true, g.widen_bits);
+        if !raw.ok {
+            return move raw;
+        }
+        if is_zero_crossing_abs(spec, g.obj_expr, raw.iv) {
+            return move raw;
+        }
+        let tight = tighten_smooth_diff(var r, spec, fc, var tc, g.obj_expr, -1, g.thm_vars, eval_box, raw.iv, g.widen_bits, false, NumOp::Le);
+        return iv_ok(var r, move tight);
+    }
+    return iv_err(var r, true, "invalid optimization goal index");
+}
+
+/// Evaluates an optimization goal's objective over `box_ivs` using an explicit `OptCache`.
+pub fn eval_opt_box_cached(
+    var r: mem::Region,
+    ctx: OptEvalCtx,
+    var cache: OptCache,
+    goal_idx: i64,
+    box_ivs: array::Array<Interval>,
+) -> IvRes {
+    return eval_opt_box_with_tc(var r, ctx.spec, ctx.fc, ctx.goals, var cache.tc, goal_idx, box_ivs);
+}
+
+/// Evaluates an optimization goal's objective over `box_ivs` using exact interval + AD centered-form + monotonicity + Taylor enclosure.
 pub fn eval_opt_box(
     var r: mem::Region,
     var ctx: OptEvalCtx,
     goal_idx: i64,
     box_ivs: array::Array<Interval>,
 ) -> IvRes {
+    return eval_opt_box_with_tc(var r, ctx.spec, ctx.fc, ctx.goals, var ctx.tc, goal_idx, box_ivs);
+}
+
+/// Evaluates an optimization goal's objective at a degenerate point box `pt_ivs` using an explicit `OptCache`.
+pub fn eval_opt_point_cached(
+    var r: mem::Region,
+    ctx: OptEvalCtx,
+    var cache: OptCache,
+    goal_idx: i64,
+    pt_ivs: array::Array<Interval>,
+) -> IvRes {
     if ctx.goals.at(goal_idx) |g| {
-        var eval_box = clone_box(var r, box_ivs);
-        if g.has_req {
-            let _ = narrow_box_rec(var r, ctx.spec, ctx.fc, var ctx.tc, g.thm_vars, g.req_expr, var eval_box, g.widen_bits);
-        }
-        var env = make_box_val_env(var r, g.thm_vars, eval_box);
-        let raw = eval_real_expr(var r, ctx.spec, ctx.fc, var ctx.tc, g.obj_expr, var env, g.thm_vars, eval_box, true, g.widen_bits);
-        if !raw.ok {
-            return move raw;
-        }
-        if is_zero_crossing_abs(ctx.spec, g.obj_expr, raw.iv) {
-            return move raw;
-        }
-        let tight = tighten_smooth_diff(var r, ctx.spec, ctx.fc, var ctx.tc, g.obj_expr, -1, g.thm_vars, eval_box, raw.iv, g.widen_bits, false, NumOp::Le);
-        return iv_ok(var r, move tight);
+        var env = make_box_val_env(var r, g.thm_vars, pt_ivs);
+        return eval_real_expr(var r, ctx.spec, ctx.fc, var cache.tc, g.obj_expr, var env, g.thm_vars, pt_ivs, false, g.widen_bits);
     }
     return iv_err(var r, true, "invalid optimization goal index");
 }
@@ -10063,6 +11400,122 @@ pub fn eval_opt_point(
     return iv_err(var r, true, "invalid optimization goal index");
 }
 
+fn suggest_expr_candidate_point(
+    var r: mem::Region,
+    spec: NumSpec,
+    fc: FloatConsts,
+    var tc: TrigCache,
+    thm_vars: array::Array<NumVarDomain>,
+    target_expr: i64,
+    widen_bits: i64,
+    box_ivs: array::Array<Interval>,
+    want_max: bool,
+) -> ?array::Array<Interval> {
+    let nvars = thm_vars.len();
+    if nvars == 0 or box_ivs.len() != nvars or !expr_can_be_smooth(spec, target_expr) {
+        return null;
+    }
+    var ad_env = make_box_ad_env_opts(var r, thm_vars, box_ivs, false);
+    let ad = eval_ad(var r, spec, fc, var tc, target_expr, var ad_env, nvars, widen_bits);
+    if !ad.smooth {
+        return null;
+    }
+    let z = bigint::rat_zero(var r);
+    var any_pinned = false;
+    var out = array::with_capacity<Interval>(var r, nvars);
+    var j: i64 = 0;
+    while j < nvars {
+        if box_ivs.at(j) |biv| {
+            if ad.grad.at(j) |gj| {
+                let non_pt = !bigint::rat_eq(biv.lo, biv.hi);
+                if non_pt and bigint::rat_cmp(var r, gj.lo, z) >= 0 {
+                    any_pinned = true;
+                    let chosen = if want_max { iv_point(var r, biv.hi) } else { iv_point(var r, biv.lo) };
+                    out.push(var r, move chosen);
+                } else if non_pt and bigint::rat_cmp(var r, gj.hi, z) <= 0 {
+                    any_pinned = true;
+                    let chosen = if want_max { iv_point(var r, biv.lo) } else { iv_point(var r, biv.hi) };
+                    out.push(var r, move chosen);
+                } else {
+                    let mid = bigint::rat_midpoint(var r, biv.lo, biv.hi);
+                    let mpt = iv_point(var r, mid);
+                    out.push(var r, move mpt);
+                }
+            }
+        }
+        j = j + 1;
+    }
+    if any_pinned {
+        return move out;
+    }
+    return null;
+}
+
+/// Proposes an endpoint-pinned candidate witness point for the inner smooth expression `u` of an `abs(u)` objective using an explicit `OptCache`.
+pub fn suggest_opt_abs_candidate_point_cached(
+    var r: mem::Region,
+    ctx: OptEvalCtx,
+    var cache: OptCache,
+    goal_idx: i64,
+    box_ivs: array::Array<Interval>,
+    want_max_u: bool,
+) -> ?array::Array<Interval> {
+    if ctx.goals.at(goal_idx) |g| {
+        let u_id = expr_abs_arg(ctx.spec, g.obj_expr);
+        if u_id >= 0 {
+            return suggest_expr_candidate_point(var r, ctx.spec, ctx.fc, var cache.tc, g.thm_vars, u_id, g.widen_bits, box_ivs, want_max_u);
+        }
+    }
+    return null;
+}
+
+/// Proposes an endpoint-pinned candidate witness point for the inner smooth expression `u` of an `abs(u)` objective along direction `want_max_u`.
+pub fn suggest_opt_abs_candidate_point(
+    var r: mem::Region,
+    var ctx: OptEvalCtx,
+    goal_idx: i64,
+    box_ivs: array::Array<Interval>,
+    want_max_u: bool,
+) -> ?array::Array<Interval> {
+    var has_goal = false;
+    var u_id: i64 = -1;
+    var wb: i64 = 128;
+    var tvars = array::new<NumVarDomain>(var r);
+    if ctx.goals.at(goal_idx) |g| {
+        u_id = expr_abs_arg(ctx.spec, g.obj_expr);
+        if u_id >= 0 {
+            has_goal = true;
+            wb = g.widen_bits;
+            var i: i64 = 0;
+            while g.thm_vars.at(i) |vd| {
+                let nm = string::from_bytes(var r, vd.name.as_bytes());
+                let dom = iv_clone(var r, vd.domain);
+                tvars.push(var r, NumVarDomain { name: move nm, domain: move dom });
+                i = i + 1;
+            }
+        }
+    }
+    if !has_goal {
+        return null;
+    }
+    return suggest_expr_candidate_point(var r, ctx.spec, ctx.fc, var ctx.tc, tvars, u_id, wb, box_ivs, want_max_u);
+}
+
+/// Proposes an endpoint-pinned candidate witness point using an explicit `OptCache`.
+pub fn suggest_opt_candidate_point_cached(
+    var r: mem::Region,
+    ctx: OptEvalCtx,
+    var cache: OptCache,
+    goal_idx: i64,
+    box_ivs: array::Array<Interval>,
+    want_max: bool,
+) -> ?array::Array<Interval> {
+    if ctx.goals.at(goal_idx) |g| {
+        return suggest_expr_candidate_point(var r, ctx.spec, ctx.fc, var cache.tc, g.thm_vars, g.obj_expr, g.widen_bits, box_ivs, want_max);
+    }
+    return null;
+}
+
 /// Uses AD gradient sign information on `box_ivs` to propose an endpoint-pinned candidate witness point when smooth monotonicity holds along at least one axis.
 pub fn suggest_opt_candidate_point(
     var r: mem::Region,
@@ -10071,46 +11524,26 @@ pub fn suggest_opt_candidate_point(
     box_ivs: array::Array<Interval>,
     want_max: bool,
 ) -> ?array::Array<Interval> {
+    var has_goal = false;
+    var obj_id: i64 = -1;
+    var wb: i64 = 128;
+    var tvars = array::new<NumVarDomain>(var r);
     if ctx.goals.at(goal_idx) |g| {
-        let nvars = g.thm_vars.len();
-        if nvars == 0 or box_ivs.len() != nvars or !expr_can_be_smooth(ctx.spec, g.obj_expr) {
-            return null;
-        }
-        var ad_env = make_box_ad_env_opts(var r, g.thm_vars, box_ivs, false);
-        let ad = eval_ad(var r, ctx.spec, ctx.fc, var ctx.tc, g.obj_expr, var ad_env, nvars, g.widen_bits);
-        if !ad.smooth {
-            return null;
-        }
-        let z = bigint::rat_zero(var r);
-        var any_pinned = false;
-        var out = array::with_capacity<Interval>(var r, nvars);
-        var j: i64 = 0;
-        while j < nvars {
-            if box_ivs.at(j) |biv| {
-                if ad.grad.at(j) |gj| {
-                    let non_pt = !bigint::rat_eq(biv.lo, biv.hi);
-                    if non_pt and bigint::rat_cmp(var r, gj.lo, z) >= 0 {
-                        any_pinned = true;
-                        let chosen = if want_max { iv_point(var r, biv.hi) } else { iv_point(var r, biv.lo) };
-                        out.push(var r, move chosen);
-                    } else if non_pt and bigint::rat_cmp(var r, gj.hi, z) <= 0 {
-                        any_pinned = true;
-                        let chosen = if want_max { iv_point(var r, biv.lo) } else { iv_point(var r, biv.hi) };
-                        out.push(var r, move chosen);
-                    } else {
-                        let mid = bigint::rat_midpoint(var r, biv.lo, biv.hi);
-                        let mpt = iv_point(var r, mid);
-                        out.push(var r, move mpt);
-                    }
-                }
-            }
-            j = j + 1;
-        }
-        if any_pinned {
-            return move out;
+        has_goal = true;
+        obj_id = g.obj_expr;
+        wb = g.widen_bits;
+        var i: i64 = 0;
+        while g.thm_vars.at(i) |vd| {
+            let nm = string::from_bytes(var r, vd.name.as_bytes());
+            let dom = iv_clone(var r, vd.domain);
+            tvars.push(var r, NumVarDomain { name: move nm, domain: move dom });
+            i = i + 1;
         }
     }
-    return null;
+    if !has_goal {
+        return null;
+    }
+    return suggest_expr_candidate_point(var r, ctx.spec, ctx.fc, var ctx.tc, tvars, obj_id, wb, box_ivs, want_max);
 }
 
 /// Formats a point box `{ x = ..., y = ... }` for an optimization goal.

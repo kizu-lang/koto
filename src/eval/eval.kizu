@@ -130,6 +130,7 @@ pub struct ExploreReport {
     pub const_vals: array::Array<i64>,
     pub nodes: array::Array<StateNode>,
     pub edges: array::Array<StateEdge>,
+    pub total_edges: i64,
     pub truncated: bool,
     pub eval_error: bool,
     pub eval_error_msg: string::String,
@@ -449,6 +450,53 @@ fn heap_set_add(var r: mem::Region, var heap: ValHeap, sid: i64, key: i64) -> i6
     return heap_intern_set(var r, var heap, move new_elems);
 }
 
+fn heap_set_remove(var r: mem::Region, var heap: ValHeap, sid: i64, key: i64) -> i64 {
+    var old_elems = array::new<i64>(var r);
+    var found = false;
+    var valid_set = false;
+    if sid >= 0 and sid < heap.kinds.len() {
+        var hk = HeapKind::Data;
+        if heap.kinds.get(sid) |k| { hk = k; }
+        if hk == HeapKind::SetInt {
+            valid_set = true;
+            var ssub: i64 = -1;
+            if heap.sub_idx.get(sid) |si| { ssub = si; }
+            if heap.sets.at(ssub) |sv| {
+                var i: i64 = 0;
+                while sv.elems.get(i) |ev| {
+                    if ev == key {
+                        found = true;
+                    } else {
+                        old_elems.push(var r, ev);
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    if valid_set and !found {
+        return sid;
+    }
+    return heap_intern_set(var r, var heap, move old_elems);
+}
+
+fn heap_set_size(heap: ValHeap, sid: i64) -> i64 {
+    if sid < 0 or sid >= heap.kinds.len() {
+        return 0;
+    }
+    var hk = HeapKind::Data;
+    if heap.kinds.get(sid) |k| { hk = k; }
+    if hk != HeapKind::SetInt {
+        return 0;
+    }
+    var ssub: i64 = -1;
+    if heap.sub_idx.get(sid) |si| { ssub = si; }
+    if heap.sets.at(ssub) |sv| {
+        return sv.elems.len();
+    }
+    return 0;
+}
+
 /// Looks up an explore domain binding index by name.
 pub fn find_bind_idx(spec: ast::Spec, name: []u8) -> i64 {
     var i: i64 = 0;
@@ -639,6 +687,22 @@ fn eval_expr_rec(
                 let sid = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
                 let key = eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err);
                 return heap_set_add(var r, var heap, sid, key);
+            },
+            SetRemove => {
+                let sid = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                let key = eval_expr_rec(var r, spec, node.b, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                return heap_set_remove(var r, var heap, sid, key);
+            },
+            SetSize => {
+                let sid = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                return heap_set_size(heap, sid);
+            },
+            LetExpr => {
+                let val = eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err);
+                var sub = clone_locals(var r, locals);
+                let lv = LocalVal { name: string::from_bytes(var r, node.name.as_bytes()), val: val };
+                sub.push(var r, move lv);
+                return eval_expr_rec(var r, spec, node.b, const_vals, pre, post, sub, var heap, depth, var eval_err);
             },
             Not => return if eval_expr_rec(var r, spec, node.a, const_vals, pre, post, locals, var heap, depth, var eval_err) == 0 { 1 } else { 0 },
             Neg => {
@@ -1296,12 +1360,35 @@ fn eval_const_only(
     return 0;
 }
 
+fn eval_locals_has(locals: array::Array<string::String>, name: []u8) -> bool {
+    var i: i64 = 0;
+    while locals.at(i) |ln| {
+        if mem::equal_bytes(ln.as_bytes(), name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn eval_locals_extend(var r: mem::Region, locals: array::Array<string::String>, name: []u8) -> array::Array<string::String> {
+    var out = array::new<string::String>(var r);
+    var i: i64 = 0;
+    while locals.at(i) |ln| {
+        let cp = string::from_bytes(var r, ln.as_bytes());
+        out.push(var r, move cp);
+        i = i + 1;
+    }
+    let added = string::from_bytes(var r, name);
+    out.push(var r, move added);
+    return move out;
+}
+
 fn expr_uses_state_var_rec(
+    var r: mem::Region,
     spec: ast::Spec,
     eid: i64,
-    allowed_local: []u8,
-    in_def: bool,
-    def_params: array::Array<ast::VarDecl>,
+    locals: array::Array<string::String>,
     var visited_defs: array::Array<bool>,
     depth: i64,
 ) -> bool {
@@ -1318,15 +1405,7 @@ fn expr_uses_state_var_rec(
             EnumLit => return false,
             SetEmpty => return false,
             VarRef => {
-                if in_def {
-                    var pi: i64 = 0;
-                    while def_params.at(pi) |pm| {
-                        if mem::equal_bytes(pm.name.as_bytes(), node.name.as_bytes()) {
-                            return false;
-                        }
-                        pi = pi + 1;
-                    }
-                } else if mem::len(allowed_local) > 0 and mem::equal_bytes(node.name.as_bytes(), allowed_local) {
+                if eval_locals_has(locals, node.name.as_bytes()) {
                     return false;
                 }
                 return ast::find_var(spec, node.name.as_bytes()) >= 0;
@@ -1339,7 +1418,7 @@ fn expr_uses_state_var_rec(
                 var k: i64 = 0;
                 while k < node.b {
                     if spec.expr_lists.get(node.a + k) |aid| {
-                        if expr_uses_state_var_rec(spec, aid, allowed_local, in_def, def_params, var visited_defs, depth) {
+                        if expr_uses_state_var_rec(var r, spec, aid, locals, var visited_defs, depth) {
                             return true;
                         }
                     }
@@ -1356,7 +1435,14 @@ fn expr_uses_state_var_rec(
                 }
                 if visited_defs.at_mut(di) |var slot| { slot = true; }
                 if spec.defs.at(di) |dd| {
-                    return expr_uses_state_var_rec(spec, dd.body_expr, "", true, dd.params, var visited_defs, depth + 1);
+                    var def_locals = array::new<string::String>(var r);
+                    var pi: i64 = 0;
+                    while dd.params.at(pi) |pm| {
+                        let pnm = string::from_bytes(var r, pm.name.as_bytes());
+                        def_locals.push(var r, move pnm);
+                        pi = pi + 1;
+                    }
+                    return expr_uses_state_var_rec(var r, spec, dd.body_expr, def_locals, var visited_defs, depth + 1);
                 }
                 return false;
             },
@@ -1364,7 +1450,7 @@ fn expr_uses_state_var_rec(
                 var k: i64 = 0;
                 while k < node.b {
                     if spec.expr_lists.get(node.a + k) |aid| {
-                        if expr_uses_state_var_rec(spec, aid, allowed_local, in_def, def_params, var visited_defs, depth) {
+                        if expr_uses_state_var_rec(var r, spec, aid, locals, var visited_defs, depth) {
                             return true;
                         }
                     }
@@ -1372,22 +1458,56 @@ fn expr_uses_state_var_rec(
                 }
                 return false;
             },
-            Forall => return expr_uses_state_var_rec(spec, node.c, allowed_local, in_def, def_params, var visited_defs, depth),
-            Exists => return expr_uses_state_var_rec(spec, node.c, allowed_local, in_def, def_params, var visited_defs, depth),
+            LetExpr => {
+                if expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth) {
+                    return true;
+                }
+                let sub_locals = eval_locals_extend(var r, locals, node.name.as_bytes());
+                return expr_uses_state_var_rec(var r, spec, node.b, sub_locals, var visited_defs, depth);
+            },
+            Forall => {
+                let sub_locals = eval_locals_extend(var r, locals, node.name.as_bytes());
+                return expr_uses_state_var_rec(var r, spec, node.c, sub_locals, var visited_defs, depth);
+            },
+            Exists => {
+                let sub_locals = eval_locals_extend(var r, locals, node.name.as_bytes());
+                return expr_uses_state_var_rec(var r, spec, node.c, sub_locals, var visited_defs, depth);
+            },
             Match => {
-                if expr_uses_state_var_rec(spec, node.a, allowed_local, in_def, def_params, var visited_defs, depth) {
+                if expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth) {
                     return true;
                 }
                 var k: i64 = 0;
                 while k < node.c {
                     if spec.match_arms.at(node.b + k) |arm| {
                         if !arm.is_wildcard and !arm.is_ctor_pat {
-                            if expr_uses_state_var_rec(spec, arm.pat_expr, allowed_local, in_def, def_params, var visited_defs, depth) {
+                            if expr_uses_state_var_rec(var r, spec, arm.pat_expr, locals, var visited_defs, depth) {
                                 return true;
                             }
                         }
-                        if expr_uses_state_var_rec(spec, arm.body_expr, allowed_local, in_def, def_params, var visited_defs, depth) {
-                            return true;
+                        if arm.is_ctor_pat and arm.bind_len > 0 {
+                            var arm_locals = array::new<string::String>(var r);
+                            var li: i64 = 0;
+                            while locals.at(li) |ln| {
+                                let cp = string::from_bytes(var r, ln.as_bytes());
+                                arm_locals.push(var r, move cp);
+                                li = li + 1;
+                            }
+                            var bi: i64 = 0;
+                            while bi < arm.bind_len {
+                                if spec.name_lists.at(arm.bind_start + bi) |bn| {
+                                    let bnm = string::from_bytes(var r, bn.as_bytes());
+                                    arm_locals.push(var r, move bnm);
+                                }
+                                bi = bi + 1;
+                            }
+                            if expr_uses_state_var_rec(var r, spec, arm.body_expr, arm_locals, var visited_defs, depth) {
+                                return true;
+                            }
+                        } else {
+                            if expr_uses_state_var_rec(var r, spec, arm.body_expr, locals, var visited_defs, depth) {
+                                return true;
+                            }
                         }
                     }
                     k = k + 1;
@@ -1395,9 +1515,9 @@ fn expr_uses_state_var_rec(
                 return false;
             },
             _ => {
-                return expr_uses_state_var_rec(spec, node.a, allowed_local, in_def, def_params, var visited_defs, depth)
-                    or expr_uses_state_var_rec(spec, node.b, allowed_local, in_def, def_params, var visited_defs, depth)
-                    or expr_uses_state_var_rec(spec, node.c, allowed_local, in_def, def_params, var visited_defs, depth);
+                return expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth)
+                    or expr_uses_state_var_rec(var r, spec, node.b, locals, var visited_defs, depth)
+                    or expr_uses_state_var_rec(var r, spec, node.c, locals, var visited_defs, depth);
             },
         }
     }
@@ -1411,8 +1531,12 @@ fn expr_uses_state_var(var r: mem::Region, spec: ast::Spec, eid: i64, allowed_lo
         visited.push(var r, false);
         i = i + 1;
     }
-    let empty_params = array::new<ast::VarDecl>(var r);
-    return expr_uses_state_var_rec(spec, eid, allowed_local, false, empty_params, var visited, 0);
+    var locals = array::new<string::String>(var r);
+    if mem::len(allowed_local) > 0 {
+        let anm = string::from_bytes(var r, allowed_local);
+        locals.push(var r, move anm);
+    }
+    return expr_uses_state_var_rec(var r, spec, eid, locals, var visited, 0);
 }
 
 fn array_contains_i64(arr: array::Array<i64>, target: i64) -> bool {
@@ -2919,27 +3043,54 @@ fn check_single_liveness(
 fn run_bfs_core(
     var r: mem::Region,
     spec: ast::Spec,
-    override_idx: i64,
     mutant_idx: i64,
     record_edges: bool,
     stop_on_fail_inv: []u8,
 ) -> ExploreReport {
     var heap = new_val_heap(var r);
-    let const_vals = resolve_consts_in_heap(var r, spec, var heap);
+    var const_vals = resolve_consts_in_heap(var r, spec, var heap);
     var init_truncated = false;
     var eval_err = false;
-    let init_states = enumerate_init_states_core(var r, spec, const_vals, var heap, var init_truncated, var eval_err);
     let empty_locals = array::new<LocalVal>(var r);
 
+    if mutant_idx >= 0 {
+        let empty_state = array::new<i64>(var r);
+        if spec.mutants.at(mutant_idx) |mut_decl| {
+            var coi: i64 = 0;
+            while mut_decl.override_consts.at(coi) |co| {
+                let cidx = ast::find_const(spec, co.name.as_bytes());
+                if cidx >= 0 {
+                    let cval = eval_expr_rec(var r, spec, co.expr_id, const_vals, empty_state, empty_state, empty_locals, var heap, 0, var eval_err);
+                    if const_vals.at_mut(cidx) |var slot| {
+                        slot = cval;
+                    }
+                }
+                coi = coi + 1;
+            }
+        }
+    }
+
+    let init_states = enumerate_init_states_core(var r, spec, const_vals, var heap, var init_truncated, var eval_err);
+
+    var action_ov_idx = array::new<i64>(var r);
     var action_is_fair = array::new<bool>(var r);
     var fai: i64 = 0;
     while spec.actions.at(fai) |act| {
+        var ov_pos: i64 = -1;
         var is_fair = act.is_fair;
-        if fai == override_idx and mutant_idx >= 0 {
+        if mutant_idx >= 0 {
             if spec.mutants.at(mutant_idx) |mut_decl| {
-                is_fair = mut_decl.override_action.is_fair;
+                var oai: i64 = 0;
+                while mut_decl.override_actions.at(oai) |oa| {
+                    if mem::equal_bytes(act.name.as_bytes(), oa.name.as_bytes()) {
+                        ov_pos = oai;
+                        is_fair = oa.is_fair;
+                    }
+                    oai = oai + 1;
+                }
             }
         }
+        action_ov_idx.push(var r, ov_pos);
         action_is_fair.push(var r, is_fair);
         fai = fai + 1;
     }
@@ -2952,6 +3103,7 @@ fn run_bfs_core(
 
     var nodes = array::new<StateNode>(var r);
     var edges = array::new<StateEdge>(var r);
+    var total_edges: i64 = 0;
     var state_keys = array::new<string::String>(var r);
     var seen = map::new<[]u8, i64>(var r);
     var queue = array::new<i64>(var r);
@@ -3085,9 +3237,13 @@ fn run_bfs_core(
         var ai: i64 = 0;
         while ai < spec.actions.len() and !stop_now {
             var steps = array::new<StepCandidate>(var r);
-            if ai == override_idx and mutant_idx >= 0 {
+            var ov_pos: i64 = -1;
+            if action_ov_idx.get(ai) |op| { ov_pos = op; }
+            if ov_pos >= 0 and mutant_idx >= 0 {
                 if spec.mutants.at(mutant_idx) |mut_decl| {
-                    steps = collect_action_steps_core(var r, spec, mut_decl.override_action, const_vals, cur_vals, var heap, var eval_err);
+                    if mut_decl.override_actions.at(ov_pos) |oa| {
+                        steps = collect_action_steps_core(var r, spec, oa, const_vals, cur_vals, var heap, var eval_err);
+                    }
                 }
             } else {
                 if spec.actions.at(ai) |act| {
@@ -3189,6 +3345,7 @@ fn run_bfs_core(
                         }
                     }
                     if to_id >= 0 {
+                        total_edges = total_edges + 1;
                         if record_edges and edges.len() < 4000 {
                             let ed = StateEdge {
                                 from_id: cur_id,
@@ -3283,6 +3440,7 @@ fn run_bfs_core(
         const_vals: move const_vals,
         nodes: move nodes,
         edges: move edges,
+        total_edges: total_edges,
         truncated: truncated,
         eval_error: eval_err,
         eval_error_msg: move err_msg,
@@ -3295,21 +3453,13 @@ fn run_bfs_core(
 
 /// Runs explicit-state BFS exploration, reachability, liveness, and mutant checks.
 pub fn explore(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
-    var report = run_bfs_core(var r, spec, -1, -1, true, "");
+    var report = run_bfs_core(var r, spec, -1, true, "");
     var mi: i64 = 0;
     while spec.mutants.at(mi) |mut_decl| {
-        var ov_idx: i64 = -1;
-        var ai: i64 = 0;
-        while spec.actions.at(ai) |act| {
-            if mem::equal_bytes(act.name.as_bytes(), mut_decl.override_action.name.as_bytes()) {
-                ov_idx = ai;
-            }
-            ai = ai + 1;
-        }
         let expect_bytes = mut_decl.expect_fail.as_bytes();
         let is_liveness_target = ast::find_liveness(spec, expect_bytes) >= 0;
         let stop_inv = if is_liveness_target { "" } else { expect_bytes };
-        var mrep = run_bfs_core(var r, spec, ov_idx, mi, false, stop_inv);
+        var mrep = run_bfs_core(var r, spec, mi, false, stop_inv);
         if mrep.eval_error and !report.eval_error {
             report.eval_error = true;
             report.eval_error_msg = string::from_bytes(var r, mrep.eval_error_msg.as_bytes());

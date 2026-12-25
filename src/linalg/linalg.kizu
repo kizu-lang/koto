@@ -1,0 +1,1307 @@
+import std::array;
+import std::float;
+import std::math;
+import std::mem;
+import std::string;
+
+/// Closed outward-rounded IEEE-754 binary64 interval `[lo, hi]` with invariant `lo <= hi`.
+pub struct F64Iv {
+    pub lo: f64,
+    pub hi: f64,
+}
+
+/// Verified eigenvalue and ground-state energy certificate for a real symmetric Hamiltonian or matrix.
+pub struct EigenCert {
+    pub ok: bool,
+    pub dim: i64,
+    pub rayleigh: F64Iv,
+    pub residual_norm_hi: f64,
+    pub eig_lo: f64,
+    pub eig_hi: f64,
+    pub gap_certified: bool,
+    pub temple_lo: f64,
+    pub error_msg: string::String,
+}
+
+fn sign_bit_u64() -> u64 {
+    return cast<u64>(1) << 63;
+}
+
+fn mag_mask_u64() -> u64 {
+    return sign_bit_u64() - 1;
+}
+
+fn pos_inf_bits_u64() -> u64 {
+    return cast<u64>(2047) << 52;
+}
+
+fn neg_inf_bits_u64() -> u64 {
+    return sign_bit_u64() | pos_inf_bits_u64();
+}
+
+fn nan_f64() -> f64 {
+    return float::from_bits(pos_inf_bits_u64() | (cast<u64>(1) << 51));
+}
+
+fn norm_zero_f64(x: f64) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    return x;
+}
+
+/// Reports whether `x` is a finite IEEE-754 binary64 number (neither NaN nor +/-Inf).
+pub fn is_finite_f64(x: f64) -> bool {
+    return !float::is_nan(x) and !float::is_infinite(x);
+}
+
+/// Returns the greatest IEEE-754 binary64 value strictly less than `x` (IEEE-754 `nextDown`).
+pub fn next_down_f64(x: f64) -> f64 {
+    if float::is_nan(x) {
+        return x;
+    }
+    let b = float::bits(x);
+    if b == neg_inf_bits_u64() {
+        return x;
+    }
+    if (b & mag_mask_u64()) == 0 {
+        return float::from_bits(sign_bit_u64() | 1);
+    }
+    if (b & sign_bit_u64()) == 0 {
+        return norm_zero_f64(float::from_bits(b - 1));
+    }
+    return float::from_bits(b + 1);
+}
+
+/// Returns the least IEEE-754 binary64 value strictly greater than `x` (IEEE-754 `nextUp`).
+pub fn next_up_f64(x: f64) -> f64 {
+    if float::is_nan(x) {
+        return x;
+    }
+    let b = float::bits(x);
+    if b == pos_inf_bits_u64() {
+        return x;
+    }
+    if (b & mag_mask_u64()) == 0 {
+        return float::from_bits(1);
+    }
+    if (b & sign_bit_u64()) == 0 {
+        return float::from_bits(b + 1);
+    }
+    return norm_zero_f64(float::from_bits(b - 1));
+}
+
+fn f64iv_nan() -> F64Iv {
+    let qn = nan_f64();
+    return F64Iv { lo: qn, hi: qn };
+}
+
+/// Reports whether `a` is a non-NaN ordered interval `a.lo <= a.hi`.
+pub fn f64iv_is_valid(a: F64Iv) -> bool {
+    return !float::is_nan(a.lo) and !float::is_nan(a.hi) and a.lo <= a.hi;
+}
+
+/// Reports whether `a` is a valid bounded interval with finite `lo` and `hi` endpoints.
+pub fn f64iv_is_finite(a: F64Iv) -> bool {
+    return is_finite_f64(a.lo) and is_finite_f64(a.hi) and a.lo <= a.hi;
+}
+
+/// Constructs a degenerate point interval `[x, x]`.
+pub fn f64iv_point(x: f64) -> F64Iv {
+    if float::is_nan(x) {
+        return f64iv_nan();
+    }
+    let nx = norm_zero_f64(x);
+    return F64Iv { lo: nx, hi: nx };
+}
+
+/// Constructs an ordered interval `[min(lo, hi), max(lo, hi)]` (or NaN interval if either endpoint is NaN).
+pub fn f64iv_make(lo: f64, hi: f64) -> F64Iv {
+    if float::is_nan(lo) or float::is_nan(hi) {
+        return f64iv_nan();
+    }
+    let nlo = norm_zero_f64(lo);
+    let nhi = norm_zero_f64(hi);
+    if nlo <= nhi {
+        return F64Iv { lo: nlo, hi: nhi };
+    }
+    return F64Iv { lo: nhi, hi: nlo };
+}
+
+/// Reports whether `x` lies inside the closed interval `a`.
+pub fn f64iv_contains(a: F64Iv, x: f64) -> bool {
+    if !f64iv_is_valid(a) or float::is_nan(x) {
+        return false;
+    }
+    return a.lo <= x and x <= a.hi;
+}
+
+/// Computes an outward-rounded upper bound on the width `a.hi - a.lo` of `a`.
+pub fn f64iv_width(a: F64Iv) -> f64 {
+    if !f64iv_is_valid(a) {
+        return nan_f64();
+    }
+    if !f64iv_is_finite(a) {
+        return float::from_bits(pos_inf_bits_u64());
+    }
+    if a.lo == a.hi {
+        return 0.0;
+    }
+    return sub_up(a.hi, a.lo);
+}
+
+/// Computes an overflow-safe floating-point midpoint approximation of `a`.
+pub fn f64iv_mid(a: F64Iv) -> f64 {
+    if !f64iv_is_valid(a) {
+        return nan_f64();
+    }
+    if !f64iv_is_finite(a) {
+        if float::is_infinite(a.lo) and float::is_infinite(a.hi) and a.lo != a.hi {
+            return 0.0;
+        }
+        return if float::is_infinite(a.lo) { a.lo } else { a.hi };
+    }
+    if a.lo == a.hi {
+        return a.lo;
+    }
+    return norm_zero_f64(0.5 * a.lo + 0.5 * a.hi);
+}
+
+fn add_down(a: f64, b: f64) -> f64 {
+    if float::is_nan(a) or float::is_nan(b) {
+        return nan_f64();
+    }
+    if a == 0.0 {
+        return norm_zero_f64(b);
+    }
+    if b == 0.0 {
+        return norm_zero_f64(a);
+    }
+    let s = a + b;
+    if float::is_nan(s) {
+        return s;
+    }
+    return next_down_f64(s);
+}
+
+fn add_up(a: f64, b: f64) -> f64 {
+    if float::is_nan(a) or float::is_nan(b) {
+        return nan_f64();
+    }
+    if a == 0.0 {
+        return norm_zero_f64(b);
+    }
+    if b == 0.0 {
+        return norm_zero_f64(a);
+    }
+    let s = a + b;
+    if float::is_nan(s) {
+        return s;
+    }
+    return next_up_f64(s);
+}
+
+fn sub_down(a: f64, b: f64) -> f64 {
+    if float::is_nan(a) or float::is_nan(b) {
+        return nan_f64();
+    }
+    if b == 0.0 {
+        return norm_zero_f64(a);
+    }
+    if a == 0.0 {
+        return norm_zero_f64(0.0 - b);
+    }
+    let d = a - b;
+    if float::is_nan(d) {
+        return d;
+    }
+    return next_down_f64(d);
+}
+
+fn sub_up(a: f64, b: f64) -> f64 {
+    if float::is_nan(a) or float::is_nan(b) {
+        return nan_f64();
+    }
+    if b == 0.0 {
+        return norm_zero_f64(a);
+    }
+    if a == 0.0 {
+        return norm_zero_f64(0.0 - b);
+    }
+    let d = a - b;
+    if float::is_nan(d) {
+        return d;
+    }
+    return next_up_f64(d);
+}
+
+fn mul_down(a: f64, b: f64) -> f64 {
+    if float::is_nan(a) or float::is_nan(b) {
+        return nan_f64();
+    }
+    if (a == 0.0 and is_finite_f64(b)) or (b == 0.0 and is_finite_f64(a)) {
+        return 0.0;
+    }
+    let p = a * b;
+    if float::is_nan(p) {
+        return p;
+    }
+    return next_down_f64(p);
+}
+
+fn mul_up(a: f64, b: f64) -> f64 {
+    if float::is_nan(a) or float::is_nan(b) {
+        return nan_f64();
+    }
+    if (a == 0.0 and is_finite_f64(b)) or (b == 0.0 and is_finite_f64(a)) {
+        return 0.0;
+    }
+    let p = a * b;
+    if float::is_nan(p) {
+        return p;
+    }
+    return next_up_f64(p);
+}
+
+fn div_down(a: f64, b: f64) -> f64 {
+    if float::is_nan(a) or float::is_nan(b) or b == 0.0 {
+        return nan_f64();
+    }
+    if a == 0.0 and is_finite_f64(b) {
+        return 0.0;
+    }
+    let q = a / b;
+    if float::is_nan(q) {
+        return q;
+    }
+    return next_down_f64(q);
+}
+
+fn div_up(a: f64, b: f64) -> f64 {
+    if float::is_nan(a) or float::is_nan(b) or b == 0.0 {
+        return nan_f64();
+    }
+    if a == 0.0 and is_finite_f64(b) {
+        return 0.0;
+    }
+    let q = a / b;
+    if float::is_nan(q) {
+        return q;
+    }
+    return next_up_f64(q);
+}
+
+/// Computes exact interval negation `[-a.hi, -a.lo]`.
+pub fn f64iv_neg(a: F64Iv) -> F64Iv {
+    if !f64iv_is_valid(a) {
+        return f64iv_nan();
+    }
+    return F64Iv {
+        lo: norm_zero_f64(0.0 - a.hi),
+        hi: norm_zero_f64(0.0 - a.lo),
+    };
+}
+
+/// Computes outward-rounded interval addition `a + b`.
+pub fn f64iv_add(a: F64Iv, b: F64Iv) -> F64Iv {
+    if !f64iv_is_valid(a) or !f64iv_is_valid(b) {
+        return f64iv_nan();
+    }
+    let lo = add_down(a.lo, b.lo);
+    let hi = add_up(a.hi, b.hi);
+    if float::is_nan(lo) or float::is_nan(hi) {
+        return f64iv_nan();
+    }
+    return F64Iv { lo: lo, hi: hi };
+}
+
+/// Computes outward-rounded interval subtraction `a - b`.
+pub fn f64iv_sub(a: F64Iv, b: F64Iv) -> F64Iv {
+    if !f64iv_is_valid(a) or !f64iv_is_valid(b) {
+        return f64iv_nan();
+    }
+    let lo = sub_down(a.lo, b.hi);
+    let hi = sub_up(a.hi, b.lo);
+    if float::is_nan(lo) or float::is_nan(hi) {
+        return f64iv_nan();
+    }
+    return F64Iv { lo: lo, hi: hi };
+}
+
+/// Computes outward-rounded interval multiplication `a * b` over all sign combinations.
+pub fn f64iv_mul(a: F64Iv, b: F64Iv) -> F64Iv {
+    if !f64iv_is_valid(a) or !f64iv_is_valid(b) {
+        return f64iv_nan();
+    }
+    if (a.lo == 0.0 and a.hi == 0.0 and f64iv_is_finite(b)) or (b.lo == 0.0 and b.hi == 0.0 and f64iv_is_finite(a)) {
+        return F64Iv { lo: 0.0, hi: 0.0 };
+    }
+    var lo = 0.0;
+    var hi = 0.0;
+    if a.lo >= 0.0 {
+        if b.lo >= 0.0 {
+            lo = mul_down(a.lo, b.lo);
+            hi = mul_up(a.hi, b.hi);
+        } else if b.hi <= 0.0 {
+            lo = mul_down(a.hi, b.lo);
+            hi = mul_up(a.lo, b.hi);
+        } else {
+            lo = mul_down(a.hi, b.lo);
+            hi = mul_up(a.hi, b.hi);
+        }
+    } else if a.hi <= 0.0 {
+        if b.lo >= 0.0 {
+            lo = mul_down(a.lo, b.hi);
+            hi = mul_up(a.hi, b.lo);
+        } else if b.hi <= 0.0 {
+            lo = mul_down(a.hi, b.hi);
+            hi = mul_up(a.lo, b.lo);
+        } else {
+            lo = mul_down(a.lo, b.hi);
+            hi = mul_up(a.lo, b.lo);
+        }
+    } else {
+        if b.lo >= 0.0 {
+            lo = mul_down(a.lo, b.hi);
+            hi = mul_up(a.hi, b.hi);
+        } else if b.hi <= 0.0 {
+            lo = mul_down(a.hi, b.lo);
+            hi = mul_up(a.lo, b.lo);
+        } else {
+            let l1 = mul_down(a.lo, b.hi);
+            let l2 = mul_down(a.hi, b.lo);
+            let h1 = mul_up(a.lo, b.lo);
+            let h2 = mul_up(a.hi, b.hi);
+            if float::is_nan(l1) or float::is_nan(l2) or float::is_nan(h1) or float::is_nan(h2) {
+                return f64iv_nan();
+            }
+            lo = if l1 < l2 { l1 } else { l2 };
+            hi = if h1 > h2 { h1 } else { h2 };
+        }
+    }
+    if float::is_nan(lo) or float::is_nan(hi) {
+        return f64iv_nan();
+    }
+    return F64Iv { lo: lo, hi: hi };
+}
+
+fn f64iv_sqr(a: F64Iv) -> F64Iv {
+    if !f64iv_is_valid(a) {
+        return f64iv_nan();
+    }
+    if a.lo >= 0.0 {
+        let lo0 = mul_down(a.lo, a.lo);
+        let lo = if lo0 < 0.0 { 0.0 } else { lo0 };
+        let hi = mul_up(a.hi, a.hi);
+        return F64Iv { lo: lo, hi: hi };
+    }
+    if a.hi <= 0.0 {
+        let lo0 = mul_down(a.hi, a.hi);
+        let lo = if lo0 < 0.0 { 0.0 } else { lo0 };
+        let hi = mul_up(a.lo, a.lo);
+        return F64Iv { lo: lo, hi: hi };
+    }
+    let m1 = 0.0 - a.lo;
+    let m = if m1 > a.hi { m1 } else { a.hi };
+    return F64Iv { lo: 0.0, hi: mul_up(m, m) };
+}
+
+/// Computes outward-rounded interval division `a / b`, returning `null` if `0 in b` or inputs are invalid.
+pub fn f64iv_div(a: F64Iv, b: F64Iv) -> ?F64Iv {
+    if !f64iv_is_valid(a) or !f64iv_is_valid(b) {
+        return null;
+    }
+    if b.lo <= 0.0 and 0.0 <= b.hi {
+        return null;
+    }
+    var lo = 0.0;
+    var hi = 0.0;
+    if b.lo > 0.0 {
+        if a.lo >= 0.0 {
+            lo = div_down(a.lo, b.hi);
+            hi = div_up(a.hi, b.lo);
+        } else if a.hi <= 0.0 {
+            lo = div_down(a.lo, b.lo);
+            hi = div_up(a.hi, b.hi);
+        } else {
+            lo = div_down(a.lo, b.lo);
+            hi = div_up(a.hi, b.lo);
+        }
+    } else {
+        if a.lo >= 0.0 {
+            lo = div_down(a.hi, b.hi);
+            hi = div_up(a.lo, b.lo);
+        } else if a.hi <= 0.0 {
+            lo = div_down(a.hi, b.lo);
+            hi = div_up(a.lo, b.hi);
+        } else {
+            lo = div_down(a.hi, b.hi);
+            hi = div_up(a.lo, b.hi);
+        }
+    }
+    if float::is_nan(lo) or float::is_nan(hi) or lo > hi {
+        return null;
+    }
+    return F64Iv { lo: lo, hi: hi };
+}
+
+/// Computes outward-rounded interval square root `sqrt(a)`, returning `null` if `a.lo < 0` or `a` is invalid.
+pub fn f64iv_sqrt(a: F64Iv) -> ?F64Iv {
+    if !f64iv_is_valid(a) or a.lo < 0.0 {
+        return null;
+    }
+    var lo = 0.0;
+    if a.lo > 0.0 {
+        if float::is_infinite(a.lo) {
+            lo = a.lo;
+        } else {
+            let s_lo = next_down_f64(math::sqrt<f64>(a.lo));
+            lo = if s_lo < 0.0 { 0.0 } else { s_lo };
+        }
+    }
+    var hi = 0.0;
+    if a.hi > 0.0 {
+        if float::is_infinite(a.hi) {
+            hi = a.hi;
+        } else {
+            hi = next_up_f64(math::sqrt<f64>(a.hi));
+        }
+    }
+    if float::is_nan(lo) or float::is_nan(hi) or lo > hi {
+        return null;
+    }
+    return F64Iv { lo: lo, hi: hi };
+}
+
+/// Computes exact interval absolute value `|a|`.
+pub fn f64iv_abs(a: F64Iv) -> F64Iv {
+    if !f64iv_is_valid(a) {
+        return f64iv_nan();
+    }
+    if a.lo >= 0.0 {
+        return a;
+    }
+    if a.hi <= 0.0 {
+        return f64iv_neg(a);
+    }
+    let nlo = norm_zero_f64(0.0 - a.lo);
+    let hi = if nlo > a.hi { nlo } else { a.hi };
+    return F64Iv { lo: 0.0, hi: hi };
+}
+
+/// Converts a flat `Array<f64>` into an `Array<F64Iv>` of exact point intervals.
+pub fn f64iv_from_f64_array(var r: mem::Region, vals: array::Array<f64>) -> array::Array<F64Iv> {
+    var out = array::with_capacity<F64Iv>(var r, vals.len());
+    var i: i64 = 0;
+    while vals.get(i) |v| {
+        out.push(var r, f64iv_point(v));
+        i = i + 1;
+    }
+    return move out;
+}
+
+/// Computes outward-rounded interval inner product `sum_i a[i] * b[i]`.
+pub fn f64iv_dot(a: array::Array<F64Iv>, b: array::Array<F64Iv>) -> ?F64Iv {
+    let n = a.len();
+    if n != b.len() {
+        return null;
+    }
+    var acc = F64Iv { lo: 0.0, hi: 0.0 };
+    var i: i64 = 0;
+    while i < n {
+        let ai = a.get_or_panic(i);
+        let bi = b.get_or_panic(i);
+        let prod = f64iv_mul(ai, bi);
+        acc = f64iv_add(acc, prod);
+        if !f64iv_is_valid(acc) {
+            return null;
+        }
+        i = i + 1;
+    }
+    return acc;
+}
+
+/// Computes outward-rounded squared Euclidean norm `sum_i a[i]^2` with non-negative lower bound.
+pub fn f64iv_norm2_sq(a: array::Array<F64Iv>) -> ?F64Iv {
+    let n = a.len();
+    var acc = F64Iv { lo: 0.0, hi: 0.0 };
+    var i: i64 = 0;
+    while i < n {
+        let ai = a.get_or_panic(i);
+        let sq = f64iv_sqr(ai);
+        acc = f64iv_add(acc, sq);
+        if !f64iv_is_valid(acc) {
+            return null;
+        }
+        i = i + 1;
+    }
+    if acc.lo < 0.0 {
+        acc = F64Iv { lo: 0.0, hi: acc.hi };
+    }
+    return acc;
+}
+
+/// Computes outward-rounded dense matrix-vector product `mat * vec` for a flat `n x n` `Array<F64Iv>` matrix.
+pub fn f64iv_matvec(
+    var r: mem::Region,
+    n: i64,
+    mat: array::Array<F64Iv>,
+    vec: array::Array<F64Iv>,
+) -> array::Array<F64Iv> {
+    if n <= 0 or n > 100000 or mat.len() != n * n or vec.len() != n {
+        return array::new<F64Iv>(var r);
+    }
+    var out = array::with_capacity<F64Iv>(var r, n);
+    var i: i64 = 0;
+    while i < n {
+        let row_off = i * n;
+        var acc = F64Iv { lo: 0.0, hi: 0.0 };
+        var j: i64 = 0;
+        while j < n {
+            let mij = mat.get_or_panic(row_off + j);
+            let vj = vec.get_or_panic(j);
+            acc = f64iv_add(acc, f64iv_mul(mij, vj));
+            j = j + 1;
+        }
+        out.push(var r, acc);
+        i = i + 1;
+    }
+    return move out;
+}
+
+/// Computes outward-rounded dense matrix-vector product `mat_f64 * vec` for a flat `n x n` `Array<f64>` matrix.
+pub fn f64iv_matvec_f64(
+    var r: mem::Region,
+    n: i64,
+    mat_f64: array::Array<f64>,
+    vec: array::Array<F64Iv>,
+) -> array::Array<F64Iv> {
+    if n <= 0 or n > 100000 or mat_f64.len() != n * n or vec.len() != n {
+        return array::new<F64Iv>(var r);
+    }
+    var out = array::with_capacity<F64Iv>(var r, n);
+    var i: i64 = 0;
+    while i < n {
+        let row_off = i * n;
+        var acc = F64Iv { lo: 0.0, hi: 0.0 };
+        var j: i64 = 0;
+        while j < n {
+            let mij = f64iv_point(mat_f64.get_or_panic(row_off + j));
+            let vj = vec.get_or_panic(j);
+            acc = f64iv_add(acc, f64iv_mul(mij, vj));
+            j = j + 1;
+        }
+        out.push(var r, acc);
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn eigen_cert_err(var r: mem::Region, dim: i64, msg: []u8) -> EigenCert {
+    let qn = nan_f64();
+    let em = string::from_bytes(var r, msg);
+    return EigenCert {
+        ok: false,
+        dim: dim,
+        rayleigh: f64iv_nan(),
+        residual_norm_hi: qn,
+        eig_lo: qn,
+        eig_hi: qn,
+        gap_certified: false,
+        temple_lo: qn,
+        error_msg: move em,
+    };
+}
+
+fn clone_eigen_cert(var r: mem::Region, c: EigenCert) -> EigenCert {
+    let em = string::from_bytes(var r, c.error_msg.as_bytes());
+    return EigenCert {
+        ok: c.ok,
+        dim: c.dim,
+        rayleigh: c.rayleigh,
+        residual_norm_hi: c.residual_norm_hi,
+        eig_lo: c.eig_lo,
+        eig_hi: c.eig_hi,
+        gap_certified: c.gap_certified,
+        temple_lo: c.temple_lo,
+        error_msg: move em,
+    };
+}
+
+fn validate_sym_matrix(n: i64, mat: array::Array<F64Iv>) -> []u8 {
+    if n <= 0 {
+        return "matrix dimension n must be positive";
+    }
+    if mat.len() != n * n {
+        return "matrix length does not match n * n";
+    }
+    var i: i64 = 0;
+    while i < n {
+        let mii = mat.get_or_panic(i * n + i);
+        if !f64iv_is_finite(mii) {
+            return "matrix contains non-finite or invalid diagonal interval";
+        }
+        var j = i + 1;
+        while j < n {
+            let mij = mat.get_or_panic(i * n + j);
+            let mji = mat.get_or_panic(j * n + i);
+            if !f64iv_is_finite(mij) or !f64iv_is_finite(mji) {
+                return "matrix contains non-finite or invalid off-diagonal interval";
+            }
+            if mij.lo != mji.lo or mij.hi != mji.hi {
+                return "matrix is not symmetric (mat[i,j] != mat[j,i])";
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// Computes a verified Gershgorin circle enclosure `[lambda_min, lambda_max]` for all eigenvalues of a real `n x n` interval matrix.
+pub fn gershgorin_bounds(var r: mem::Region, n: i64, mat: array::Array<F64Iv>) -> F64Iv {
+    let _ = r.chunk_count();
+    if n <= 0 or mat.len() != n * n {
+        return f64iv_nan();
+    }
+    var global_lo = 0.0;
+    var global_hi = 0.0;
+    var i: i64 = 0;
+    while i < n {
+        let diag = mat.get_or_panic(i * n + i);
+        if !f64iv_is_valid(diag) {
+            return f64iv_nan();
+        }
+        var rad_hi = 0.0;
+        var j: i64 = 0;
+        while j < n {
+            if j != i {
+                let mij = mat.get_or_panic(i * n + j);
+                if !f64iv_is_valid(mij) {
+                    return f64iv_nan();
+                }
+                let aij = f64iv_abs(mij);
+                rad_hi = add_up(rad_hi, aij.hi);
+                if float::is_nan(rad_hi) {
+                    return f64iv_nan();
+                }
+            }
+            j = j + 1;
+        }
+        let row_lo = sub_down(diag.lo, rad_hi);
+        let row_hi = add_up(diag.hi, rad_hi);
+        if float::is_nan(row_lo) or float::is_nan(row_hi) {
+            return f64iv_nan();
+        }
+        if i == 0 {
+            global_lo = row_lo;
+            global_hi = row_hi;
+        } else {
+            if row_lo < global_lo {
+                global_lo = row_lo;
+            }
+            if row_hi > global_hi {
+                global_hi = row_hi;
+            }
+        }
+        i = i + 1;
+    }
+    return F64Iv { lo: global_lo, hi: global_hi };
+}
+
+/// Certifies an approximate eigenpair `(rayleigh, vec_x)` of a symmetric `n x n` matrix via outward-rounded Rayleigh-Ritz and Krylov-Weinstein bounds.
+pub fn verify_sym_eigenpair(
+    var r: mem::Region,
+    n: i64,
+    mat: array::Array<F64Iv>,
+    vec_x: array::Array<f64>,
+) -> EigenCert {
+    let merr = validate_sym_matrix(n, mat);
+    if mem::len(merr) > 0 {
+        return eigen_cert_err(var r, n, merr);
+    }
+    if vec_x.len() != n {
+        return eigen_cert_err(var r, n, "trial eigenvector length does not match n");
+    }
+    var any_nonzero = false;
+    var max_abs = 0.0;
+    var i: i64 = 0;
+    while i < n {
+        let xi = vec_x.get_or_panic(i);
+        if !is_finite_f64(xi) {
+            return eigen_cert_err(var r, n, "trial eigenvector contains non-finite entry");
+        }
+        let axi = math::abs<f64>(xi);
+        if axi > 0.0 {
+            any_nonzero = true;
+            if axi > max_abs {
+                max_abs = axi;
+            }
+        }
+        i = i + 1;
+    }
+    if !any_nonzero {
+        return eigen_cert_err(var r, n, "trial eigenvector must be non-zero");
+    }
+
+    var out = eigen_cert_err(var r, n, "certification failed");
+    region sr(mem::page_backing()) {
+        var scale_exp: i64 = 0;
+        if max_abs < 1e-100 {
+            scale_exp = 512;
+        } else if max_abs > 1e100 {
+            scale_exp = -512;
+        }
+        var x_iv = array::with_capacity<F64Iv>(var sr, n);
+        var k: i64 = 0;
+        while k < n {
+            let raw_xk = vec_x.get_or_panic(k);
+            let xk = if scale_exp == 0 { raw_xk } else { math::ldexp<f64>(raw_xk, scale_exp) };
+            x_iv.push(var sr, f64iv_point(xk));
+            k = k + 1;
+        }
+
+        let hx = f64iv_matvec(var sr, n, mat, x_iv);
+        let num_opt = f64iv_dot(x_iv, hx);
+        let den_opt = f64iv_norm2_sq(x_iv);
+        if num_opt |num_rq| {
+            if den_opt |den_xx| {
+                if !f64iv_is_finite(num_rq) or !f64iv_is_finite(den_xx) or den_xx.lo <= 0.0 {
+                    out = eigen_cert_err(var r, n, "Rayleigh quotient overflow or underflow in norm squared");
+                } else if f64iv_div(num_rq, den_xx) |rq| {
+                    if !f64iv_is_finite(rq) {
+                        out = eigen_cert_err(var r, n, "Rayleigh quotient enclosure is non-finite");
+                    } else {
+                        let lam_mid = f64iv_mid(rq);
+                        let lam_pt = f64iv_point(lam_mid);
+                        var res_vec = array::with_capacity<F64Iv>(var sr, n);
+                        k = 0;
+                        while k < n {
+                            let hxk = hx.get_or_panic(k);
+                            let xk = x_iv.get_or_panic(k);
+                            let lxk = f64iv_mul(lam_pt, xk);
+                            res_vec.push(var sr, f64iv_sub(hxk, lxk));
+                            k = k + 1;
+                        }
+                        if f64iv_norm2_sq(res_vec) |res_sq| {
+                            if f64iv_div(res_sq, den_xx) |quo_sq| {
+                                if f64iv_sqrt(quo_sq) |rho_iv| {
+                                    let rho = rho_iv.hi;
+                                    let eig_lo = sub_down(lam_mid, rho);
+                                    let eig_hi = add_up(lam_mid, rho);
+                                    if is_finite_f64(rho) and is_finite_f64(eig_lo) and is_finite_f64(eig_hi) and eig_lo <= eig_hi {
+                                        let empty_s = string::new(var r);
+                                        out = EigenCert {
+                                            ok: true,
+                                            dim: n,
+                                            rayleigh: rq,
+                                            residual_norm_hi: rho,
+                                            eig_lo: eig_lo,
+                                            eig_hi: eig_hi,
+                                            gap_certified: false,
+                                            temple_lo: eig_lo,
+                                            error_msg: move empty_s,
+                                        };
+                                    } else {
+                                        out = eigen_cert_err(var r, n, "Krylov-Weinstein enclosure overflowed");
+                                    }
+                                } else {
+                                    out = eigen_cert_err(var r, n, "failed to enclose residual square root");
+                                }
+                            } else {
+                                out = eigen_cert_err(var r, n, "failed to divide residual norm by vector norm");
+                            }
+                        } else {
+                            out = eigen_cert_err(var r, n, "residual norm squared overflowed");
+                        }
+                    }
+                } else {
+                    out = eigen_cert_err(var r, n, "failed to compute Rayleigh quotient interval");
+                }
+            }
+        }
+    }
+    return move out;
+}
+
+/// Certifies quadratic-accuracy ground-state energy bounds `E_0 in [temple_lo, rayleigh.hi]` via Temple's inequality given a certified lower bound `lower_bound_e1 <= E_1`.
+pub fn verify_ground_state_temple(
+    var r: mem::Region,
+    n: i64,
+    mat: array::Array<F64Iv>,
+    vec_x: array::Array<f64>,
+    lower_bound_e1: f64,
+) -> EigenCert {
+    if !is_finite_f64(lower_bound_e1) {
+        return eigen_cert_err(var r, n, "lower_bound_e1 must be finite");
+    }
+    let base = verify_sym_eigenpair(var r, n, mat, vec_x);
+    if !base.ok {
+        return move base;
+    }
+    if base.rayleigh.hi >= lower_bound_e1 {
+        return eigen_cert_err(var r, n, "Temple gap condition failed: rayleigh.hi >= lower_bound_e1");
+    }
+    let beta_iv = f64iv_point(lower_bound_e1);
+    let gap_iv = f64iv_sub(beta_iv, base.rayleigh);
+    if !f64iv_is_finite(gap_iv) or gap_iv.lo <= 0.0 {
+        return eigen_cert_err(var r, n, "Temple spectral gap interval is not strictly positive");
+    }
+    let rho_iv = f64iv_point(base.residual_norm_hi);
+    let rho_sq = f64iv_sqr(rho_iv);
+    if f64iv_div(rho_sq, gap_iv) |corr| {
+        let temple_iv = f64iv_sub(base.rayleigh, corr);
+        if !f64iv_is_finite(temple_iv) {
+            return eigen_cert_err(var r, n, "Temple lower bound overflowed");
+        }
+        var best_lo = temple_iv.lo;
+        if base.eig_hi < lower_bound_e1 and base.eig_lo > best_lo {
+            best_lo = base.eig_lo;
+        }
+        let best_hi = base.rayleigh.hi;
+        if best_lo > best_hi {
+            return eigen_cert_err(var r, n, "Temple enclosure inverted");
+        }
+        let empty_s = string::new(var r);
+        return EigenCert {
+            ok: true,
+            dim: n,
+            rayleigh: base.rayleigh,
+            residual_norm_hi: base.residual_norm_hi,
+            eig_lo: best_lo,
+            eig_hi: best_hi,
+            gap_certified: true,
+            temple_lo: temple_iv.lo,
+            error_msg: move empty_s,
+        };
+    }
+    return eigen_cert_err(var r, n, "Temple quotient division failed");
+}
+
+fn step_down_ulps(x: f64, steps: i64) -> f64 {
+    var cur = x;
+    var k: i64 = 0;
+    while k < steps {
+        cur = next_down_f64(cur);
+        k = k + 1;
+    }
+    return cur;
+}
+
+fn jacobi_sym_f64(
+    var sr: mem::Region,
+    n: i64,
+    mat: array::Array<F64Iv>,
+    max_sweeps: i64,
+) -> array::Array<f64> {
+    let nn = n * n;
+    var a = array::with_capacity<f64>(var sr, nn);
+    var q = array::with_capacity<f64>(var sr, nn);
+    var i: i64 = 0;
+    while i < n {
+        var j: i64 = 0;
+        while j < n {
+            let mij = mat.get_or_panic(i * n + j);
+            a.push(var sr, f64iv_mid(mij));
+            q.push(var sr, if i == j { 1.0 } else { 0.0 });
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    let sweeps = if max_sweeps <= 0 { 60 } else { max_sweeps };
+    var sw: i64 = 0;
+    while sw < sweeps {
+        var max_off = 0.0;
+        i = 0;
+        while i < n {
+            var j = i + 1;
+            while j < n {
+                let v = math::abs<f64>(a.get_or_panic(i * n + j));
+                if v > max_off {
+                    max_off = v;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        if max_off <= 1e-300 {
+            break;
+        }
+
+        var p: i64 = 0;
+        while p < n - 1 {
+            var qq = p + 1;
+            while qq < n {
+                let apq = a.get_or_panic(p * n + qq);
+                let aapq = math::abs<f64>(apq);
+                let app = a.get_or_panic(p * n + p);
+                let aqq = a.get_or_panic(qq * n + qq);
+                let scale = math::abs<f64>(app) + math::abs<f64>(aqq);
+                if aapq > 0.0 and (sw < 4 or aapq > 1e-18 * scale) {
+                    let tau = (aqq - app) / (2.0 * apq);
+                    let t = if tau >= 0.0 {
+                        1.0 / (tau + math::sqrt<f64>(1.0 + tau * tau))
+                    } else {
+                        -1.0 / ((0.0 - tau) + math::sqrt<f64>(1.0 + tau * tau))
+                    };
+                    let c = 1.0 / math::sqrt<f64>(1.0 + t * t);
+                    let s = t * c;
+                    let _ = a.replace(p * n + p, app - t * apq);
+                    let _ = a.replace(qq * n + qq, aqq + t * apq);
+                    let _ = a.replace(p * n + qq, 0.0);
+                    let _ = a.replace(qq * n + p, 0.0);
+
+                    var k: i64 = 0;
+                    while k < n {
+                        if k != p and k != qq {
+                            let akp = a.get_or_panic(k * n + p);
+                            let akq = a.get_or_panic(k * n + qq);
+                            let nkp = c * akp - s * akq;
+                            let nkq = s * akp + c * akq;
+                            let _ = a.replace(k * n + p, nkp);
+                            let _ = a.replace(p * n + k, nkp);
+                            let _ = a.replace(k * n + qq, nkq);
+                            let _ = a.replace(qq * n + k, nkq);
+                        }
+                        k = k + 1;
+                    }
+
+                    k = 0;
+                    while k < n {
+                        let qkp = q.get_or_panic(k * n + p);
+                        let qkq = q.get_or_panic(k * n + qq);
+                        let _ = q.replace(k * n + p, c * qkp - s * qkq);
+                        let _ = q.replace(k * n + qq, s * qkp + c * qkq);
+                        k = k + 1;
+                    }
+                }
+                qq = qq + 1;
+            }
+            p = p + 1;
+        }
+        sw = sw + 1;
+    }
+
+    i = 0;
+    while i < n - 1 {
+        var best = i;
+        var best_val = a.get_or_panic(i * n + i);
+        var j = i + 1;
+        while j < n {
+            let vj = a.get_or_panic(j * n + j);
+            if vj < best_val {
+                best = j;
+                best_val = vj;
+            }
+            j = j + 1;
+        }
+        if best != i {
+            let vi = a.get_or_panic(i * n + i);
+            let _ = a.replace(i * n + i, best_val);
+            let _ = a.replace(best * n + best, vi);
+            var r_idx: i64 = 0;
+            while r_idx < n {
+                let qi = q.get_or_panic(r_idx * n + i);
+                let qb = q.get_or_panic(r_idx * n + best);
+                let _ = q.replace(r_idx * n + i, qb);
+                let _ = q.replace(r_idx * n + best, qi);
+                r_idx = r_idx + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    return move q;
+}
+
+fn certify_submatrix_shift_psd(
+    var sr: mem::Region,
+    n: i64,
+    start_idx: i64,
+    a_mat: array::Array<F64Iv>,
+    g_mat: array::Array<F64Iv>,
+    shift: f64,
+) -> bool {
+    if !is_finite_f64(shift) {
+        return false;
+    }
+    let m = n - start_idx;
+    if m <= 0 {
+        return false;
+    }
+    let shift_iv = f64iv_point(shift);
+    var sub = array::with_capacity<F64Iv>(var sr, m * m);
+    var i = start_idx;
+    while i < n {
+        var j = start_idx;
+        while j < n {
+            let aij = a_mat.get_or_panic(i * n + j);
+            let gij = g_mat.get_or_panic(i * n + j);
+            let sg = f64iv_mul(shift_iv, gij);
+            sub.push(var sr, f64iv_sub(aij, sg));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let gb = gershgorin_bounds(var sr, m, sub);
+    return f64iv_is_finite(gb) and gb.lo >= 0.0;
+}
+
+fn propose_certified_lower_shift(
+    var sr: mem::Region,
+    n: i64,
+    start_idx: i64,
+    a_mat: array::Array<F64Iv>,
+    g_mat: array::Array<F64Iv>,
+) -> ?f64 {
+    var max_diag_abs = 1.0;
+    var i = start_idx;
+    while i < n {
+        let aii = a_mat.get_or_panic(i * n + i);
+        let m = math::abs<f64>(aii.lo);
+        if m > max_diag_abs {
+            max_diag_abs = m;
+        }
+        i = i + 1;
+    }
+    let shift_scale = add_up(max_diag_abs, 1.0);
+
+    var has_cand = false;
+    var cand = 0.0;
+    i = start_idx;
+    while i < n {
+        let aii = a_mat.get_or_panic(i * n + i);
+        let gii = g_mat.get_or_panic(i * n + i);
+        if gii.lo <= 0.0 {
+            return null;
+        }
+        var r_a = 0.0;
+        var r_g = 0.0;
+        var j = start_idx;
+        while j < n {
+            if j != i {
+                let aij = f64iv_abs(a_mat.get_or_panic(i * n + j));
+                let gij = f64iv_abs(g_mat.get_or_panic(i * n + j));
+                r_a = add_up(r_a, aij.hi);
+                r_g = add_up(r_g, gij.hi);
+            }
+            j = j + 1;
+        }
+        let margin = add_up(r_a, mul_up(shift_scale, r_g));
+        let num = sub_down(aii.lo, margin);
+        let row_bound = if num >= 0.0 {
+            div_down(num, gii.hi)
+        } else {
+            div_down(num, gii.lo)
+        };
+        if !is_finite_f64(row_bound) {
+            return null;
+        }
+        if !has_cand or row_bound < cand {
+            has_cand = true;
+            cand = row_bound;
+        }
+        i = i + 1;
+    }
+    if !has_cand {
+        return null;
+    }
+
+    var trial = step_down_ulps(cand, 8);
+    if certify_submatrix_shift_psd(var sr, n, start_idx, a_mat, g_mat, trial) {
+        return trial;
+    }
+    let fallback_step = mul_up(1e-12, shift_scale);
+    trial = sub_down(cand, fallback_step);
+    if certify_submatrix_shift_psd(var sr, n, start_idx, a_mat, g_mat, trial) {
+        return trial;
+    }
+    return null;
+}
+
+/// Solves for the ground state of a symmetric `n x n` Hamiltonian matrix via cyclic Jacobi and rigorously certifies `E_0 in [eig_lo, eig_hi]` via Sylvester inertia, Gershgorin, and Temple's inequality.
+pub fn solve_and_certify_ground_state(
+    var r: mem::Region,
+    n: i64,
+    mat: array::Array<F64Iv>,
+    max_iters: i64,
+) -> EigenCert {
+    let merr = validate_sym_matrix(n, mat);
+    if mem::len(merr) > 0 {
+        return eigen_cert_err(var r, n, merr);
+    }
+    if n == 1 {
+        let m00 = mat.get_or_panic(0);
+        let mid = f64iv_mid(m00);
+        let r1 = sub_up(m00.hi, mid);
+        let r2 = sub_up(mid, m00.lo);
+        let rho = if r1 > r2 { r1 } else { r2 };
+        let empty_s = string::new(var r);
+        return EigenCert {
+            ok: true,
+            dim: 1,
+            rayleigh: m00,
+            residual_norm_hi: rho,
+            eig_lo: m00.lo,
+            eig_hi: m00.hi,
+            gap_certified: true,
+            temple_lo: m00.lo,
+            error_msg: move empty_s,
+        };
+    }
+
+    var out = eigen_cert_err(var r, n, "ground-state certification failed");
+    region sr(mem::page_backing()) {
+        let q_f64 = jacobi_sym_f64(var sr, n, mat, max_iters);
+        var x0 = array::with_capacity<f64>(var sr, n);
+        var i: i64 = 0;
+        while i < n {
+            x0.push(var sr, q_f64.get_or_panic(i * n));
+            i = i + 1;
+        }
+
+        let kw = verify_sym_eigenpair(var sr, n, mat, x0);
+        if !kw.ok {
+            out = clone_eigen_cert(var r, kw);
+        } else {
+            let nn = n * n;
+            var q_iv = array::with_capacity<F64Iv>(var sr, nn);
+            i = 0;
+            while i < nn {
+                q_iv.push(var sr, f64iv_point(q_f64.get_or_panic(i)));
+                i = i + 1;
+            }
+
+            var g_mat = array::with_capacity<F64Iv>(var sr, nn);
+            var hq_mat = array::with_capacity<F64Iv>(var sr, nn);
+            var a_mat = array::with_capacity<F64Iv>(var sr, nn);
+            let z_iv = F64Iv { lo: 0.0, hi: 0.0 };
+            i = 0;
+            while i < nn {
+                g_mat.push(var sr, z_iv);
+                hq_mat.push(var sr, z_iv);
+                a_mat.push(var sr, z_iv);
+                i = i + 1;
+            }
+
+            i = 0;
+            while i < n {
+                var j = i;
+                while j < n {
+                    var acc_g = z_iv;
+                    var k: i64 = 0;
+                    while k < n {
+                        let qki = q_iv.get_or_panic(k * n + i);
+                        let qkj = q_iv.get_or_panic(k * n + j);
+                        let term = if i == j { f64iv_sqr(qki) } else { f64iv_mul(qki, qkj) };
+                        acc_g = f64iv_add(acc_g, term);
+                        k = k + 1;
+                    }
+                    let _ = g_mat.replace(i * n + j, acc_g);
+                    if j != i {
+                        let _ = g_mat.replace(j * n + i, acc_g);
+                    }
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+
+            let g_gersh = gershgorin_bounds(var sr, n, g_mat);
+            if !f64iv_is_finite(g_gersh) or g_gersh.lo <= 0.0 {
+                out = eigen_cert_err(var r, n, "approximate eigenbasis Q failed Gershgorin nonsingularity check");
+            } else {
+                i = 0;
+                while i < n {
+                    var j: i64 = 0;
+                    while j < n {
+                        var acc_hq = z_iv;
+                        var k: i64 = 0;
+                        while k < n {
+                            let hik = mat.get_or_panic(i * n + k);
+                            let qkj = q_iv.get_or_panic(k * n + j);
+                            acc_hq = f64iv_add(acc_hq, f64iv_mul(hik, qkj));
+                            k = k + 1;
+                        }
+                        let _ = hq_mat.replace(i * n + j, acc_hq);
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+
+                i = 0;
+                while i < n {
+                    var j = i;
+                    while j < n {
+                        var acc_a = z_iv;
+                        var k: i64 = 0;
+                        while k < n {
+                            let qki = q_iv.get_or_panic(k * n + i);
+                            let hq_kj = hq_mat.get_or_panic(k * n + j);
+                            acc_a = f64iv_add(acc_a, f64iv_mul(qki, hq_kj));
+                            k = k + 1;
+                        }
+                        let _ = a_mat.replace(i * n + j, acc_a);
+                        if j != i {
+                            let _ = a_mat.replace(j * n + i, acc_a);
+                        }
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+
+                var certified_done = false;
+                if propose_certified_lower_shift(var sr, n, 1, a_mat, g_mat) |beta_e1| {
+                    if kw.rayleigh.hi < beta_e1 {
+                        let tcert = verify_ground_state_temple(var sr, n, mat, x0, beta_e1);
+                        if tcert.ok {
+                            out = clone_eigen_cert(var r, tcert);
+                            certified_done = true;
+                        }
+                    }
+                }
+
+                if !certified_done {
+                    if propose_certified_lower_shift(var sr, n, 0, a_mat, g_mat) |alpha_e0| {
+                        if alpha_e0 <= kw.rayleigh.hi {
+                            let empty_s = string::new(var r);
+                            out = EigenCert {
+                                ok: true,
+                                dim: n,
+                                rayleigh: kw.rayleigh,
+                                residual_norm_hi: kw.residual_norm_hi,
+                                eig_lo: alpha_e0,
+                                eig_hi: kw.rayleigh.hi,
+                                gap_certified: false,
+                                temple_lo: alpha_e0,
+                                error_msg: move empty_s,
+                            };
+                            certified_done = true;
+                        }
+                    }
+                }
+
+                if !certified_done {
+                    let gersh_h = gershgorin_bounds(var sr, n, mat);
+                    if f64iv_is_finite(gersh_h) and gersh_h.lo <= kw.rayleigh.hi {
+                        let empty_s = string::new(var r);
+                        out = EigenCert {
+                            ok: true,
+                            dim: n,
+                            rayleigh: kw.rayleigh,
+                            residual_norm_hi: kw.residual_norm_hi,
+                            eig_lo: gersh_h.lo,
+                            eig_hi: kw.rayleigh.hi,
+                            gap_certified: false,
+                            temple_lo: gersh_h.lo,
+                            error_msg: move empty_s,
+                        };
+                    } else {
+                        out = eigen_cert_err(var r, n, "unable to certify ground-state lower bound");
+                    }
+                }
+            }
+        }
+    }
+    return move out;
+}

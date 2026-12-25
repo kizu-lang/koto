@@ -75,6 +75,7 @@ fn empty_explore(var r: mem::Region) -> eval::ExploreReport {
         const_vals: array::new<i64>(var r),
         nodes: array::new<eval::StateNode>(var r),
         edges: array::new<eval::StateEdge>(var r),
+        total_edges: 0,
         truncated: false,
         eval_error: false,
         eval_error_msg: string::new(var r),

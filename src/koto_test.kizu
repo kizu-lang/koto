@@ -3,6 +3,7 @@ import koto::check;
 import koto::cic;
 import koto::eval;
 import koto::kernel;
+import koto::linalg;
 import koto::loader;
 import koto::machine;
 import koto::num;
@@ -16,6 +17,7 @@ import std::array;
 import std::fs;
 import std::io;
 import std::mem;
+import std::string;
 import std::testing;
 
 test "typechecker catches undefined vars, type mismatches, and non-terminating rec def" {
@@ -650,5 +652,298 @@ test "Phase 3 multi-core parallel prover and certified global bound discovery" {
             \\minimize bad_ln(x in [-1, 1]) objective ln(x) tol 1 / 100 max_boxes 64
         ;
         testing::expect(!search::run_discover_source(io_h, var r, bad_disc, 1).ok);
+    }
+}
+
+test "Phase 4A multi-override mutants, set_remove/set_size, else-if, let, and total_edges" {
+    region r(mem::page_backing()) {
+        let src =
+            \\spec Phase4Spec
+            \\const STEP: int
+            \\var s: set<int>
+            \\var n: int
+            \\init {
+            \\    s == set_empty()
+            \\    n == 0
+            \\}
+            \\action add_item(k: int) {
+            \\    require k >= 0 and k <= 2
+            \\    require !set_has(s, k)
+            \\    if STEP == 1 {
+            \\        s' = set_add(s, k)
+            \\        n' = n + 1
+            \\    } else if n == 0 {
+            \\        s' = set_add(s, k)
+            \\        n' = n + 2
+            \\    } else {
+            \\        s' = set_add(s, k)
+            \\        n' = n + 1
+            \\    }
+            \\}
+            \\action rem_item(k: int) {
+            \\    require k >= 0 and k <= 2
+            \\    require set_has(s, k)
+            \\    s' = set_remove(s, k)
+            \\    n' = n - 1
+            \\}
+            \\invariant count_matches {
+            \\    let sz = set_size(s) in sz == n
+            \\}
+            \\explore {
+            \\    STEP = 1
+            \\    k in 0..2
+            \\}
+            \\prove inductive {
+            \\    count_matches
+            \\}
+            \\mutant bad_const {
+            \\    override const STEP = 2
+            \\    expect_fail count_matches
+            \\}
+            \\mutant bad_multi {
+            \\    override const STEP = 1
+            \\    override action add_item(k: int) {
+            \\        require k >= 0 and k <= 2
+            \\        require !set_has(s, k)
+            \\        s' = set_add(s, k)
+            \\        n' = n + 1
+            \\    }
+            \\    override action rem_item(k: int) {
+            \\        require k >= 0 and k <= 2
+            \\        require set_has(s, k)
+            \\        s' = set_remove(s, k)
+            \\        n' = n
+            \\    }
+            \\    expect_fail count_matches
+            \\}
+        ;
+        var parsed = parser::parse(var r, src);
+        testing::expect(parsed.ok);
+        let checked = check::check_spec(var r, var parsed.spec);
+        testing::expect(checked.ok);
+        let exp = eval::explore(var r, parsed.spec);
+        testing::expect(!exp.eval_error);
+        testing::expect(exp.total_edges >= exp.edges.len());
+        if exp.inv_results.at(0) |ir| { testing::expect(ir.passed); }
+        testing::expect_equal<i64>(2, exp.mutant_results.len());
+        if exp.mutant_results.at(0) |mr| { testing::expect(mr.passed); }
+        if exp.mutant_results.at(1) |mr| { testing::expect(mr.passed); }
+
+        let proved_src =
+            \\spec Phase4ProvedSpec
+            \\const STEP: int
+            \\var s: set<int>
+            \\var n: int
+            \\init {
+            \\    STEP == 1
+            \\    s == set_empty()
+            \\    n == 0
+            \\}
+            \\action add_item(k: int) {
+            \\    require k >= 0 and k <= 2
+            \\    require !set_has(s, k)
+            \\    if STEP == 1 {
+            \\        s' = set_add(s, k)
+            \\        n' = n + 1
+            \\    } else if n == 0 {
+            \\        s' = set_add(s, k)
+            \\        n' = n + 2
+            \\    } else {
+            \\        s' = set_add(s, k)
+            \\        n' = n + 1
+            \\    }
+            \\}
+            \\action rem_item(k: int) {
+            \\    require k >= 0 and k <= 2
+            \\    require set_has(s, k)
+            \\    s' = set_remove(s, k)
+            \\    n' = n - 1
+            \\}
+            \\invariant step_cfg {
+            \\    STEP == 1
+            \\}
+            \\invariant count_matches {
+            \\    let sz = set_size(s) in sz == n
+            \\}
+            \\prove inductive {
+            \\    step_cfg
+            \\    count_matches
+            \\}
+        ;
+        var pp = parser::parse(var r, proved_src);
+        testing::expect(pp.ok);
+        let pc = check::check_spec(var r, var pp.spec);
+        testing::expect(pc.ok);
+        let prv = prover::prove_inductive(var r, pp.spec);
+        testing::expect_equal<i64>(2, prv.summaries.len());
+        if prv.summaries.at(0) |sm| { testing::expect(sm.status == prover::ProofStatus::Proved); }
+        if prv.summaries.at(1) |sm| { testing::expect(sm.status == prover::ProofStatus::Proved); }
+    }
+}
+
+test "Phase 4A soundness audit regressions: unlowerable match, let binders, reserved ids, let simp" {
+    region r(mem::page_backing()) {
+        let crit1_bad =
+            \\spec Crit1Bad
+            \\data Box { Val(v: int) }
+            \\var b: Box
+            \\init { b == Box::Val(0) }
+            \\action set_any(p: Box) { b' = p }
+            \\invariant bad { (match b { Box::Val(v) => v }) == 0 }
+            \\prove inductive { bad }
+        ;
+        var p1 = parser::parse(var r, crit1_bad);
+        testing::expect(p1.ok);
+        testing::expect(check::check_spec(var r, var p1.spec).ok);
+        let r1 = prover::prove_inductive(var r, p1.spec);
+        testing::expect_equal<i64>(1, r1.summaries.len());
+        if r1.summaries.at(0) |sm| { testing::expect(sm.status == prover::ProofStatus::Unknown); }
+
+        let crit1_bad2 =
+            \\spec Crit1Bad2
+            \\data Box { Val(v: int) }
+            \\var b: Box
+            \\var x: int
+            \\init { b == Box::Val(0); x == 0 }
+            \\action set_any(p: Box) { b' = p }
+            \\invariant bad2 { (match b { Box::Val(v) => v }) == x }
+            \\prove inductive { bad2 }
+        ;
+        var p2 = parser::parse(var r, crit1_bad2);
+        testing::expect(p2.ok);
+        testing::expect(check::check_spec(var r, var p2.spec).ok);
+        let r2 = prover::prove_inductive(var r, p2.spec);
+        testing::expect_equal<i64>(1, r2.summaries.len());
+        if r2.summaries.at(0) |sm| { testing::expect(sm.status == prover::ProofStatus::Unknown); }
+
+        let crit3_def =
+            \\spec Crit3Def
+            \\def let(x: int, a: int, b: int) -> int { 999 }
+            \\var z: int
+            \\init { z == 0 }
+            \\action step { z' = z }
+        ;
+        var p3 = parser::parse(var r, crit3_def);
+        testing::expect(p3.ok);
+        testing::expect(!check::check_spec(var r, var p3.spec).ok);
+
+        let crit3_call =
+            \\spec Crit3Call
+            \\var z: int
+            \\init { z == 1 + let(z, 0, z) }
+            \\action step { z' = z }
+        ;
+        let p3c = parser::parse(var r, crit3_call);
+        testing::expect(!p3c.ok);
+
+        let let_thm =
+            \\spec LetThm
+            \\theorem let_simp_omega(x: int)
+            \\    ensures (let y = x + 1 in y > x)
+            \\{ simp; omega }
+            \\theorem let_auto(x: int)
+            \\    ensures (let y = x + 1 in y > x)
+            \\{ auto }
+        ;
+        var pl = parser::parse(var r, let_thm);
+        testing::expect(pl.ok);
+        testing::expect(check::check_spec(var r, var pl.spec).ok);
+        let tr = theorem::prove_theorems(var r, pl.spec);
+        testing::expect_equal<i64>(2, tr.results.len());
+        if tr.results.at(0) |res| { testing::expect(res.passed and res.kernel_ok); }
+        if tr.results.at(1) |res| { testing::expect(res.passed and res.kernel_ok); }
+
+        var arena_cong = kernel::new_cert_arena(var r);
+        let empty_ch = array::new<i64>(var r);
+        let empty_lb = array::new<string::String>(var r);
+        let leaf_c = kernel::push_cert_node(
+            var r, var arena_cong, kernel::CertKind::Assumption,
+            "(=> (= x y) (= (let x 0 x) (let y 0 x))) |- (=> (= x y) (= (let x 0 x) (let y 0 x)))",
+            "", empty_ch, empty_lb,
+        );
+        var ch_c = array::new<i64>(var r);
+        ch_c.push(var r, leaf_c);
+        let root_c = kernel::push_cert_node(
+            var r, var arena_cong, kernel::CertKind::BoolTaut,
+            "|- (=> (= x y) (= (let x 0 x) (let y 0 x)))",
+            "congruence", ch_c, empty_lb,
+        );
+        let kr_cong = kernel::verify_cert_arena(var r, pl.spec, arena_cong, root_c);
+        testing::expect(!kr_cong.ok);
+
+        var arena_ite = kernel::new_cert_arena(var r);
+        let leaf_t = kernel::push_cert_node(
+            var r, var arena_ite, kernel::CertKind::Refl,
+            "p; p |- (= (let p false 1) (let p false 1))",
+            "", empty_ch, empty_lb,
+        );
+        let leaf_f = kernel::push_cert_node(
+            var r, var arena_ite, kernel::CertKind::BoolTaut,
+            "p; (not p) |- (= (let p false 2) (let p false 1))",
+            "contradiction", empty_ch, empty_lb,
+        );
+        var ch_i = array::new<i64>(var r);
+        ch_i.push(var r, leaf_t);
+        ch_i.push(var r, leaf_f);
+        var lb_i = array::new<string::String>(var r);
+        let lbl_t = string::from_bytes(var r, "true");
+        let lbl_f = string::from_bytes(var r, "false");
+        lb_i.push(var r, move lbl_t);
+        lb_i.push(var r, move lbl_f);
+        let root_i = kernel::push_cert_node(
+            var r, var arena_ite, kernel::CertKind::CaseSplit,
+            "p |- (= (let p false (ite p 1 2)) (let p false 1))",
+            "bool:ite:(ite p 1 2)", ch_i, lb_i,
+        );
+        let kr_ite = kernel::verify_cert_arena(var r, pl.spec, arena_ite, root_i);
+        testing::expect(!kr_ite.ok);
+    }
+}
+
+test "Phase 4B hardware f64 interval quantum eigenvalue certification and variational proofs" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        let n: i64 = 10;
+        let dx = 8.0 / 11.0;
+        let inv_2dx2 = 0.5 / (dx * dx);
+        var mat = array::new<linalg::F64Iv>(var r);
+        var i: i64 = 0;
+        while i < n {
+            let x = -4.0 + cast<f64>(i + 1) * dx;
+            let diag = 2.0 * inv_2dx2 + 0.5 * x * x + x * x * x * x;
+            var j: i64 = 0;
+            while j < n {
+                if i == j {
+                    mat.push(var r, linalg::f64iv_point(diag));
+                } else if i + 1 == j or j + 1 == i {
+                    mat.push(var r, linalg::f64iv_point(-inv_2dx2));
+                } else {
+                    mat.push(var r, linalg::f64iv_point(0.0));
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        let cert = linalg::solve_and_certify_ground_state(var r, n, mat, 200);
+        testing::expect(cert.ok);
+        testing::expect(cert.gap_certified);
+        testing::expect(cert.eig_hi - cert.eig_lo < 1e-12);
+        testing::expect(cert.eig_lo > 0.7 and cert.eig_hi < 0.8);
+
+        if loader::load_with_includes(io_h, var r, "examples/quantum_first_principles.koto") |qsrc| {
+            let qrep = num::check_num_source_parallel(io_h, var r, qsrc.as_bytes(), 4);
+            testing::expect(qrep.ok);
+            testing::expect_equal<i64>(8, qrep.results.len());
+        } else {
+            testing::expect(false);
+        }
+
+        if loader::load_with_includes(io_h, var r, "examples/quantum_variational_discover.koto") |dsrc| {
+            let drep = search::run_discover_source(io_h, var r, dsrc.as_bytes(), 4);
+            testing::expect(drep.ok);
+            testing::expect_equal<i64>(3, drep.results.len());
+        } else {
+            testing::expect(false);
+        }
     }
 }

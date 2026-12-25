@@ -1,0 +1,29 @@
+discover QuantumVariationalDiscover
+
+def helium_1s2_energy(alpha: Real) -> Real {
+    alpha^2 - (27 / 8) * alpha
+}
+
+def anharmonic_gaussian_energy(alpha: Real) -> Real {
+    alpha / 4 + 1 / (4 * alpha) + 3 / (4 * alpha^2)
+}
+
+def yukawa_screened_1s_energy(alpha: Real) -> Real {
+    let mu = 1 / 2 in
+    (1 / 2) * alpha^2 - (4 * alpha^3) / (2 * alpha + mu)^2
+}
+
+minimize helium_variational_ground_state(alpha in [0, 4])
+    objective helium_1s2_energy(alpha)
+    tol 1 / 100000
+    max_boxes 256
+
+minimize anharmonic_oscillator_variational_ground_state(alpha in [1 / 2, 4])
+    objective anharmonic_gaussian_energy(alpha)
+    tol 1 / 100000
+    max_boxes 256
+
+minimize yukawa_screened_coulomb_ground_state(alpha in [1 / 4, 3])
+    objective yukawa_screened_1s_energy(alpha)
+    tol 1 / 100000
+    max_boxes 256

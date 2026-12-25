@@ -747,6 +747,8 @@ def iv_mig(a):
 
 
 def round_ieee(a, ovf_thresh, max_finite, eps, delta):
+    if a[0] == 0 and a[1] == 0:
+        return (ZERO_RAT, ZERO_RAT)
     if a[0] <= -ovf_thresh or a[1] >= ovf_thresh:
         return None
     mag = max(abs(a[0]), abs(a[1]))
@@ -1211,6 +1213,8 @@ def ad_atan(a):
 def ad_round_ieee(a, ovf_thresh, max_finite, eps, delta):
     if not a[0]:
         return NON_SMOOTH_AD
+    if a[1][0] == 0 and a[1][1] == 0:
+        return (True, (ZERO_RAT, ZERO_RAT), a[2], a[3], a[4], a[5])
     rt = round_ieee(a[1], ovf_thresh, max_finite, eps, delta)
     if rt is None:
         return NON_SMOOTH_AD
@@ -1842,30 +1846,413 @@ def _expr_can_be_smooth(expr, defs_map):
     return False
 
 
-def tighten_smooth_diff(lhs_e, rhs_e, defs_map, var_names, box, raw_diff, sqrt_bits, cmp_op=None):
+JET_WIDEN_BITS = 256
+ZERO_IV = (ZERO_RAT, ZERO_RAT)
+
+
+def _jet_w(iv):
+    return widen_iv_bits(iv, JET_WIDEN_BITS)
+
+
+def _jet_const(iv, deg):
+    return [iv] + [ZERO_IV] * deg
+
+
+def _jet_add(a, b, deg):
+    if a is None or b is None:
+        return None
+    return [_jet_w(iv_add(a[k], b[k])) for k in range(deg + 1)]
+
+
+def _jet_sub(a, b, deg):
+    if a is None or b is None:
+        return None
+    return [_jet_w(iv_sub(a[k], b[k])) for k in range(deg + 1)]
+
+
+def _jet_neg(a, deg):
+    if a is None:
+        return None
+    return [iv_neg(a[k]) for k in range(deg + 1)]
+
+
+def _jet_mul(a, b, deg):
+    if a is None or b is None:
+        return None
+    out = []
+    for k in range(deg + 1):
+        acc = iv_mul(a[0], b[k])
+        for j in range(1, k + 1):
+            acc = iv_add(acc, iv_mul(a[j], b[k - j]))
+        out.append(_jet_w(acc))
+    return out
+
+
+def _jet_sqr(a, deg):
+    if a is None:
+        return None
+    out = []
+    for k in range(deg + 1):
+        acc = ZERO_IV
+        j = 0
+        while 2 * j < k:
+            term = iv_mul(TWO_IV, iv_mul(a[j], a[k - j]))
+            acc = term if j == 0 else iv_add(acc, term)
+            j += 1
+        if (k & 1) == 0:
+            sq = iv_pow(a[k >> 1], 2)
+            if sq is None:
+                return None
+            acc = sq if k == 0 else iv_add(acc, sq)
+        out.append(_jet_w(acc))
+    return out
+
+
+def _jet_div(a, b, deg):
+    if a is None or b is None:
+        return None
+    w0 = iv_div(a[0], b[0])
+    if w0 is None:
+        return None
+    out = [_jet_w(w0)]
+    for k in range(1, deg + 1):
+        num = a[k]
+        for j in range(k):
+            num = iv_sub(num, iv_mul(out[j], b[k - j]))
+        wk = iv_div(num, b[0])
+        if wk is None:
+            return None
+        out.append(_jet_w(wk))
+    return out
+
+
+def _jet_pow(a, exp, deg):
+    if a is None:
+        return None
+    if exp == 0:
+        return _jet_const(ONE_IV, deg)
+    if exp == 1:
+        return a
+    if exp < 0:
+        if a[0][0] <= 0 <= a[0][1]:
+            return None
+        pos = _jet_pow(a, -exp, deg)
+        if pos is None:
+            return None
+        return _jet_div(_jet_const(ONE_IV, deg), pos, deg)
+    if exp == 2:
+        return _jet_sqr(a, deg)
+    res = None
+    base = a
+    n = exp
+    while n > 0:
+        if (n & 1) == 1:
+            res = base if res is None else _jet_mul(res, base, deg)
+            if res is None:
+                return None
+        n >>= 1
+        if n > 0:
+            base = _jet_sqr(base, deg)
+            if base is None:
+                return None
+    p0 = iv_pow(a[0], exp)
+    if p0 is None or res is None:
+        return None
+    res = list(res)
+    res[0] = _jet_w(p0)
+    return res
+
+
+def _jet_sqrt(a, sqrt_bits, deg):
+    if a is None or a[0][0] <= 0:
+        return None
+    w0 = iv_sqrt(a[0], sqrt_bits)
+    if w0 is None or w0[0] <= 0:
+        return None
+    denom = iv_mul(TWO_IV, w0)
+    out = [_jet_w(w0)]
+    for k in range(1, deg + 1):
+        num = a[k]
+        j = 1
+        while 2 * j < k:
+            num = iv_sub(num, iv_mul(TWO_IV, iv_mul(out[j], out[k - j])))
+            j += 1
+        if (k & 1) == 0:
+            sq = iv_pow(out[k >> 1], 2)
+            if sq is None:
+                return None
+            num = iv_sub(num, sq)
+        wk = iv_div(num, denom)
+        if wk is None:
+            return None
+        out.append(_jet_w(wk))
+    return out
+
+
+def _jet_exp(a, deg):
+    if a is None:
+        return None
+    w0 = iv_exp(a[0])
+    if w0 is None:
+        return None
+    out = [_jet_w(w0)]
+    for k in range(1, deg + 1):
+        acc = ZERO_IV
+        for j in range(1, k + 1):
+            jf = Fraction(j, 1)
+            term = iv_mul((jf, jf), iv_mul(a[j], out[k - j]))
+            acc = term if j == 1 else iv_add(acc, term)
+        inv_k = Fraction(1, k)
+        out.append(_jet_w(iv_mul((inv_k, inv_k), acc)))
+    return out
+
+
+def _jet_ln(a, deg):
+    if a is None or a[0][0] <= 0:
+        return None
+    w0 = iv_ln(a[0])
+    if w0 is None:
+        return None
+    out = [_jet_w(w0)]
+    for k in range(1, deg + 1):
+        kf = Fraction(k, 1)
+        num = iv_mul((kf, kf), a[k])
+        for j in range(1, k):
+            jf = Fraction(j, 1)
+            num = iv_sub(num, iv_mul((jf, jf), iv_mul(out[j], a[k - j])))
+        denom = iv_mul((kf, kf), a[0])
+        wk = iv_div(num, denom)
+        if wk is None:
+            return None
+        out.append(_jet_w(wk))
+    return out
+
+
+def _jet_sincos(a, deg):
+    if a is None:
+        return None, None
+    s0, c0 = _iv_sincos(a[0])
+    if s0 is None or c0 is None:
+        return None, None
+    s_out = [_jet_w(s0)]
+    c_out = [_jet_w(c0)]
+    for k in range(1, deg + 1):
+        acc_s = ZERO_IV
+        acc_c = ZERO_IV
+        for j in range(1, k + 1):
+            jf = Fraction(j, 1)
+            j_uj = iv_mul((jf, jf), a[j])
+            ts = iv_mul(j_uj, c_out[k - j])
+            tc = iv_mul(j_uj, s_out[k - j])
+            acc_s = ts if j == 1 else iv_add(acc_s, ts)
+            acc_c = tc if j == 1 else iv_add(acc_c, tc)
+        inv_k = Fraction(1, k)
+        neg_inv_k = Fraction(-1, k)
+        s_out.append(_jet_w(iv_mul((inv_k, inv_k), acc_s)))
+        c_out.append(_jet_w(iv_mul((neg_inv_k, neg_inv_k), acc_c)))
+    return s_out, c_out
+
+
+def _jet_atan(a, deg):
+    if a is None:
+        return None
+    w0 = iv_atan(a[0])
+    if w0 is None:
+        return None
+    sq = _jet_sqr(a, deg)
+    if sq is None:
+        return None
+    q = _jet_add(_jet_const(ONE_IV, deg), sq, deg)
+    if q is None:
+        return None
+    out = [_jet_w(w0)]
+    for k in range(1, deg + 1):
+        kf = Fraction(k, 1)
+        num = iv_mul((kf, kf), a[k])
+        for j in range(1, k):
+            jf = Fraction(j, 1)
+            num = iv_sub(num, iv_mul((jf, jf), iv_mul(out[j], q[k - j])))
+        denom = iv_mul((kf, kf), q[0])
+        wk = iv_div(num, denom)
+        if wk is None:
+            return None
+        out.append(_jet_w(wk))
+    return out
+
+
+def eval_jet1d(expr, jet_env, defs_map, sqrt_bits, deg):
+    if expr is None:
+        return _jet_const(ZERO_IV, deg)
+    op = expr["op"]
+    if op == "rat":
+        q = parse_exact_rat(expr["val"])
+        return _jet_const((q, q), deg)
+    if op == "pi":
+        return _jet_const(PI_IV, deg)
+    if op == "e":
+        return _jet_const(E_IV, deg)
+    if op == "var":
+        return jet_env.get(expr["name"])
+    if op == "let":
+        vj = eval_jet1d(expr["val"], jet_env, defs_map, sqrt_bits, deg)
+        if vj is None:
+            return None
+        nm = expr["name"]
+        had_prev = nm in jet_env
+        prev = jet_env.get(nm)
+        jet_env[nm] = vj
+        try:
+            return eval_jet1d(expr["body"], jet_env, defs_map, sqrt_bits, deg)
+        finally:
+            if had_prev:
+                jet_env[nm] = prev
+            else:
+                del jet_env[nm]
+    if op == "call":
+        d = defs_map[expr["name"]]
+        if d["ret_type"] != "Real":
+            return None
+        cenv = {}
+        for arg_e, pm in zip(expr["args"], d["params"]):
+            if pm["type"] != "Real":
+                return None
+            aj = eval_jet1d(arg_e, jet_env, defs_map, sqrt_bits, deg)
+            if aj is None:
+                return None
+            cenv[pm["name"]] = aj
+        return eval_jet1d(d["body"], cenv, defs_map, sqrt_bits, deg)
+    if op == "neg":
+        return _jet_neg(eval_jet1d(expr["arg"], jet_env, defs_map, sqrt_bits, deg), deg)
+    if op in ("round_f32", "round_f64"):
+        return eval_jet1d(expr["arg"], jet_env, defs_map, sqrt_bits, deg)
+    if op in ("add", "f32_add", "f64_add"):
+        return _jet_add(
+            eval_jet1d(expr["lhs"], jet_env, defs_map, sqrt_bits, deg),
+            eval_jet1d(expr["rhs"], jet_env, defs_map, sqrt_bits, deg),
+            deg,
+        )
+    if op in ("sub", "f32_sub", "f64_sub"):
+        return _jet_sub(
+            eval_jet1d(expr["lhs"], jet_env, defs_map, sqrt_bits, deg),
+            eval_jet1d(expr["rhs"], jet_env, defs_map, sqrt_bits, deg),
+            deg,
+        )
+    if op in ("mul", "f32_mul", "f64_mul"):
+        return _jet_mul(
+            eval_jet1d(expr["lhs"], jet_env, defs_map, sqrt_bits, deg),
+            eval_jet1d(expr["rhs"], jet_env, defs_map, sqrt_bits, deg),
+            deg,
+        )
+    if op in ("div", "f32_div", "f64_div"):
+        return _jet_div(
+            eval_jet1d(expr["lhs"], jet_env, defs_map, sqrt_bits, deg),
+            eval_jet1d(expr["rhs"], jet_env, defs_map, sqrt_bits, deg),
+            deg,
+        )
+    if op == "pow":
+        return _jet_pow(eval_jet1d(expr["base"], jet_env, defs_map, sqrt_bits, deg), expr["exp"], deg)
+    if op in ("sqrt", "f32_sqrt", "f64_sqrt"):
+        return _jet_sqrt(eval_jet1d(expr["arg"], jet_env, defs_map, sqrt_bits, deg), sqrt_bits, deg)
+    if op == "exp":
+        return _jet_exp(eval_jet1d(expr["arg"], jet_env, defs_map, sqrt_bits, deg), deg)
+    if op == "ln":
+        return _jet_ln(eval_jet1d(expr["arg"], jet_env, defs_map, sqrt_bits, deg), deg)
+    if op == "sin":
+        return _jet_sincos(eval_jet1d(expr["arg"], jet_env, defs_map, sqrt_bits, deg), deg)[0]
+    if op == "cos":
+        return _jet_sincos(eval_jet1d(expr["arg"], jet_env, defs_map, sqrt_bits, deg), deg)[1]
+    if op == "atan":
+        return _jet_atan(eval_jet1d(expr["arg"], jet_env, defs_map, sqrt_bits, deg), deg)
+    if op == "abs":
+        ua = eval_jet1d(expr["arg"], jet_env, defs_map, sqrt_bits, deg)
+        if ua is None:
+            return None
+        if ua[0][0] > 0:
+            return ua
+        if ua[0][1] < 0:
+            return _jet_neg(ua, deg)
+        return None
+    if op == "min":
+        ua = eval_jet1d(expr["lhs"], jet_env, defs_map, sqrt_bits, deg)
+        ub = eval_jet1d(expr["rhs"], jet_env, defs_map, sqrt_bits, deg)
+        if ua is None or ub is None:
+            return None
+        if ua[0][1] < ub[0][0]:
+            return ua
+        if ub[0][1] < ua[0][0]:
+            return ub
+        return None
+    if op == "max":
+        ua = eval_jet1d(expr["lhs"], jet_env, defs_map, sqrt_bits, deg)
+        ub = eval_jet1d(expr["rhs"], jet_env, defs_map, sqrt_bits, deg)
+        if ua is None or ub is None:
+            return None
+        if ua[0][0] > ub[0][1]:
+            return ua
+        if ub[0][0] > ua[0][1]:
+            return ub
+        return None
+    return None
+
+
+def make_1d_jet_env(var_name, iv, deg):
+    out = [iv]
+    if deg >= 1:
+        out.append(ONE_IV)
+    for _ in range(2, deg + 1):
+        out.append(ZERO_IV)
+    return {var_name: out}
+
+
+def _quad_poly_bounds(c1, c2, dlo, dhi, rad_sq):
+    a0 = (c2[0] + c2[1]) * HALF_RAT
+    b0 = (c1[0] + c1[1]) * HALF_RAT
+    v_lo = (a0 * dlo + b0) * dlo
+    v_hi = (a0 * dhi + b0) * dhi
+    q_min = min(v_lo, v_hi)
+    q_max = max(v_lo, v_hi)
+    if a0 != 0:
+        d_star = -b0 / (TWO_RAT * a0)
+        if dlo <= d_star <= dhi:
+            v_star = -(b0 * b0) / (Fraction(4, 1) * a0)
+            if a0 > 0:
+                q_min = min(q_min, v_star)
+            else:
+                q_max = max(q_max, v_star)
+    base = (q_min, q_max)
+    rem_c1 = (c1[0] - b0, c1[1] - b0)
+    rem_c2 = (c2[0] - a0, c2[1] - a0)
+    if rem_c1[0] == 0 and rem_c1[1] == 0 and rem_c2[0] == 0 and rem_c2[1] == 0:
+        return base
+    rem = iv_add(iv_mul(rem_c1, (dlo, dhi)), iv_mul(rem_c2, (ZERO_RAT, rad_sq)))
+    return iv_add(base, rem)
+
+
+def tighten_smooth_linear(lhs_e, rhs_e, add_rhs, defs_map, var_names, box, raw_comb, sqrt_bits, cmp_op=None):
+    comb_iv = iv_add if add_rhs else iv_sub
     nvars = len(var_names)
     if nvars == 0 or len(box) != nvars:
-        return raw_diff
+        return raw_comb
     if not _expr_can_be_smooth(lhs_e, defs_map) or not _expr_can_be_smooth(rhs_e, defs_map):
-        return raw_diff
+        return raw_comb
     ad_env = make_box_ad_env(var_names, box, True)
     ad_l = eval_ad(lhs_e, ad_env, defs_map, nvars, sqrt_bits, True)
     if not ad_l[0]:
-        return raw_diff
+        return raw_comb
     ad_r = eval_ad(rhs_e, ad_env, defs_map, nvars, sqrt_bits, True)
     if not ad_r[0]:
-        return raw_diff
+        return raw_comb
     tot_err = ad_l[4] + ad_r[4]
-    ideal_diff = iv_sub(ad_l[2], ad_r[2])
-    ideal_lo, ideal_hi = ideal_diff
-    cur_best = _finalize_bounds(raw_diff, ideal_lo, ideal_hi, tot_err)
+    ideal_comb = comb_iv(ad_l[2], ad_r[2])
+    ideal_lo, ideal_hi = ideal_comb
+    cur_best = _finalize_bounds(raw_comb, ideal_lo, ideal_hi, tot_err)
     if _cmp_decided(cmp_op, cur_best[0], cur_best[1]):
         return cur_best
 
     if not any(iv[0] < iv[1] for iv in box):
         return cur_best
 
-    grad = [iv_sub(gl, gr) for gl, gr in zip(ad_l[3], ad_r[3])]
+    grad = [comb_iv(gl, gr) for gl, gr in zip(ad_l[3], ad_r[3])]
     has_mono = False
     b_min = []
     b_max = []
@@ -1888,16 +2275,16 @@ def tighten_smooth_diff(lhs_e, rhs_e, defs_map, var_names, box, raw_diff, sqrt_b
             max_l = eval_ideal(lhs_e, env_max, defs_map, sqrt_bits)
             max_r = eval_ideal(rhs_e, env_max, defs_map, sqrt_bits)
             if max_l is not None and max_r is not None:
-                ideal_hi = min(ideal_hi, iv_sub(max_l, max_r)[1])
-                cur_best = _finalize_bounds(raw_diff, ideal_lo, ideal_hi, tot_err)
+                ideal_hi = min(ideal_hi, comb_iv(max_l, max_r)[1])
+                cur_best = _finalize_bounds(raw_comb, ideal_lo, ideal_hi, tot_err)
                 if _cmp_decided(cmp_op, cur_best[0], cur_best[1]):
                     return cur_best
             env_min = dict(zip(var_names, b_min))
             min_l = eval_ideal(lhs_e, env_min, defs_map, sqrt_bits)
             min_r = eval_ideal(rhs_e, env_min, defs_map, sqrt_bits)
             if min_l is not None and min_r is not None:
-                ideal_lo = max(ideal_lo, iv_sub(min_l, min_r)[0])
-                cur_best = _finalize_bounds(raw_diff, ideal_lo, ideal_hi, tot_err)
+                ideal_lo = max(ideal_lo, comb_iv(min_l, min_r)[0])
+                cur_best = _finalize_bounds(raw_comb, ideal_lo, ideal_hi, tot_err)
                 if _cmp_decided(cmp_op, cur_best[0], cur_best[1]):
                     return cur_best
         else:
@@ -1905,16 +2292,16 @@ def tighten_smooth_diff(lhs_e, rhs_e, defs_map, var_names, box, raw_diff, sqrt_b
             min_l = eval_ideal(lhs_e, env_min, defs_map, sqrt_bits)
             min_r = eval_ideal(rhs_e, env_min, defs_map, sqrt_bits)
             if min_l is not None and min_r is not None:
-                ideal_lo = max(ideal_lo, iv_sub(min_l, min_r)[0])
-                cur_best = _finalize_bounds(raw_diff, ideal_lo, ideal_hi, tot_err)
+                ideal_lo = max(ideal_lo, comb_iv(min_l, min_r)[0])
+                cur_best = _finalize_bounds(raw_comb, ideal_lo, ideal_hi, tot_err)
                 if _cmp_decided(cmp_op, cur_best[0], cur_best[1]):
                     return cur_best
             env_max = dict(zip(var_names, b_max))
             max_l = eval_ideal(lhs_e, env_max, defs_map, sqrt_bits)
             max_r = eval_ideal(rhs_e, env_max, defs_map, sqrt_bits)
             if max_l is not None and max_r is not None:
-                ideal_hi = min(ideal_hi, iv_sub(max_l, max_r)[1])
-                cur_best = _finalize_bounds(raw_diff, ideal_lo, ideal_hi, tot_err)
+                ideal_hi = min(ideal_hi, comb_iv(max_l, max_r)[1])
+                cur_best = _finalize_bounds(raw_comb, ideal_lo, ideal_hi, tot_err)
                 if _cmp_decided(cmp_op, cur_best[0], cur_best[1]):
                     return cur_best
 
@@ -1922,43 +2309,121 @@ def tighten_smooth_diff(lhs_e, rhs_e, defs_map, var_names, box, raw_diff, sqrt_b
     b_mid = [(m, m) for m in mids]
 
     if nvars == 1 and ad_l[5] is not None and ad_r[5] is not None:
+        biv0 = box[0]
+        m0 = mids[0]
+        dlo = biv0[0] - m0
+        dhi = biv0[1] - m0
+        delta = (dlo, dhi)
+        rad = max(abs(dlo), abs(dhi))
+        rad_sq = rad * rad
+        g2_box = comb_iv(ad_l[5], ad_r[5])
+
         mid_ad_env = make_box_ad_env(var_names, b_mid, False)
         ad_ml = eval_ad(lhs_e, mid_ad_env, defs_map, nvars, sqrt_bits, False)
         ad_mr = eval_ad(rhs_e, mid_ad_env, defs_map, nvars, sqrt_bits, False)
         if ad_ml[0] and ad_mr[0]:
-            g0_mid = iv_sub(ad_ml[2], ad_mr[2])
-            biv0 = box[0]
-            m0 = mids[0]
-            dlo = biv0[0] - m0
-            dhi = biv0[1] - m0
-            delta = (dlo, dhi)
+            g0_mid = comb_iv(ad_ml[2], ad_mr[2])
             mvt = iv_add(g0_mid, iv_mul(grad[0], delta))
             ideal_lo = max(ideal_lo, mvt[0])
             ideal_hi = min(ideal_hi, mvt[1])
-            cur_best = _finalize_bounds(raw_diff, ideal_lo, ideal_hi, tot_err)
+            cur_best = _finalize_bounds(raw_comb, ideal_lo, ideal_hi, tot_err)
             if _cmp_decided(cmp_op, cur_best[0], cur_best[1]):
                 return cur_best
-            g1_mid = iv_sub(ad_ml[3][0], ad_mr[3][0])
-            g2_box = iv_sub(ad_l[5], ad_r[5])
-            rad = max(abs(dlo), abs(dhi))
-            delta_sq_half = (ZERO_RAT, (rad * rad) * HALF_RAT)
+            g1_mid = comb_iv(ad_ml[3][0], ad_mr[3][0])
+            delta_sq_half = (ZERO_RAT, rad_sq * HALF_RAT)
             t2 = iv_add(iv_add(g0_mid, iv_mul(g1_mid, delta)), iv_mul(g2_box, delta_sq_half))
             ideal_lo = max(ideal_lo, t2[0])
             ideal_hi = min(ideal_hi, t2[1])
-            return _finalize_bounds(raw_diff, ideal_lo, ideal_hi, tot_err)
+            cur_best = _finalize_bounds(raw_comb, ideal_lo, ideal_hi, tot_err)
+            if _cmp_decided(cmp_op, cur_best[0], cur_best[1]):
+                return cur_best
+
+        vnm = var_names[0]
+        jl_box = eval_jet1d(lhs_e, make_1d_jet_env(vnm, biv0, 4), defs_map, sqrt_bits, 4)
+        jr_box = eval_jet1d(rhs_e, make_1d_jet_env(vnm, biv0, 4), defs_map, sqrt_bits, 4) if jl_box is not None else None
+        if jl_box is not None and jr_box is not None:
+            jl_mid = eval_jet1d(lhs_e, make_1d_jet_env(vnm, (m0, m0), 3), defs_map, sqrt_bits, 3)
+            jr_mid = eval_jet1d(rhs_e, make_1d_jet_env(vnm, (m0, m0), 3), defs_map, sqrt_bits, 3) if jl_mid is not None else None
+            if jl_mid is not None and jr_mid is not None:
+                c0 = comb_iv(jl_mid[0], jr_mid[0])
+                c1 = comb_iv(jl_mid[1], jr_mid[1])
+                c2 = comb_iv(jl_mid[2], jr_mid[2])
+                c3 = comb_iv(jl_mid[3], jr_mid[3])
+                c4_box = comb_iv(jl_box[4], jr_box[4])
+                d2_iv = (ZERO_RAT, rad_sq)
+                d3_iv = (dlo * dlo * dlo, dhi * dhi * dhi)
+                d4_iv = (ZERO_RAT, rad_sq * rad_sq)
+                lin_tangent = iv_add(c0, iv_mul(c1, delta))
+                q12 = _quad_poly_bounds(c1, c2, dlo, dhi, rad_sq)
+                t4 = iv_add(iv_add(iv_add(c0, q12), iv_mul(c3, d3_iv)), iv_mul(c4_box, d4_iv))
+                ideal_lo = max(ideal_lo, t4[0])
+                ideal_hi = min(ideal_hi, t4[1])
+                cur_best = _finalize_bounds(raw_comb, ideal_lo, ideal_hi, tot_err)
+                if _cmp_decided(cmp_op, cur_best[0], cur_best[1]):
+                    return cur_best
+
+                three_iv = (Fraction(3, 1), Fraction(3, 1))
+                four_iv = (Fraction(4, 1), Fraction(4, 1))
+                six_iv = (Fraction(6, 1), Fraction(6, 1))
+                twelve_iv = (Fraction(12, 1), Fraction(12, 1))
+                g1_t3 = iv_add(
+                    iv_add(iv_add(c1, iv_mul(iv_mul(TWO_IV, c2), delta)), iv_mul(iv_mul(three_iv, c3), d2_iv)),
+                    iv_mul(iv_mul(four_iv, c4_box), d3_iv),
+                )
+                g2_t2 = iv_add(
+                    iv_add(iv_mul(TWO_IV, c2), iv_mul(iv_mul(six_iv, c3), delta)),
+                    iv_mul(iv_mul(twelve_iv, c4_box), d2_iv),
+                )
+                g2_lo = max(g2_box[0], g2_t2[0])
+                g2_hi = min(g2_box[1], g2_t2[1])
+                if g2_lo >= 0:
+                    ideal_lo = max(ideal_lo, lin_tangent[0])
+                if g2_hi <= 0:
+                    ideal_hi = min(ideal_hi, lin_tangent[1])
+                if g2_lo >= 0 or g2_hi <= 0:
+                    cur_best = _finalize_bounds(raw_comb, ideal_lo, ideal_hi, tot_err)
+                    if _cmp_decided(cmp_op, cur_best[0], cur_best[1]):
+                        return cur_best
+                if g1_t3[0] >= 0 or g1_t3[1] <= 0 or g2_lo >= 0 or g2_hi <= 0:
+                    env_a = {vnm: (biv0[0], biv0[0])}
+                    env_b = {vnm: (biv0[1], biv0[1])}
+                    la = eval_ideal(lhs_e, env_a, defs_map, sqrt_bits)
+                    ra = eval_ideal(rhs_e, env_a, defs_map, sqrt_bits)
+                    lb = eval_ideal(lhs_e, env_b, defs_map, sqrt_bits)
+                    rb = eval_ideal(rhs_e, env_b, defs_map, sqrt_bits)
+                    if la is not None and ra is not None and lb is not None and rb is not None:
+                        ga = comb_iv(la, ra)
+                        gb = comb_iv(lb, rb)
+                        if g1_t3[0] >= 0:
+                            ideal_lo = max(ideal_lo, ga[0])
+                            ideal_hi = min(ideal_hi, gb[1])
+                        elif g1_t3[1] <= 0:
+                            ideal_lo = max(ideal_lo, gb[0])
+                            ideal_hi = min(ideal_hi, ga[1])
+                        else:
+                            if g2_lo >= 0:
+                                ideal_hi = min(ideal_hi, max(ga[1], gb[1]))
+                            if g2_hi <= 0:
+                                ideal_lo = max(ideal_lo, min(ga[0], gb[0]))
+                        cur_best = _finalize_bounds(raw_comb, ideal_lo, ideal_hi, tot_err)
+        return cur_best
 
     env_mid = dict(zip(var_names, b_mid))
     mid_l = eval_ideal(lhs_e, env_mid, defs_map, sqrt_bits)
     mid_r = eval_ideal(rhs_e, env_mid, defs_map, sqrt_bits)
     if mid_l is not None and mid_r is not None:
-        mvt = iv_sub(mid_l, mid_r)
+        mvt = comb_iv(mid_l, mid_r)
         for biv, mj, gj in zip(box, mids, grad):
             delta = (biv[0] - mj, biv[1] - mj)
             mvt = iv_add(mvt, iv_mul(gj, delta))
         ideal_lo = max(ideal_lo, mvt[0])
         ideal_hi = min(ideal_hi, mvt[1])
-        cur_best = _finalize_bounds(raw_diff, ideal_lo, ideal_hi, tot_err)
+        cur_best = _finalize_bounds(raw_comb, ideal_lo, ideal_hi, tot_err)
     return cur_best
+
+
+def tighten_smooth_diff(lhs_e, rhs_e, defs_map, var_names, box, raw_diff, sqrt_bits, cmp_op=None):
+    return tighten_smooth_linear(lhs_e, rhs_e, False, defs_map, var_names, box, raw_diff, sqrt_bits, cmp_op)
 
 
 def _cmp_iv_kleene(op, lv, rv):
@@ -2047,6 +2512,33 @@ def eval_cmp(op, lhs_e, rhs_e, val_env, defs_map, var_names, top_box, use_top_ad
     raw = _cmp_iv_kleene(op, lv, rv)
     if raw != "Unknown" or not use_top_ad:
         return raw
+    if (op in ("le", "lt") and lhs_e["op"] == "abs") or (op in ("ge", "gt") and rhs_e["op"] == "abs"):
+        if op in ("le", "lt"):
+            u_e = lhs_e["arg"]
+            b_e = rhs_e
+            b_iv = rv
+            abs_hi = lv[1]
+            strict = op == "lt"
+        else:
+            u_e = rhs_e["arg"]
+            b_e = lhs_e
+            b_iv = lv
+            abs_hi = rv[1]
+            strict = op == "gt"
+        u_sym = (-abs_hi, abs_hi)
+        cmp_pos = "lt" if strict else "le"
+        cmp_neg = "gt" if strict else "ge"
+        d_pos = tighten_smooth_linear(u_e, b_e, False, defs_map, var_names, top_box, iv_sub(u_sym, b_iv), sqrt_bits, cmp_pos)
+        if (not strict and d_pos[0] > 0) or (strict and d_pos[0] >= 0):
+            return "False"
+        pos_ok = (d_pos[1] < 0) if strict else (d_pos[1] <= 0)
+        d_neg = tighten_smooth_linear(u_e, b_e, True, defs_map, var_names, top_box, iv_add(u_sym, b_iv), sqrt_bits, cmp_neg)
+        if (not strict and d_neg[1] < 0) or (strict and d_neg[1] <= 0):
+            return "False"
+        neg_ok = (d_neg[0] > 0) if strict else (d_neg[0] >= 0)
+        if pos_ok and neg_ok:
+            return "True"
+        return "Unknown"
     if (lhs_e["op"] == "abs" and lv[0] == 0) or (rhs_e["op"] == "abs" and rv[0] == 0):
         return raw
     diff = tighten_smooth_diff(lhs_e, rhs_e, defs_map, var_names, top_box, iv_sub(lv, rv), sqrt_bits, op)

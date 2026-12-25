@@ -310,6 +310,21 @@ fn append_spec_sexpr(var r: mem::Region, spec: ast::Spec, eid: i64, var out: str
             SetEmpty => out.append_bytes(var r, "(set_empty)"),
             SetHas => append_spec_bin_sexpr(var r, spec, "set_has", nd.a, nd.b, var out),
             SetAdd => append_spec_bin_sexpr(var r, spec, "set_add", nd.a, nd.b, var out),
+            SetRemove => append_spec_bin_sexpr(var r, spec, "set_remove", nd.a, nd.b, var out),
+            SetSize => {
+                out.append_bytes(var r, "(set_size ");
+                append_spec_sexpr(var r, spec, nd.a, var out);
+                out.append_byte(var r, 41);
+            },
+            LetExpr => {
+                out.append_bytes(var r, "(let ");
+                out.append_bytes(var r, nd.name.as_bytes());
+                out.append_byte(var r, 32);
+                append_spec_sexpr(var r, spec, nd.a, var out);
+                out.append_byte(var r, 32);
+                append_spec_sexpr(var r, spec, nd.b, var out);
+                out.append_byte(var r, 41);
+            },
             Forall => {
                 out.append_bytes(var r, "(forall ");
                 out.append_bytes(var r, nd.name.as_bytes());
@@ -1044,6 +1059,18 @@ fn sexpr_contains_ident(var r: mem::Region, s: []u8, cand: []u8) -> bool {
         }
         return false;
     }
+    if mem::equal_bytes(hb, "let") and elems.len() == 4 {
+        if elems.at(1) |lv| {
+            if mem::equal_bytes(lv.as_bytes(), cand) { return true; }
+        }
+        if elems.at(2) |ve| {
+            if sexpr_contains_ident(var r, ve.as_bytes(), cand) { return true; }
+        }
+        if elems.at(3) |bd| {
+            if sexpr_contains_ident(var r, bd.as_bytes(), cand) { return true; }
+        }
+        return false;
+    }
     if mem::equal_bytes(hb, "match") and elems.len() >= 2 {
         if elems.at(1) |sc| {
             if sexpr_contains_ident(var r, sc.as_bytes(), cand) { return true; }
@@ -1112,6 +1139,18 @@ fn sexpr_mentions_free_var(var r: mem::Region, s: []u8, cand: []u8) -> bool {
             if mem::equal_bytes(qv.as_bytes(), cand) { return false; }
         }
         if elems.at(4) |bd| {
+            return sexpr_mentions_free_var(var r, bd.as_bytes(), cand);
+        }
+        return false;
+    }
+    if mem::equal_bytes(hb, "let") and elems.len() == 4 {
+        if elems.at(2) |ve| {
+            if sexpr_mentions_free_var(var r, ve.as_bytes(), cand) { return true; }
+        }
+        if elems.at(1) |lv| {
+            if mem::equal_bytes(lv.as_bytes(), cand) { return false; }
+        }
+        if elems.at(3) |bd| {
             return sexpr_mentions_free_var(var r, bd.as_bytes(), cand);
         }
         return false;
@@ -1199,6 +1238,30 @@ fn subst_sexpr_var(var r: mem::Region, s: []u8, vname: []u8, repl: []u8) -> stri
             let nb = subst_sexpr_var(var r, bd.as_bytes(), vname, repl);
             out.append_byte(var r, 32);
             out.append_bytes(var r, nb.as_bytes());
+        }
+        out.append_byte(var r, 41);
+        return move out;
+    }
+    if mem::equal_bytes(hb, "let") and elems.len() == 4 {
+        var shadowed = false;
+        if elems.at(1) |lv| {
+            if mem::equal_bytes(lv.as_bytes(), vname) { shadowed = true; }
+        }
+        var out = string::from_bytes(var r, "(let");
+        if elems.at(1) |lv| { out.append_byte(var r, 32); out.append_bytes(var r, lv.as_bytes()); }
+        if elems.at(2) |ve| {
+            let nve = subst_sexpr_var(var r, ve.as_bytes(), vname, repl);
+            out.append_byte(var r, 32);
+            out.append_bytes(var r, nve.as_bytes());
+        }
+        if elems.at(3) |bd| {
+            out.append_byte(var r, 32);
+            if shadowed {
+                out.append_bytes(var r, bd.as_bytes());
+            } else {
+                let nb = subst_sexpr_var(var r, bd.as_bytes(), vname, repl);
+                out.append_bytes(var r, nb.as_bytes());
+            }
         }
         out.append_byte(var r, 41);
         return move out;
@@ -1319,6 +1382,32 @@ fn subst_sexpr_subexpr(var r: mem::Region, s: []u8, from_s: []u8, to_s: []u8) ->
             let nb = subst_sexpr_subexpr(var r, bd.as_bytes(), from_s, to_s);
             out.append_byte(var r, 32);
             out.append_bytes(var r, nb.as_bytes());
+        }
+        out.append_byte(var r, 41);
+        return move out;
+    }
+    if mem::equal_bytes(hb, "let") and elems.len() == 4 {
+        var blocked = false;
+        if elems.at(1) |lv| {
+            if sexpr_mentions_free_var(var r, from_s, lv.as_bytes()) or sexpr_mentions_free_var(var r, to_s, lv.as_bytes()) {
+                blocked = true;
+            }
+        }
+        var out = string::from_bytes(var r, "(let");
+        if elems.at(1) |lv| { out.append_byte(var r, 32); out.append_bytes(var r, lv.as_bytes()); }
+        if elems.at(2) |ve| {
+            let nve = subst_sexpr_subexpr(var r, ve.as_bytes(), from_s, to_s);
+            out.append_byte(var r, 32);
+            out.append_bytes(var r, nve.as_bytes());
+        }
+        if elems.at(3) |bd| {
+            out.append_byte(var r, 32);
+            if blocked {
+                out.append_bytes(var r, bd.as_bytes());
+            } else {
+                let nb = subst_sexpr_subexpr(var r, bd.as_bytes(), from_s, to_s);
+                out.append_bytes(var r, nb.as_bytes());
+            }
         }
         out.append_byte(var r, 41);
         return move out;
@@ -2634,7 +2723,7 @@ fn verify_bool_taut_split(var r: mem::Region, spec: ast::Spec, arena: CertArena,
         if lb.at(0) |h| { fn_b.append_bytes(var r, h.as_bytes()); }
         let fnb = fn_a.as_bytes();
         if !mem::equal_bytes(fnb, fn_b.as_bytes()) { return false; }
-        if mem::equal_bytes(fnb, "forall") or mem::equal_bytes(fnb, "exists") or mem::equal_bytes(fnb, "match")
+        if mem::equal_bytes(fnb, "let") or mem::equal_bytes(fnb, "forall") or mem::equal_bytes(fnb, "exists") or mem::equal_bytes(fnb, "match")
             or mem::equal_bytes(fnb, "arm") or mem::equal_bytes(fnb, "ctor") or mem::equal_bytes(fnb, "pat") {
             return false;
         }

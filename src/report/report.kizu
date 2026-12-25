@@ -170,7 +170,7 @@ pub fn format_terminal(
         out.append_bytes(var r, " [TRUNCATED]");
     }
     out.append_bytes(var r, ", ");
-    fmt::append_i64(var r, var out, exp.edges.len());
+    fmt::append_i64(var r, var out, exp.total_edges);
     out.append_bytes(var r, " edges, explore ");
     fmt::append_i64(var r, var out, explore_ms);
     out.append_bytes(var r, "ms, prove ");
@@ -358,6 +358,13 @@ pub fn format_terminal(
 pub fn format_mermaid(var r: mem::Region, spec: ast::Spec, exp: eval::ExploreReport) -> string::String {
     var out = string::new(var r);
     out.append_bytes(var r, "flowchart LR\n");
+    if exp.total_edges > exp.edges.len() {
+        out.append_bytes(var r, "  %% visual edge cap: ");
+        fmt::append_i64(var r, var out, exp.edges.len());
+        out.append_byte(var r, 47);
+        fmt::append_i64(var r, var out, exp.total_edges);
+        out.append_bytes(var r, " explored edges recorded\n");
+    }
     var i: i64 = 0;
     while exp.nodes.at(i) |nd| {
         if i < 60 {
@@ -455,7 +462,7 @@ fn build_report_json(
     out.append_bytes(var r, "],\"totalNodes\":");
     fmt::append_i64(var r, var out, exp.nodes.len());
     out.append_bytes(var r, ",\"totalEdges\":");
-    fmt::append_i64(var r, var out, exp.edges.len());
+    fmt::append_i64(var r, var out, exp.total_edges);
     out.append_bytes(var r, ",\"edges\":[");
     i = 0;
     var emitted_edges: i64 = 0;
@@ -768,6 +775,7 @@ pub fn format_html(
         \\const totalCerts = DATA.proofSummaries.reduce((a,b)=>a+b.certs,0) + DATA.theorems.reduce((a,b)=>a+b.certNodes,0);
         \\const cards = [
         \\  ['States', `${DATA.totalNodes}${DATA.truncated?'+':''}`],
+        \\  ['Edges', `${DATA.totalEdges}${DATA.truncated?'+':''}`],
         \\  ['Safety', `${DATA.invariants.filter(x=>x.passed).length}/${DATA.invariants.length}`],
         \\  ['Liveness', `${DATA.liveness.filter(x=>x.passed && !x.incomplete).length}/${DATA.liveness.length}`],
         \\  ['Inductive', `${DATA.proofSummaries.filter(x=>x.status==='proved').length}/${DATA.proofSummaries.length}`],
@@ -919,7 +927,8 @@ pub fn format_html(
         \\  const pedges = Array.from(pedgeMap.values());
         \\  const maxShow = Math.min(pnodes.length, 32);
         \\  const capNote = pnodes.length > maxShow ? ` (showing ${maxShow} of ${pnodes.length})` : '';
-        \\  document.getElementById('graph-meta').textContent = `${pnodes.length} projected nodes${capNote} (from ${DATA.nodes.length}/${DATA.totalNodes} states), ${pedges.length} grouped edges`;
+        \\  const edgeCapNote = DATA.edges.length < DATA.totalEdges ? ` (visual cap ${DATA.edges.length}/${DATA.totalEdges} edges)` : '';
+        \\  document.getElementById('graph-meta').textContent = `${pnodes.length} projected nodes${capNote} (from ${DATA.nodes.length}/${DATA.totalNodes} states), ${pedges.length} grouped edges${edgeCapNote}`;
         \\  const byDepth = new Map();
         \\  for(let i=0;i<maxShow;i++){
         \\    const d = pnodes[i].depth;

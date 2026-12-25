@@ -1,0 +1,83 @@
+numeric QuantumFirstPrinciples
+
+def helium_1s2_energy(alpha: Real) -> Real {
+    alpha^2 - (27 / 8) * alpha
+}
+
+def hydrogen_1s_energy(alpha: Real) -> Real {
+    (1 / 2) * alpha^2 - alpha
+}
+
+def pbe_fx(s: Real) -> Real {
+    let kappa = 0.804 in
+    let mu = 0.2195149727645171 in
+    1 + kappa - kappa / (1 + (mu * s^2) / kappa)
+}
+
+def pbe_fx_deriv(s: Real) -> Real {
+    let kappa = 0.804 in
+    let mu = 0.2195149727645171 in
+    (2 * mu * s) / (1 + (mu * s^2) / kappa)^2
+}
+
+def pbe_fx_f64(s: Real) -> Real {
+    let rs = round_f64(s) in
+    let kappa = round_f64(0.804) in
+    let mu = round_f64(0.2195149727645171) in
+    let one_plus_k = round_f64(1.804) in
+    let s2 = f64_mul(rs, rs) in
+    let denom = f64_add(1, f64_div(f64_mul(mu, s2), kappa)) in
+    f64_sub(one_plus_k, f64_div(kappa, denom))
+}
+
+def anharmonic_gaussian_energy(alpha: Real) -> Real {
+    alpha / 4 + 1 / (4 * alpha) + 3 / (4 * alpha^2)
+}
+
+theorem helium_hylleraas_variational_bound(alpha in [0, 4])
+    ensures helium_1s2_energy(alpha) >= -729 / 256
+{
+    interval(max_boxes = 16, max_depth = 4)
+}
+
+theorem hydrogen_1s_variational_bound(alpha in [0, 4])
+    ensures hydrogen_1s_energy(alpha) >= -1 / 2
+{
+    interval(max_boxes = 16, max_depth = 4)
+}
+
+theorem dft_pbe_lieb_oxford_bounds(s in [0, 100])
+    ensures 1 <= pbe_fx(s) and pbe_fx(s) <= 1.804
+{
+    interval(max_boxes = 64, max_depth = 8)
+}
+
+theorem dft_pbe_strict_monotonicity(s in [0, 100])
+    ensures pbe_fx(s + 1 / 10) > pbe_fx(s)
+{
+    interval(max_boxes = 128, max_depth = 14)
+}
+
+theorem dft_pbe_positive_derivative(s in [1e-9, 100])
+    ensures pbe_fx_deriv(s) > 0
+{
+    interval(max_boxes = 16, max_depth = 4)
+}
+
+theorem dft_pbe_f64_eval_error(s in [0, 100])
+    ensures abs(pbe_fx_f64(s) - pbe_fx(s)) <= 1e-6
+{
+    interval(max_boxes = 256, max_depth = 14)
+}
+
+theorem dft_pbe_f64_valence_error(s in [0, 1])
+    ensures abs(pbe_fx_f64(s) - pbe_fx(s)) <= 1e-10
+{
+    interval(max_boxes = 128, max_depth = 12)
+}
+
+theorem anharmonic_oscillator_gaussian_variational_bound(alpha in [1 / 4, 17 / 4])
+    ensures anharmonic_gaussian_energy(alpha) >= 13 / 16
+{
+    interval(max_boxes = 64, max_depth = 10)
+}

@@ -237,6 +237,8 @@ def sexpr_contains_ident(sexpr, cand):
     hd = els[0]
     if hd in ("forall", "exists") and len(els) == 5:
         return els[1] == cand or sexpr_contains_ident(els[4], cand)
+    if hd == "let" and len(els) == 4:
+        return els[1] == cand or sexpr_contains_ident(els[2], cand) or sexpr_contains_ident(els[3], cand)
     if hd == "match" and len(els) >= 2:
         if sexpr_contains_ident(els[1], cand):
             return True
@@ -277,6 +279,12 @@ def sexpr_mentions_free_var(sexpr, cand):
         if els[1] == cand:
             return False
         return sexpr_mentions_free_var(els[4], cand)
+    if hd == "let" and len(els) == 4:
+        if sexpr_mentions_free_var(els[2], cand):
+            return True
+        if els[1] == cand:
+            return False
+        return sexpr_mentions_free_var(els[3], cand)
     if hd == "match" and len(els) >= 2:
         if sexpr_mentions_free_var(els[1], cand):
             return True
@@ -316,6 +324,10 @@ def subst_sexpr_var(sexpr, vname, repl):
         if els[1] == vname:
             return t
         return f"({hd} {els[1]} {els[2]} {els[3]} {subst_sexpr_var(els[4], vname, repl)})"
+    if hd == "let" and len(els) == 4:
+        nve = subst_sexpr_var(els[2], vname, repl)
+        nbd = els[3] if els[1] == vname else subst_sexpr_var(els[3], vname, repl)
+        return f"(let {els[1]} {nve} {nbd})"
     if hd == "match" and len(els) >= 2:
         ns = subst_sexpr_var(els[1], vname, repl)
         arms_out = []
@@ -355,6 +367,13 @@ def subst_sexpr_subexpr(sexpr, from_s, to_s):
         if sexpr_mentions_free_var(from_s, els[1]) or sexpr_mentions_free_var(to_s, els[1]):
             return t
         return f"({hd} {els[1]} {els[2]} {els[3]} {subst_sexpr_subexpr(els[4], from_s, to_s)})"
+    if hd == "let" and len(els) == 4:
+        nve = subst_sexpr_subexpr(els[2], from_s, to_s)
+        if sexpr_mentions_free_var(from_s, els[1]) or sexpr_mentions_free_var(to_s, els[1]):
+            nbd = els[3]
+        else:
+            nbd = subst_sexpr_subexpr(els[3], from_s, to_s)
+        return f"(let {els[1]} {nve} {nbd})"
     if hd == "match" and len(els) >= 2:
         ns = subst_sexpr_subexpr(els[1], from_s, to_s)
         arms_out = []
@@ -756,7 +775,7 @@ def verify_bool_taut_split(detail, hyps, concl, child_seqs, datas, data_arities)
         lb = split_sexpr_elements(ce[2])
         if not la or not lb or len(la) < 2 or len(la) != len(lb) or la[0] != lb[0]:
             return False
-        if la[0] in ("forall", "exists", "match", "arm", "ctor", "pat"):
+        if la[0] in ("let", "forall", "exists", "match", "arm", "ctor", "pat"):
             return False
         conjuncts = []
         flatten_and(els[1], conjuncts)

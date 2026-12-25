@@ -631,6 +631,106 @@ fn solve_lia_bb(var r: mem::Region, ineqs: array::Array<LinIneq>, nvars: i64, de
     }
 }
 
+fn solve_lia_bb_compact(var r: mem::Region, ineqs: array::Array<LinIneq>, nvars: i64) -> IntSolveResult {
+    var used = array::new<bool>(var r);
+    var old_to_new = array::new<i64>(var r);
+    var j: i64 = 0;
+    while j < nvars {
+        used.push(var r, false);
+        old_to_new.push(var r, -1);
+        j = j + 1;
+    }
+    var i: i64 = 0;
+    while ineqs.at(i) |iq| {
+        j = 0;
+        while iq.coeffs.get(j) |c| {
+            if c != 0 {
+                if used.at_mut(j) |var slot| { slot = true; }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var active_n: i64 = 0;
+    j = 0;
+    while j < nvars {
+        var u = false;
+        if used.get(j) |uv| { u = uv; }
+        if u {
+            if old_to_new.at_mut(j) |var slot| { slot = active_n; }
+            active_n = active_n + 1;
+        }
+        j = j + 1;
+    }
+    if active_n == 0 {
+        i = 0;
+        while ineqs.at(i) |iq| {
+            if iq.rhs < 0 {
+                return IntSolveResult {
+                    status: SimplexStatus::UnsatVerified,
+                    int_sol: array::new<i64>(var r),
+                    certs: 1,
+                };
+            }
+            i = i + 1;
+        }
+        var zsol = array::new<i64>(var r);
+        j = 0;
+        while j < nvars {
+            zsol.push(var r, 0);
+            j = j + 1;
+        }
+        return IntSolveResult {
+            status: SimplexStatus::Sat,
+            int_sol: move zsol,
+            certs: 0,
+        };
+    }
+    if active_n == nvars {
+        return solve_lia_bb(var r, ineqs, nvars, 0);
+    }
+    var compact = array::new<LinIneq>(var r);
+    i = 0;
+    while ineqs.at(i) |iq| {
+        var cs = array::new<i64>(var r);
+        j = 0;
+        while j < nvars {
+            var u = false;
+            if used.get(j) |uv| { u = uv; }
+            if u {
+                var cv: i64 = 0;
+                if iq.coeffs.get(j) |c| { cv = c; }
+                cs.push(var r, cv);
+            }
+            j = j + 1;
+        }
+        let ciq = LinIneq { coeffs: move cs, rhs: iq.rhs };
+        compact.push(var r, move ciq);
+        i = i + 1;
+    }
+    let res = solve_lia_bb(var r, compact, active_n, 0);
+    if res.status != SimplexStatus::Sat {
+        return move res;
+    }
+    var full_sol = array::new<i64>(var r);
+    j = 0;
+    while j < nvars {
+        var mapped: i64 = -1;
+        if old_to_new.get(j) |m| { mapped = m; }
+        var val: i64 = 0;
+        if mapped >= 0 {
+            if res.int_sol.get(mapped) |v| { val = v; }
+        }
+        full_sol.push(var r, val);
+        j = j + 1;
+    }
+    return IntSolveResult {
+        status: SimplexStatus::Sat,
+        int_sol: move full_sol,
+        certs: 0,
+    };
+}
+
 fn state_slot_sym_name(var r: mem::Region, var_idx: i64, k: i64) -> string::String {
     var s = string::from_bytes(var r, "__v_");
     fmt::append_i64(var r, var s, var_idx);
@@ -773,17 +873,65 @@ fn clone_exprs(var r: mem::Region, src: array::Array<ast::ExprNode>) -> array::A
 }
 
 fn eval_int_lit(exprs: array::Array<ast::ExprNode>, eid: i64, var ok: bool) -> i64 {
+    if !ok or eid < 0 {
+        ok = false;
+        return 0;
+    }
     if exprs.at(eid) |nd| {
         if nd.kind == ast::ExprKind::IntLit {
             return nd.int_val;
         }
         if nd.kind == ast::ExprKind::Neg {
             let v = eval_int_lit(exprs, nd.a, var ok);
-            if v == i64_min_val() {
+            if !ok or v == i64_min_val() {
                 ok = false;
                 return 0;
             }
             return -v;
+        }
+        if nd.kind == ast::ExprKind::Add {
+            let va = eval_int_lit(exprs, nd.a, var ok);
+            let vb = eval_int_lit(exprs, nd.b, var ok);
+            if !ok or !within_add_bound(va) or !within_add_bound(vb) {
+                ok = false;
+                return 0;
+            }
+            return va + vb;
+        }
+        if nd.kind == ast::ExprKind::Sub {
+            let va = eval_int_lit(exprs, nd.a, var ok);
+            let vb = eval_int_lit(exprs, nd.b, var ok);
+            if !ok or !within_add_bound(va) or !within_add_bound(vb) {
+                ok = false;
+                return 0;
+            }
+            return va - vb;
+        }
+        if nd.kind == ast::ExprKind::Mul {
+            let va = eval_int_lit(exprs, nd.a, var ok);
+            let vb = eval_int_lit(exprs, nd.b, var ok);
+            if !ok or !within_mul_bound(va) or !within_mul_bound(vb) {
+                ok = false;
+                return 0;
+            }
+            return va * vb;
+        }
+        if nd.kind == ast::ExprKind::Div {
+            let va = eval_int_lit(exprs, nd.a, var ok);
+            let vb = eval_int_lit(exprs, nd.b, var ok);
+            if !ok or (va == i64_min_val() and vb == -1) {
+                ok = false;
+                return 0;
+            }
+            return safe_div_i64(va, vb);
+        }
+        if nd.kind == ast::ExprKind::Mod {
+            let va = eval_int_lit(exprs, nd.a, var ok);
+            let vb = eval_int_lit(exprs, nd.b, var ok);
+            if !ok {
+                return 0;
+            }
+            return euclid_mod_i64(va, vb);
         }
     }
     ok = false;
@@ -827,11 +975,13 @@ fn expr_struct_eq(
                     }
                     var k: i64 = 0;
                     while k < n1.b {
+                        var has1 = false;
+                        var has2 = false;
                         var a1: i64 = -1;
                         var a2: i64 = -1;
-                        if lists.get(n1.a + k) |v| { a1 = v; }
-                        if lists.get(n2.a + k) |v| { a2 = v; }
-                        if !expr_struct_eq(exprs, lists, a1, a2) {
+                        if lists.get(n1.a + k) |v| { a1 = v; has1 = true; }
+                        if lists.get(n2.a + k) |v| { a2 = v; has2 = true; }
+                        if !has1 or !has2 or !expr_struct_eq(exprs, lists, a1, a2) {
                             return false;
                         }
                         k = k + 1;
@@ -844,11 +994,13 @@ fn expr_struct_eq(
                     }
                     var k: i64 = 0;
                     while k < n1.b {
+                        var has1 = false;
+                        var has2 = false;
                         var a1: i64 = -1;
                         var a2: i64 = -1;
-                        if lists.get(n1.a + k) |v| { a1 = v; }
-                        if lists.get(n2.a + k) |v| { a2 = v; }
-                        if !expr_struct_eq(exprs, lists, a1, a2) {
+                        if lists.get(n1.a + k) |v| { a1 = v; has1 = true; }
+                        if lists.get(n2.a + k) |v| { a2 = v; has2 = true; }
+                        if !has1 or !has2 or !expr_struct_eq(exprs, lists, a1, a2) {
                             return false;
                         }
                         k = k + 1;
@@ -980,6 +1132,38 @@ fn reduce_set_has(
             let eq_e = push_sym_node(var r, var exprs, ast::ExprKind::Eq, 0, sb, k_eid, -1, "", "");
             return push_sym_node(var r, var exprs, ast::ExprKind::Or, 0, eq_e, rest_e, -1, "", "");
         }
+        if s_kind == ast::ExprKind::SetRemove {
+            if expr_struct_eq(exprs, lists, sb, k_eid) {
+                return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, 0, -1, -1, -1, "", "");
+            }
+            var ok1 = true;
+            var ok2 = true;
+            let v1 = eval_int_lit(exprs, sb, var ok1);
+            let v2 = eval_int_lit(exprs, k_eid, var ok2);
+            if ok1 and ok2 {
+                if v1 == v2 {
+                    return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, 0, -1, -1, -1, "", "");
+                }
+                return reduce_set_has(var r, var exprs, lists, sa, k_eid);
+            }
+            let rest_e = reduce_set_has(var r, var exprs, lists, sa, k_eid);
+            var rest_is_bool = false;
+            var rest_bval: i64 = 0;
+            if exprs.at(rest_e) |rn| {
+                if rn.kind == ast::ExprKind::BoolLit {
+                    rest_is_bool = true;
+                    rest_bval = rn.int_val;
+                }
+            }
+            if rest_is_bool {
+                if rest_bval == 0 {
+                    return rest_e;
+                }
+                return push_sym_node(var r, var exprs, ast::ExprKind::Ne, 0, k_eid, sb, -1, "", "");
+            }
+            let ne_e = push_sym_node(var r, var exprs, ast::ExprKind::Ne, 0, k_eid, sb, -1, "", "");
+            return push_sym_node(var r, var exprs, ast::ExprKind::And, 0, ne_e, rest_e, -1, "", "");
+        }
         if s_kind == ast::ExprKind::Ite {
             let rt = reduce_set_has(var r, var exprs, lists, sb, k_eid);
             let re = reduce_set_has(var r, var exprs, lists, sc, k_eid);
@@ -990,6 +1174,88 @@ fn reduce_set_has(
         }
     }
     return push_sym_node(var r, var exprs, ast::ExprKind::SetHas, 0, s_eid, k_eid, -1, "", "");
+}
+
+fn reduce_set_size(
+    var r: mem::Region,
+    var exprs: array::Array<ast::ExprNode>,
+    lists: array::Array<i64>,
+    s_eid: i64,
+) -> i64 {
+    var s_found = false;
+    var s_kind = ast::ExprKind::IntLit;
+    var sa: i64 = -1;
+    var sb: i64 = -1;
+    var sc: i64 = -1;
+    if exprs.at(s_eid) |nd| {
+        s_found = true;
+        s_kind = nd.kind;
+        sa = nd.a;
+        sb = nd.b;
+        sc = nd.c;
+    }
+    if s_found {
+        if s_kind == ast::ExprKind::SetEmpty {
+            return push_sym_node(var r, var exprs, ast::ExprKind::IntLit, 0, -1, -1, -1, "", "");
+        }
+        if s_kind == ast::ExprKind::SetAdd {
+            let has_e = reduce_set_has(var r, var exprs, lists, sa, sb);
+            let sz_s = reduce_set_size(var r, var exprs, lists, sa);
+            let one_e = push_sym_node(var r, var exprs, ast::ExprKind::IntLit, 1, -1, -1, -1, "", "");
+            var ok_sz = true;
+            let sz_v = eval_int_lit(exprs, sz_s, var ok_sz);
+            let plus1 = if ok_sz {
+                push_sym_node(var r, var exprs, ast::ExprKind::IntLit, sz_v + 1, -1, -1, -1, "", "")
+            } else {
+                push_sym_node(var r, var exprs, ast::ExprKind::Add, 0, sz_s, one_e, -1, "", "")
+            };
+            var has_is_bool = false;
+            var has_bval: i64 = 0;
+            if exprs.at(has_e) |hn| {
+                if hn.kind == ast::ExprKind::BoolLit {
+                    has_is_bool = true;
+                    has_bval = hn.int_val;
+                }
+            }
+            if has_is_bool {
+                return if has_bval != 0 { sz_s } else { plus1 };
+            }
+            return push_sym_node(var r, var exprs, ast::ExprKind::Ite, 0, has_e, sz_s, plus1, "", "");
+        }
+        if s_kind == ast::ExprKind::SetRemove {
+            let has_e = reduce_set_has(var r, var exprs, lists, sa, sb);
+            let sz_s = reduce_set_size(var r, var exprs, lists, sa);
+            let one_e = push_sym_node(var r, var exprs, ast::ExprKind::IntLit, 1, -1, -1, -1, "", "");
+            var ok_sz = true;
+            let sz_v = eval_int_lit(exprs, sz_s, var ok_sz);
+            let minus1 = if ok_sz {
+                push_sym_node(var r, var exprs, ast::ExprKind::IntLit, sz_v - 1, -1, -1, -1, "", "")
+            } else {
+                push_sym_node(var r, var exprs, ast::ExprKind::Sub, 0, sz_s, one_e, -1, "", "")
+            };
+            var has_is_bool = false;
+            var has_bval: i64 = 0;
+            if exprs.at(has_e) |hn| {
+                if hn.kind == ast::ExprKind::BoolLit {
+                    has_is_bool = true;
+                    has_bval = hn.int_val;
+                }
+            }
+            if has_is_bool {
+                return if has_bval != 0 { minus1 } else { sz_s };
+            }
+            return push_sym_node(var r, var exprs, ast::ExprKind::Ite, 0, has_e, minus1, sz_s, "", "");
+        }
+        if s_kind == ast::ExprKind::Ite {
+            let rt = reduce_set_size(var r, var exprs, lists, sb);
+            let re = reduce_set_size(var r, var exprs, lists, sc);
+            if expr_struct_eq(exprs, lists, rt, re) {
+                return rt;
+            }
+            return push_sym_node(var r, var exprs, ast::ExprKind::Ite, 0, sa, rt, re, "", "");
+        }
+    }
+    return push_sym_node(var r, var exprs, ast::ExprKind::SetSize, 0, s_eid, -1, -1, "", "");
 }
 
 fn find_name(list: array::Array<string::String>, name: []u8) -> i64 {
@@ -1148,6 +1414,7 @@ fn infer_lowered_expr_type(
             Mod => return ExprTypeInfo { ty: ast::ValType::Int, type_idx: -1 },
             Sum => return ExprTypeInfo { ty: ast::ValType::Int, type_idx: -1 },
             MapGet => return ExprTypeInfo { ty: ast::ValType::Int, type_idx: -1 },
+            SetSize => return ExprTypeInfo { ty: ast::ValType::Int, type_idx: -1 },
             BoolLit => return ExprTypeInfo { ty: ast::ValType::Bool, type_idx: -1 },
             Not => return ExprTypeInfo { ty: ast::ValType::Bool, type_idx: -1 },
             Eq => return ExprTypeInfo { ty: ast::ValType::Bool, type_idx: -1 },
@@ -1168,6 +1435,8 @@ fn infer_lowered_expr_type(
             MapSet => return ExprTypeInfo { ty: ast::ValType::MapInt, type_idx: -1 },
             SetEmpty => return ExprTypeInfo { ty: ast::ValType::SetInt, type_idx: -1 },
             SetAdd => return ExprTypeInfo { ty: ast::ValType::SetInt, type_idx: -1 },
+            SetRemove => return ExprTypeInfo { ty: ast::ValType::SetInt, type_idx: -1 },
+            LetExpr => return infer_lowered_expr_type(spec, env, exprs, nd.b),
             Ite => return infer_lowered_expr_type(spec, env, exprs, nd.b),
             Call => {
                 let di = ast::find_def(spec, nd.name.as_bytes());
@@ -1295,9 +1564,10 @@ fn make_type_default_expr(
 }
 
 fn def_expr_uses_state_var(
+    var r: mem::Region,
     spec: ast::Spec,
     eid: i64,
-    params: array::Array<ast::VarDecl>,
+    locals: array::Array<string::String>,
     var visited: array::Array<bool>,
     depth: i64,
 ) -> bool {
@@ -1318,12 +1588,8 @@ fn def_expr_uses_state_var(
             PrimeIndex => return true,
             Sum => return true,
             VarRef => {
-                var pi: i64 = 0;
-                while params.at(pi) |pm| {
-                    if mem::equal_bytes(pm.name.as_bytes(), nd.name.as_bytes()) {
-                        return false;
-                    }
-                    pi = pi + 1;
+                if find_name(locals, nd.name.as_bytes()) >= 0 {
+                    return false;
                 }
                 return ast::find_var(spec, nd.name.as_bytes()) >= 0;
             },
@@ -1331,7 +1597,7 @@ fn def_expr_uses_state_var(
                 var k: i64 = 0;
                 while k < nd.b {
                     if spec.expr_lists.get(nd.a + k) |aid| {
-                        if def_expr_uses_state_var(spec, aid, params, var visited, depth) {
+                        if def_expr_uses_state_var(var r, spec, aid, locals, var visited, depth) {
                             return true;
                         }
                     }
@@ -1348,7 +1614,14 @@ fn def_expr_uses_state_var(
                 }
                 if visited.at_mut(callee_di) |var slot| { slot = true; }
                 if spec.defs.at(callee_di) |cdd| {
-                    return def_expr_uses_state_var(spec, cdd.body_expr, cdd.params, var visited, depth + 1);
+                    var c_locals = array::new<string::String>(var r);
+                    var ci: i64 = 0;
+                    while cdd.params.at(ci) |pm| {
+                        let pnm = string::from_bytes(var r, pm.name.as_bytes());
+                        c_locals.push(var r, move pnm);
+                        ci = ci + 1;
+                    }
+                    return def_expr_uses_state_var(var r, spec, cdd.body_expr, c_locals, var visited, depth + 1);
                 }
                 return false;
             },
@@ -1356,7 +1629,7 @@ fn def_expr_uses_state_var(
                 var k: i64 = 0;
                 while k < nd.b {
                     if spec.expr_lists.get(nd.a + k) |aid| {
-                        if def_expr_uses_state_var(spec, aid, params, var visited, depth) {
+                        if def_expr_uses_state_var(var r, spec, aid, locals, var visited, depth) {
                             return true;
                         }
                     }
@@ -1364,22 +1637,56 @@ fn def_expr_uses_state_var(
                 }
                 return false;
             },
-            Forall => return def_expr_uses_state_var(spec, nd.c, params, var visited, depth),
-            Exists => return def_expr_uses_state_var(spec, nd.c, params, var visited, depth),
+            LetExpr => {
+                if def_expr_uses_state_var(var r, spec, nd.a, locals, var visited, depth) {
+                    return true;
+                }
+                var sub_locals = clone_string_array(var r, locals);
+                let lnm = string::from_bytes(var r, nd.name.as_bytes());
+                sub_locals.push(var r, move lnm);
+                return def_expr_uses_state_var(var r, spec, nd.b, sub_locals, var visited, depth);
+            },
+            Forall => {
+                var sub_locals = clone_string_array(var r, locals);
+                let qnm = string::from_bytes(var r, nd.name.as_bytes());
+                sub_locals.push(var r, move qnm);
+                return def_expr_uses_state_var(var r, spec, nd.c, sub_locals, var visited, depth);
+            },
+            Exists => {
+                var sub_locals = clone_string_array(var r, locals);
+                let qnm = string::from_bytes(var r, nd.name.as_bytes());
+                sub_locals.push(var r, move qnm);
+                return def_expr_uses_state_var(var r, spec, nd.c, sub_locals, var visited, depth);
+            },
             Match => {
-                if def_expr_uses_state_var(spec, nd.a, params, var visited, depth) {
+                if def_expr_uses_state_var(var r, spec, nd.a, locals, var visited, depth) {
                     return true;
                 }
                 var k: i64 = 0;
                 while k < nd.c {
                     if spec.match_arms.at(nd.b + k) |arm| {
                         if !arm.is_wildcard and !arm.is_ctor_pat {
-                            if def_expr_uses_state_var(spec, arm.pat_expr, params, var visited, depth) {
+                            if def_expr_uses_state_var(var r, spec, arm.pat_expr, locals, var visited, depth) {
                                 return true;
                             }
                         }
-                        if def_expr_uses_state_var(spec, arm.body_expr, params, var visited, depth) {
-                            return true;
+                        if arm.is_ctor_pat and arm.bind_len > 0 {
+                            var arm_locals = clone_string_array(var r, locals);
+                            var bi: i64 = 0;
+                            while bi < arm.bind_len {
+                                if spec.name_lists.at(arm.bind_start + bi) |bn| {
+                                    let bnm = string::from_bytes(var r, bn.as_bytes());
+                                    arm_locals.push(var r, move bnm);
+                                }
+                                bi = bi + 1;
+                            }
+                            if def_expr_uses_state_var(var r, spec, arm.body_expr, arm_locals, var visited, depth) {
+                                return true;
+                            }
+                        } else {
+                            if def_expr_uses_state_var(var r, spec, arm.body_expr, locals, var visited, depth) {
+                                return true;
+                            }
                         }
                     }
                     k = k + 1;
@@ -1387,9 +1694,9 @@ fn def_expr_uses_state_var(
                 return false;
             },
             _ => {
-                return def_expr_uses_state_var(spec, nd.a, params, var visited, depth)
-                    or def_expr_uses_state_var(spec, nd.b, params, var visited, depth)
-                    or def_expr_uses_state_var(spec, nd.c, params, var visited, depth);
+                return def_expr_uses_state_var(var r, spec, nd.a, locals, var visited, depth)
+                    or def_expr_uses_state_var(var r, spec, nd.b, locals, var visited, depth)
+                    or def_expr_uses_state_var(var r, spec, nd.c, locals, var visited, depth);
             },
         }
     }
@@ -1408,7 +1715,14 @@ fn def_could_use_state(var r: mem::Region, spec: ast::Spec, def_idx: i64) -> boo
     }
     if visited.at_mut(def_idx) |var slot| { slot = true; }
     if spec.defs.at(def_idx) |dd| {
-        return def_expr_uses_state_var(spec, dd.body_expr, dd.params, var visited, 0);
+        var init_locals = array::new<string::String>(var r);
+        var pi: i64 = 0;
+        while dd.params.at(pi) |pm| {
+            let pnm = string::from_bytes(var r, pm.name.as_bytes());
+            init_locals.push(var r, move pnm);
+            pi = pi + 1;
+        }
+        return def_expr_uses_state_var(var r, spec, dd.body_expr, init_locals, var visited, 0);
     }
     return true;
 }
@@ -1477,6 +1791,25 @@ fn lower_eq_expr(
 ) -> i64 {
     if expr_struct_eq(exprs, lists, na, nb) {
         return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, if is_ne { 0 } else { 1 }, -1, -1, -1, "", "");
+    }
+    var a_lit_kind: i64 = 0;
+    var a_lit_v: i64 = 0;
+    if exprs.at(na) |nda| {
+        if nda.kind == ast::ExprKind::IntLit { a_lit_kind = 1; a_lit_v = nda.int_val; }
+        else if nda.kind == ast::ExprKind::BoolLit { a_lit_kind = 2; a_lit_v = if nda.int_val != 0 { 1 } else { 0 }; }
+        else if nda.kind == ast::ExprKind::EnumLit { a_lit_kind = 3; a_lit_v = nda.int_val; }
+    }
+    var b_lit_kind: i64 = 0;
+    var b_lit_v: i64 = 0;
+    if exprs.at(nb) |ndb| {
+        if ndb.kind == ast::ExprKind::IntLit { b_lit_kind = 1; b_lit_v = ndb.int_val; }
+        else if ndb.kind == ast::ExprKind::BoolLit { b_lit_kind = 2; b_lit_v = if ndb.int_val != 0 { 1 } else { 0 }; }
+        else if ndb.kind == ast::ExprKind::EnumLit { b_lit_kind = 3; b_lit_v = ndb.int_val; }
+    }
+    if a_lit_kind > 0 and a_lit_kind == b_lit_kind {
+        let eq_res = a_lit_v == b_lit_v;
+        let holds = if is_ne { !eq_res } else { eq_res };
+        return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, if holds { 1 } else { 0 }, -1, -1, -1, "", "");
     }
     var a_ctor = false;
     var ac_idx: i64 = 0;
@@ -1754,6 +2087,25 @@ fn lower_expr_rec(
             let nb = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, b, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
             return push_sym_node(var r, var exprs, ast::ExprKind::SetAdd, 0, na, nb, -1, "", "");
         },
+        SetRemove => {
+            let na = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, a, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+            let nb = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, b, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+            return push_sym_node(var r, var exprs, ast::ExprKind::SetRemove, 0, na, nb, -1, "", "");
+        },
+        SetSize => {
+            let ns_e = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, a, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+            if expand_mccarthy {
+                return reduce_set_size(var r, var exprs, lists, ns_e);
+            }
+            return push_sym_node(var r, var exprs, ast::ExprKind::SetSize, 0, ns_e, -1, -1, "", "");
+        },
+        LetExpr => {
+            let lv = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, a, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+            var sub = clone_bindings(var r, binds);
+            let nb_item = NameBinding { name: string::from_bytes(var r, nm.as_bytes()), expr_id: lv };
+            sub.push(var r, move nb_item);
+            return lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, b, sub, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+        },
         SetHas => {
             let ns_e = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, a, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
             let nk_e = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, b, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
@@ -1983,6 +2335,60 @@ fn lower_expr_rec(
             let na = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, a, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
             let nb = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, b, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
             let nc = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, c, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+            if expand_mccarthy {
+                if kind == ast::ExprKind::Not {
+                    var ab: i64 = -1;
+                    if exprs.at(na) |nda| {
+                        if nda.kind == ast::ExprKind::BoolLit {
+                            ab = if nda.int_val == 0 { 1 } else { 0 };
+                        }
+                    }
+                    if ab >= 0 {
+                        return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, ab, -1, -1, -1, "", "");
+                    }
+                } else if kind == ast::ExprKind::And {
+                    var ab: i64 = -1;
+                    var bb: i64 = -1;
+                    if exprs.at(na) |nda| { if nda.kind == ast::ExprKind::BoolLit { ab = if nda.int_val != 0 { 1 } else { 0 }; } }
+                    if exprs.at(nb) |ndb| { if ndb.kind == ast::ExprKind::BoolLit { bb = if ndb.int_val != 0 { 1 } else { 0 }; } }
+                    if ab == 0 or bb == 0 { return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, 0, -1, -1, -1, "", ""); }
+                    if ab == 1 { return nb; }
+                    if bb == 1 { return na; }
+                } else if kind == ast::ExprKind::Or {
+                    var ab: i64 = -1;
+                    var bb: i64 = -1;
+                    if exprs.at(na) |nda| { if nda.kind == ast::ExprKind::BoolLit { ab = if nda.int_val != 0 { 1 } else { 0 }; } }
+                    if exprs.at(nb) |ndb| { if ndb.kind == ast::ExprKind::BoolLit { bb = if ndb.int_val != 0 { 1 } else { 0 }; } }
+                    if ab == 1 or bb == 1 { return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, 1, -1, -1, -1, "", ""); }
+                    if ab == 0 { return nb; }
+                    if bb == 0 { return na; }
+                } else if kind == ast::ExprKind::Implies {
+                    var ab: i64 = -1;
+                    var bb: i64 = -1;
+                    if exprs.at(na) |nda| { if nda.kind == ast::ExprKind::BoolLit { ab = if nda.int_val != 0 { 1 } else { 0 }; } }
+                    if exprs.at(nb) |ndb| { if ndb.kind == ast::ExprKind::BoolLit { bb = if ndb.int_val != 0 { 1 } else { 0 }; } }
+                    if ab == 0 or bb == 1 { return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, 1, -1, -1, -1, "", ""); }
+                    if ab == 1 { return nb; }
+                } else if kind == ast::ExprKind::Ite {
+                    var ab: i64 = -1;
+                    if exprs.at(na) |nda| { if nda.kind == ast::ExprKind::BoolLit { ab = if nda.int_val != 0 { 1 } else { 0 }; } }
+                    if ab == 1 { return nb; }
+                    if ab == 0 { return nc; }
+                    if expr_struct_eq(exprs, lists, nb, nc) { return nb; }
+                } else if kind == ast::ExprKind::Lt or kind == ast::ExprKind::Le or kind == ast::ExprKind::Gt or kind == ast::ExprKind::Ge {
+                    var ok1 = true;
+                    var ok2 = true;
+                    let v1 = eval_int_lit(exprs, na, var ok1);
+                    let v2 = eval_int_lit(exprs, nb, var ok2);
+                    if ok1 and ok2 {
+                        let holds = if kind == ast::ExprKind::Lt { v1 < v2 }
+                            else if kind == ast::ExprKind::Le { v1 <= v2 }
+                            else if kind == ast::ExprKind::Gt { v1 > v2 }
+                            else { v1 >= v2 };
+                        return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, if holds { 1 } else { 0 }, -1, -1, -1, "", "");
+                    }
+                }
+            }
             return push_sym_node(var r, var exprs, kind, iv, na, nb, nc, nm.as_bytes(), ev.as_bytes());
         },
     }
@@ -2020,6 +2426,7 @@ fn lower_expr_smt(
 
 struct SymPath {
     conds: array::Array<i64>,
+    skipped_conds: array::Array<i64>,
     next_slots: array::Array<i64>,
     binds: array::Array<NameBinding>,
     unlowerable: bool,
@@ -2047,6 +2454,7 @@ fn flatten_stmt_mode(
                     nc.push(var r, lc);
                     let np = SymPath {
                         conds: move nc,
+                        skipped_conds: clone_i64_array(var r, pt.skipped_conds),
                         next_slots: clone_i64_array(var r, pt.next_slots),
                         binds: clone_bindings(var r, pt.binds),
                         unlowerable: lctx.unlowerable,
@@ -2067,6 +2475,7 @@ fn flatten_stmt_mode(
                     nb_list.push(var r, move nb);
                     let np = SymPath {
                         conds: clone_i64_array(var r, pt.conds),
+                        skipped_conds: clone_i64_array(var r, pt.skipped_conds),
                         next_slots: clone_i64_array(var r, pt.next_slots),
                         binds: move nb_list,
                         unlowerable: lctx.unlowerable,
@@ -2092,6 +2501,7 @@ fn flatten_stmt_mode(
                     }
                     let np = SymPath {
                         conds: clone_i64_array(var r, pt.conds),
+                        skipped_conds: clone_i64_array(var r, pt.skipped_conds),
                         next_slots: move nn,
                         binds: clone_bindings(var r, pt.binds),
                         unlowerable: lctx.unlowerable,
@@ -2141,6 +2551,7 @@ fn flatten_stmt_mode(
                     }
                     let np = SymPath {
                         conds: move nc,
+                        skipped_conds: clone_i64_array(var r, pt.skipped_conds),
                         next_slots: move nn,
                         binds: clone_bindings(var r, pt.binds),
                         unlowerable: lctx.unlowerable,
@@ -2164,6 +2575,7 @@ fn flatten_stmt_mode(
                     tc.push(var r, lcond);
                     let tp = SymPath {
                         conds: move tc,
+                        skipped_conds: clone_i64_array(var r, pt.skipped_conds),
                         next_slots: clone_i64_array(var r, pt.next_slots),
                         binds: clone_bindings(var r, pt.binds),
                         unlowerable: lctx.unlowerable,
@@ -2180,6 +2592,7 @@ fn flatten_stmt_mode(
                     while sub_then.at(ti) |out_pt| {
                         let mp = SymPath {
                             conds: clone_i64_array(var r, out_pt.conds),
+                            skipped_conds: clone_i64_array(var r, out_pt.skipped_conds),
                             next_slots: clone_i64_array(var r, out_pt.next_slots),
                             binds: clone_bindings_prefix(var r, out_pt.binds, saved_len),
                             unlowerable: out_pt.unlowerable,
@@ -2193,6 +2606,7 @@ fn flatten_stmt_mode(
                     ec.push(var r, neg_cond);
                     let ep = SymPath {
                         conds: move ec,
+                        skipped_conds: clone_i64_array(var r, pt.skipped_conds),
                         next_slots: clone_i64_array(var r, pt.next_slots),
                         binds: clone_bindings(var r, pt.binds),
                         unlowerable: lctx.unlowerable,
@@ -2209,6 +2623,7 @@ fn flatten_stmt_mode(
                     while sub_else.at(ei) |out_pt| {
                         let mp = SymPath {
                             conds: clone_i64_array(var r, out_pt.conds),
+                            skipped_conds: clone_i64_array(var r, out_pt.skipped_conds),
                             next_slots: clone_i64_array(var r, out_pt.next_slots),
                             binds: clone_bindings_prefix(var r, out_pt.binds, saved_len),
                             unlowerable: out_pt.unlowerable,
@@ -2258,10 +2673,18 @@ struct ApproxArith {
     res_var_idx: i64,
 }
 
+struct DivModMemo {
+    is_mod: bool,
+    a_expr: i64,
+    b_val: i64,
+    res_expr: i64,
+}
+
 struct PurifyCtx {
     uf_terms: array::Array<UfTerm>,
     axioms: array::Array<i64>,
     approx_ops: array::Array<ApproxArith>,
+    div_memos: array::Array<DivModMemo>,
     uf_approx: bool,
     next_id: i64,
 }
@@ -2469,6 +2892,26 @@ fn purify_expr(
             let tag = make_target_tag(var r, exprs, "S:", ps);
             return intern_uf_single(var r, var env, var exprs, lists, var ctx, true, tag.as_bytes(), pk);
         },
+        SetSize => {
+            let ps = purify_expr(var r, spec, var env, var exprs, var lists, var ctx, a);
+            let reduced = reduce_set_size(var r, var exprs, lists, ps);
+            var changed = false;
+            if exprs.at(reduced) |rn| {
+                if rn.kind != ast::ExprKind::SetSize {
+                    changed = true;
+                }
+            }
+            if changed {
+                return purify_expr(var r, spec, var env, var exprs, var lists, var ctx, reduced);
+            }
+            ctx.uf_approx = true;
+            let psz = push_sym_node(var r, var exprs, ast::ExprKind::SetSize, 0, ps, -1, -1, "", "");
+            let sym_v = intern_uf_full(var r, var env, var exprs, lists, var ctx, false, psz);
+            let zero_e = push_sym_node(var r, var exprs, ast::ExprKind::IntLit, 0, -1, -1, -1, "", "");
+            let nonneg = push_sym_node(var r, var exprs, ast::ExprKind::Ge, 0, sym_v, zero_e, -1, "", "");
+            ctx.axioms.push(var r, nonneg);
+            return sym_v;
+        },
         Call => {
             ctx.uf_approx = true;
             var pargs = array::new<i64>(var r);
@@ -2543,6 +2986,13 @@ fn purify_expr(
                         return push_sym_node(var r, var exprs, ast::ExprKind::IntLit, 0, -1, -1, -1, "", "");
                     }
                     if m <= 1000000 {
+                        var mi: i64 = 0;
+                        while ctx.div_memos.get(mi) |dm| {
+                            if dm.is_mod and dm.b_val == m and expr_struct_eq(exprs, lists, dm.a_expr, pa) {
+                                return dm.res_expr;
+                            }
+                            mi = mi + 1;
+                        }
                         var q_idx: i64 = 0;
                         var r_idx: i64 = 0;
                         let q_e = alloc_aux_int_var(var r, var env, var exprs, "__mod_q_", var ctx.next_id, var q_idx);
@@ -2557,6 +3007,7 @@ fn purify_expr(
                         ctx.axioms.push(var r, eq_div);
                         ctx.axioms.push(var r, ge_zero);
                         ctx.axioms.push(var r, lt_m);
+                        ctx.div_memos.push(var r, DivModMemo { is_mod: true, a_expr: pa, b_val: m, res_expr: r_e });
                         return r_e;
                     }
                 }
@@ -2609,6 +3060,13 @@ fn purify_expr(
                     return push_sym_node(var r, var exprs, ast::ExprKind::Neg, 0, pa, -1, -1, "", "");
                 }
                 if vb > 1 and vb <= 1000000 {
+                    var mi: i64 = 0;
+                    while ctx.div_memos.get(mi) |dm| {
+                        if !dm.is_mod and dm.b_val == vb and expr_struct_eq(exprs, lists, dm.a_expr, pa) {
+                            return dm.res_expr;
+                        }
+                        mi = mi + 1;
+                    }
                     var q_idx: i64 = 0;
                     var r_idx: i64 = 0;
                     let q_e = alloc_aux_int_var(var r, var env, var exprs, "__div_q_", var ctx.next_id, var q_idx);
@@ -2620,6 +3078,7 @@ fn purify_expr(
                     let sum_e = push_sym_node(var r, var exprs, ast::ExprKind::Add, 0, mq_e, r_e, -1, "", "");
                     let eq_div = push_sym_node(var r, var exprs, ast::ExprKind::Eq, 0, pa, sum_e, -1, "", "");
                     let a_ge_0 = push_sym_node(var r, var exprs, ast::ExprKind::Ge, 0, pa, zero_e, -1, "", "");
+                    ctx.div_memos.push(var r, DivModMemo { is_mod: false, a_expr: pa, b_val: vb, res_expr: q_e });
                     let r_ge_0 = push_sym_node(var r, var exprs, ast::ExprKind::Ge, 0, r_e, zero_e, -1, "", "");
                     let r_lt_m = push_sym_node(var r, var exprs, ast::ExprKind::Lt, 0, r_e, m_e, -1, "", "");
                     let pos_rng = push_sym_node(var r, var exprs, ast::ExprKind::And, 0, r_ge_0, r_lt_m, -1, "", "");
@@ -2693,6 +3152,7 @@ fn purify_formula_items(
         uf_terms: array::new<UfTerm>(var r),
         axioms: array::new<i64>(var r),
         approx_ops: array::new<ApproxArith>(var r),
+        div_memos: array::new<DivModMemo>(var r),
         uf_approx: false,
         next_id: 0,
     };
@@ -2770,6 +3230,44 @@ fn purify_formula_items(
         ctx.uf_approx = true;
     }
 
+    var sz_i: i64 = 0;
+    while sz_i < n_uf {
+        var sz_target: i64 = -1;
+        var sz_sym: i64 = -1;
+        if ctx.uf_terms.at(sz_i) |ts| {
+            if !ts.is_bool and !ts.has_single_arg {
+                if exprs.at(ts.full_expr) |sn| {
+                    if sn.kind == ast::ExprKind::SetSize {
+                        sz_target = sn.a;
+                        sz_sym = ts.sym_var_expr;
+                    }
+                }
+            }
+        }
+        if sz_target >= 0 {
+            let s_tag = make_target_tag(var r, exprs, "S:", sz_target);
+            var h_i: i64 = 0;
+            while h_i < n_uf {
+                var h_match = false;
+                var h_sym: i64 = -1;
+                if ctx.uf_terms.at(h_i) |th| {
+                    if th.is_bool and th.has_single_arg and mem::equal_bytes(th.tag.as_bytes(), s_tag.as_bytes()) {
+                        h_match = true;
+                        h_sym = th.sym_var_expr;
+                    }
+                }
+                if h_match {
+                    let one_e = push_sym_node(var r, var exprs, ast::ExprKind::IntLit, 1, -1, -1, -1, "", "");
+                    let ge_one = push_sym_node(var r, var exprs, ast::ExprKind::Ge, 0, sz_sym, one_e, -1, "", "");
+                    let imp_e = push_sym_node(var r, var exprs, ast::ExprKind::Implies, 0, h_sym, ge_one, -1, "", "");
+                    final_items.push(var r, FormulaItem { expr_id: imp_e, want_true: true });
+                }
+                h_i = h_i + 1;
+            }
+        }
+        sz_i = sz_i + 1;
+    }
+
     return PurifyResult {
         items: move final_items,
         approx_ops: move ctx.approx_ops,
@@ -2789,6 +3287,10 @@ fn find_ite(exprs: array::Array<ast::ExprNode>, eid: i64) -> i64 {
     }
     if exprs.at(eid) |nd| {
         if nd.kind == ast::ExprKind::Ite {
+            let in_cond = find_ite(exprs, nd.a);
+            if in_cond >= 0 {
+                return in_cond;
+            }
             return eid;
         }
         if nd.kind == ast::ExprKind::IntLit
@@ -3096,14 +3598,139 @@ fn proved_outcome(var r: mem::Region, branches: i64, certs: i64) -> SearchOutcom
     };
 }
 
-fn clone_items(var r: mem::Region, src: array::Array<FormulaItem>, skip: i64) -> array::Array<FormulaItem> {
+fn clone_items_skip_at(var r: mem::Region, src: array::Array<FormulaItem>, skip_idx: i64) -> array::Array<FormulaItem> {
     var out = array::new<FormulaItem>(var r);
-    var i = skip;
+    var i: i64 = 0;
     while src.get(i) |it| {
-        out.push(var r, FormulaItem { expr_id: it.expr_id, want_true: it.want_true });
+        if i != skip_idx {
+            out.push(var r, FormulaItem { expr_id: it.expr_id, want_true: it.want_true });
+        }
         i = i + 1;
     }
     return move out;
+}
+
+fn expr_shares_active_var(
+    env: SymEnv,
+    exprs: array::Array<ast::ExprNode>,
+    eid: i64,
+    bool_assign: array::Array<i64>,
+    has_lo: array::Array<bool>,
+    has_hi: array::Array<bool>,
+) -> bool {
+    if eid < 0 { return false; }
+    if exprs.at(eid) |nd| {
+        if nd.kind == ast::ExprKind::VarRef {
+            let ii = find_name(env.int_names, nd.name.as_bytes());
+            if ii >= 0 {
+                var hl = false;
+                var hh = false;
+                if has_lo.get(ii) |b| { hl = b; }
+                if has_hi.get(ii) |b| { hh = b; }
+                if hl or hh { return true; }
+                return false;
+            }
+            let bi = find_name(env.bool_names, nd.name.as_bytes());
+            if bi >= 0 {
+                if bool_assign.get(bi) |bv| {
+                    if bv >= 0 { return true; }
+                }
+            }
+            return false;
+        }
+        if nd.kind == ast::ExprKind::IntLit
+            or nd.kind == ast::ExprKind::BoolLit
+            or nd.kind == ast::ExprKind::EnumLit
+            or nd.kind == ast::ExprKind::SetEmpty
+            or nd.kind == ast::ExprKind::Call
+            or nd.kind == ast::ExprKind::CtorApp
+        {
+            return false;
+        }
+        return expr_shares_active_var(env, exprs, nd.a, bool_assign, has_lo, has_hi)
+            or expr_shares_active_var(env, exprs, nd.b, bool_assign, has_lo, has_hi)
+            or expr_shares_active_var(env, exprs, nd.c, bool_assign, has_lo, has_hi);
+    }
+    return false;
+}
+
+fn has_complementary_items(
+    exprs: array::Array<ast::ExprNode>,
+    lists: array::Array<i64>,
+    items: array::Array<FormulaItem>,
+) -> bool {
+    let n = items.len();
+    var i: i64 = 0;
+    while i < n {
+        if items.get(i) |a| {
+            var j = i + 1;
+            while j < n {
+                if items.get(j) |b| {
+                    if a.want_true != b.want_true {
+                        if a.expr_id == b.expr_id or expr_struct_eq(exprs, lists, a.expr_id, b.expr_id) {
+                            return true;
+                        }
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn pick_next_item_idx(
+    env: SymEnv,
+    exprs: array::Array<ast::ExprNode>,
+    items: array::Array<FormulaItem>,
+    bool_assign: array::Array<i64>,
+    has_lo: array::Array<bool>,
+    has_hi: array::Array<bool>,
+) -> i64 {
+    var best_idx: i64 = 0;
+    var best_prio: i64 = 99;
+    var i: i64 = 0;
+    while items.get(i) |it| {
+        var prio: i64 = 4;
+        if exprs.at(it.expr_id) |nd| {
+            if nd.kind == ast::ExprKind::BoolLit
+                or nd.kind == ast::ExprKind::Not
+                or nd.kind == ast::ExprKind::VarRef
+                or (nd.kind == ast::ExprKind::And and it.want_true)
+                or (nd.kind == ast::ExprKind::Or and !it.want_true)
+                or (nd.kind == ast::ExprKind::Implies and !it.want_true)
+            {
+                return i;
+            }
+            if nd.kind != ast::ExprKind::Ite {
+                let has_ite = find_ite(exprs, it.expr_id) >= 0;
+                if !has_ite {
+                    if nd.kind == ast::ExprKind::Lt
+                        or nd.kind == ast::ExprKind::Le
+                        or nd.kind == ast::ExprKind::Gt
+                        or nd.kind == ast::ExprKind::Ge
+                        or (nd.kind == ast::ExprKind::Eq and it.want_true)
+                        or (nd.kind == ast::ExprKind::Ne and !it.want_true)
+                    {
+                        prio = 1;
+                    } else {
+                        prio = 2;
+                    }
+                } else if expr_shares_active_var(env, exprs, it.expr_id, bool_assign, has_lo, has_hi) {
+                    prio = 3;
+                }
+            } else if expr_shares_active_var(env, exprs, it.expr_id, bool_assign, has_lo, has_hi) {
+                prio = 3;
+            }
+        }
+        if prio < best_prio {
+            best_prio = prio;
+            best_idx = i;
+        }
+        i = i + 1;
+    }
+    return best_idx;
 }
 
 fn resolve_enum_atom(
@@ -3174,7 +3801,21 @@ fn match_int_var_eq_const(
     return false;
 }
 
-fn eval_known_eq(
+fn floor_div_pos(a: i64, d: i64) -> i64 {
+    if a >= 0 {
+        return a / d;
+    }
+    return -(((-a) + d - 1) / d);
+}
+
+fn ceil_div_pos(a: i64, d: i64) -> i64 {
+    if a >= 0 {
+        return (a + d - 1) / d;
+    }
+    return -((-a) / d);
+}
+
+fn eval_expr_interval(
     env: SymEnv,
     exprs: array::Array<ast::ExprNode>,
     eid: i64,
@@ -3182,8 +3823,207 @@ fn eval_known_eq(
     int_hi: array::Array<i64>,
     has_lo: array::Array<bool>,
     has_hi: array::Array<bool>,
-) -> i64 {
+    var out_lo: i64,
+    var out_hi: i64,
+) -> bool {
+    if eid < 0 { return false; }
     if exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => {
+                if !within_add_bound(nd.int_val) { return false; }
+                out_lo = nd.int_val;
+                out_hi = nd.int_val;
+                return true;
+            },
+            VarRef => {
+                let idx = find_name(env.int_names, nd.name.as_bytes());
+                if idx < 0 { return false; }
+                var hl = false;
+                var hh = false;
+                var lo: i64 = 0;
+                var hi: i64 = 0;
+                if has_lo.get(idx) |b| { hl = b; }
+                if has_hi.get(idx) |b| { hh = b; }
+                if !hl or !hh { return false; }
+                if int_lo.get(idx) |v| { lo = v; }
+                if int_hi.get(idx) |v| { hi = v; }
+                if !within_add_bound(lo) or !within_add_bound(hi) { return false; }
+                out_lo = lo;
+                out_hi = hi;
+                return true;
+            },
+            Neg => {
+                var alo: i64 = 0;
+                var ahi: i64 = 0;
+                if !eval_expr_interval(env, exprs, nd.a, int_lo, int_hi, has_lo, has_hi, var alo, var ahi) { return false; }
+                out_lo = -ahi;
+                out_hi = -alo;
+                return true;
+            },
+            Add => {
+                var alo: i64 = 0;
+                var ahi: i64 = 0;
+                var blo: i64 = 0;
+                var bhi: i64 = 0;
+                if !eval_expr_interval(env, exprs, nd.a, int_lo, int_hi, has_lo, has_hi, var alo, var ahi) { return false; }
+                if !eval_expr_interval(env, exprs, nd.b, int_lo, int_hi, has_lo, has_hi, var blo, var bhi) { return false; }
+                if !within_add_bound(alo + blo) or !within_add_bound(ahi + bhi) { return false; }
+                out_lo = alo + blo;
+                out_hi = ahi + bhi;
+                return true;
+            },
+            Sub => {
+                var alo: i64 = 0;
+                var ahi: i64 = 0;
+                var blo: i64 = 0;
+                var bhi: i64 = 0;
+                if !eval_expr_interval(env, exprs, nd.a, int_lo, int_hi, has_lo, has_hi, var alo, var ahi) { return false; }
+                if !eval_expr_interval(env, exprs, nd.b, int_lo, int_hi, has_lo, has_hi, var blo, var bhi) { return false; }
+                if !within_add_bound(alo - bhi) or !within_add_bound(ahi - blo) { return false; }
+                out_lo = alo - bhi;
+                out_hi = ahi - blo;
+                return true;
+            },
+            Mul => {
+                var alo: i64 = 0;
+                var ahi: i64 = 0;
+                var blo: i64 = 0;
+                var bhi: i64 = 0;
+                if !eval_expr_interval(env, exprs, nd.a, int_lo, int_hi, has_lo, has_hi, var alo, var ahi) { return false; }
+                if !eval_expr_interval(env, exprs, nd.b, int_lo, int_hi, has_lo, has_hi, var blo, var bhi) { return false; }
+                if !within_mul_bound(alo) or !within_mul_bound(ahi) or !within_mul_bound(blo) or !within_mul_bound(bhi) { return false; }
+                let p1 = alo * blo;
+                let p2 = alo * bhi;
+                let p3 = ahi * blo;
+                let p4 = ahi * bhi;
+                var mn = p1;
+                if p2 < mn { mn = p2; }
+                if p3 < mn { mn = p3; }
+                if p4 < mn { mn = p4; }
+                var mx = p1;
+                if p2 > mx { mx = p2; }
+                if p3 > mx { mx = p3; }
+                if p4 > mx { mx = p4; }
+                if !within_add_bound(mn) or !within_add_bound(mx) { return false; }
+                out_lo = mn;
+                out_hi = mx;
+                return true;
+            },
+            _ => return false,
+        }
+    }
+    return false;
+}
+
+fn eval_known_eq(
+    env: SymEnv,
+    exprs: array::Array<ast::ExprNode>,
+    eid: i64,
+    bool_assign: array::Array<i64>,
+    enum_assign: array::Array<i64>,
+    int_lo: array::Array<i64>,
+    int_hi: array::Array<i64>,
+    has_lo: array::Array<bool>,
+    has_hi: array::Array<bool>,
+) -> i64 {
+    if eid < 0 { return -1; }
+    if exprs.at(eid) |nd| {
+        if nd.kind == ast::ExprKind::BoolLit {
+            return if nd.int_val != 0 { 1 } else { 0 };
+        }
+        if nd.kind == ast::ExprKind::VarRef {
+            let bidx = find_name(env.bool_names, nd.name.as_bytes());
+            if bidx >= 0 {
+                if bool_assign.get(bidx) |bv| {
+                    if bv >= 0 {
+                        return bv;
+                    }
+                }
+            }
+            return -1;
+        }
+        if nd.kind == ast::ExprKind::Not {
+            let v = eval_known_eq(env, exprs, nd.a, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi);
+            if v == 1 { return 0; }
+            if v == 0 { return 1; }
+            return -1;
+        }
+        if nd.kind == ast::ExprKind::And {
+            let va = eval_known_eq(env, exprs, nd.a, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi);
+            if va == 0 { return 0; }
+            let vb = eval_known_eq(env, exprs, nd.b, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi);
+            if vb == 0 { return 0; }
+            if va == 1 and vb == 1 { return 1; }
+            return -1;
+        }
+        if nd.kind == ast::ExprKind::Or {
+            let va = eval_known_eq(env, exprs, nd.a, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi);
+            if va == 1 { return 1; }
+            let vb = eval_known_eq(env, exprs, nd.b, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi);
+            if vb == 1 { return 1; }
+            if va == 0 and vb == 0 { return 0; }
+            return -1;
+        }
+        if nd.kind == ast::ExprKind::Implies {
+            let va = eval_known_eq(env, exprs, nd.a, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi);
+            if va == 0 { return 1; }
+            let vb = eval_known_eq(env, exprs, nd.b, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi);
+            if vb == 1 { return 1; }
+            if va == 1 and vb == 0 { return 0; }
+            return -1;
+        }
+        if nd.kind == ast::ExprKind::Eq or nd.kind == ast::ExprKind::Ne {
+            var a_is_var = false;
+            var a_vidx: i64 = -1;
+            var a_lit: i64 = -1;
+            var b_is_var = false;
+            var b_vidx: i64 = -1;
+            var b_lit: i64 = -1;
+            if resolve_enum_atom(env, exprs, nd.a, enum_assign, var a_is_var, var a_vidx, var a_lit)
+                and resolve_enum_atom(env, exprs, nd.b, enum_assign, var b_is_var, var b_vidx, var b_lit)
+            {
+                if !a_is_var and !b_is_var {
+                    let eq = a_lit == b_lit;
+                    let holds = if nd.kind == ast::ExprKind::Eq { eq } else { !eq };
+                    return if holds { 1 } else { 0 };
+                }
+            }
+        }
+        if nd.kind == ast::ExprKind::Eq
+            or nd.kind == ast::ExprKind::Ne
+            or nd.kind == ast::ExprKind::Lt
+            or nd.kind == ast::ExprKind::Le
+            or nd.kind == ast::ExprKind::Gt
+            or nd.kind == ast::ExprKind::Ge
+        {
+            var alo: i64 = 0;
+            var ahi: i64 = 0;
+            var blo: i64 = 0;
+            var bhi: i64 = 0;
+            if eval_expr_interval(env, exprs, nd.a, int_lo, int_hi, has_lo, has_hi, var alo, var ahi)
+                and eval_expr_interval(env, exprs, nd.b, int_lo, int_hi, has_lo, has_hi, var blo, var bhi)
+            {
+                if nd.kind == ast::ExprKind::Eq {
+                    if ahi < blo or bhi < alo { return 0; }
+                    if alo == ahi and blo == bhi and alo == blo { return 1; }
+                } else if nd.kind == ast::ExprKind::Ne {
+                    if ahi < blo or bhi < alo { return 1; }
+                    if alo == ahi and blo == bhi and alo == blo { return 0; }
+                } else if nd.kind == ast::ExprKind::Lt {
+                    if ahi < blo { return 1; }
+                    if alo >= bhi { return 0; }
+                } else if nd.kind == ast::ExprKind::Le {
+                    if ahi <= blo { return 1; }
+                    if alo > bhi { return 0; }
+                } else if nd.kind == ast::ExprKind::Gt {
+                    if alo > bhi { return 1; }
+                    if ahi <= blo { return 0; }
+                } else if nd.kind == ast::ExprKind::Ge {
+                    if alo >= bhi { return 1; }
+                    if ahi < blo { return 0; }
+                }
+            }
+        }
         if nd.kind == ast::ExprKind::Eq or nd.kind == ast::ExprKind::Ne {
             var vidx: i64 = -1;
             var cval: i64 = 0;
@@ -3218,14 +4058,10 @@ fn tighten_bounds_from_ineq(
     var has_lo: array::Array<bool>,
     var has_hi: array::Array<bool>,
 ) -> bool {
-    var nz_idx: i64 = -1;
-    var nz_coeff: i64 = 0;
     var nz_count: i64 = 0;
     var i: i64 = 0;
     while ineq.coeffs.get(i) |c| {
         if c != 0 {
-            nz_idx = i;
-            nz_coeff = c;
             nz_count = nz_count + 1;
         }
         i = i + 1;
@@ -3233,39 +4069,150 @@ fn tighten_bounds_from_ineq(
     if nz_count == 0 {
         return ineq.rhs >= 0;
     }
-    if nz_count == 1 and (nz_coeff == 1 or nz_coeff == -1) {
-        var h_lo = false;
-        var h_hi = false;
-        var lo: i64 = 0;
-        var hi: i64 = 0;
-        if has_lo.get(nz_idx) |b| { h_lo = b; }
-        if has_hi.get(nz_idx) |b| { h_hi = b; }
-        if int_lo.get(nz_idx) |v| { lo = v; }
-        if int_hi.get(nz_idx) |v| { hi = v; }
-        if nz_coeff == 1 {
-            if !h_hi or ineq.rhs < hi {
-                hi = ineq.rhs;
-                h_hi = true;
-            }
-        } else {
-            if ineq.rhs == i64_min_val() {
-                return true;
-            }
-            let new_lo = -ineq.rhs;
-            if !h_lo or new_lo > lo {
-                lo = new_lo;
-                h_lo = true;
+    if !within_add_bound(ineq.rhs) {
+        return true;
+    }
+    var missing_cnt: i64 = 0;
+    var missing_idx: i64 = -1;
+    var total_min: i64 = 0;
+    var sum_ok = true;
+    i = 0;
+    while ineq.coeffs.get(i) |c| {
+        if c != 0 {
+            if !within_mul_bound(c) {
+                sum_ok = false;
+            } else if c > 0 {
+                var hl = false;
+                var lo: i64 = 0;
+                if has_lo.get(i) |b| { hl = b; }
+                if int_lo.get(i) |v| { lo = v; }
+                if !hl {
+                    missing_cnt = missing_cnt + 1;
+                    missing_idx = i;
+                } else if !within_mul_bound(lo) or !within_add_bound(total_min + c * lo) {
+                    sum_ok = false;
+                } else {
+                    total_min = total_min + c * lo;
+                }
+            } else {
+                var hh = false;
+                var hi: i64 = 0;
+                if has_hi.get(i) |b| { hh = b; }
+                if int_hi.get(i) |v| { hi = v; }
+                if !hh {
+                    missing_cnt = missing_cnt + 1;
+                    missing_idx = i;
+                } else if !within_mul_bound(hi) or !within_add_bound(total_min + c * hi) {
+                    sum_ok = false;
+                } else {
+                    total_min = total_min + c * hi;
+                }
             }
         }
-        if h_lo and h_hi and lo > hi {
-            return false;
+        i = i + 1;
+    }
+    if !sum_ok or missing_cnt > 1 {
+        return true;
+    }
+    if missing_cnt == 0 and total_min > ineq.rhs {
+        return false;
+    }
+    i = 0;
+    while ineq.coeffs.get(i) |c| {
+        if c != 0 and (missing_cnt == 0 or i == missing_idx) {
+            var rest_min = total_min;
+            if missing_cnt == 0 {
+                if c > 0 {
+                    var lo: i64 = 0;
+                    if int_lo.get(i) |v| { lo = v; }
+                    rest_min = total_min - c * lo;
+                } else {
+                    var hi: i64 = 0;
+                    if int_hi.get(i) |v| { hi = v; }
+                    rest_min = total_min - c * hi;
+                }
+            }
+            if within_add_bound(ineq.rhs - rest_min) {
+                let rem = ineq.rhs - rest_min;
+                var h_lo = false;
+                var h_hi = false;
+                var lo: i64 = 0;
+                var hi: i64 = 0;
+                if has_lo.get(i) |b| { h_lo = b; }
+                if has_hi.get(i) |b| { h_hi = b; }
+                if int_lo.get(i) |v| { lo = v; }
+                if int_hi.get(i) |v| { hi = v; }
+                if c > 0 {
+                    let new_hi = floor_div_pos(rem, c);
+                    if !h_hi or new_hi < hi {
+                        hi = new_hi;
+                        h_hi = true;
+                    }
+                } else {
+                    let new_lo = ceil_div_pos(-rem, -c);
+                    if !h_lo or new_lo > lo {
+                        lo = new_lo;
+                        h_lo = true;
+                    }
+                }
+                if h_lo and h_hi and lo > hi {
+                    return false;
+                }
+                if int_lo.at_mut(i) |var slot| { slot = lo; }
+                if int_hi.at_mut(i) |var slot| { slot = hi; }
+                if has_lo.at_mut(i) |var slot| { slot = h_lo; }
+                if has_hi.at_mut(i) |var slot| { slot = h_hi; }
+            }
         }
-        if int_lo.at_mut(nz_idx) |var slot| { slot = lo; }
-        if int_hi.at_mut(nz_idx) |var slot| { slot = hi; }
-        if has_lo.at_mut(nz_idx) |var slot| { slot = h_lo; }
-        if has_hi.at_mut(nz_idx) |var slot| { slot = h_hi; }
+        i = i + 1;
     }
     return true;
+}
+
+fn find_small_bounded_var_in_expr(
+    env: SymEnv,
+    exprs: array::Array<ast::ExprNode>,
+    eid: i64,
+    int_lo: array::Array<i64>,
+    int_hi: array::Array<i64>,
+    has_lo: array::Array<bool>,
+    has_hi: array::Array<bool>,
+) -> i64 {
+    if eid < 0 { return -1; }
+    if exprs.at(eid) |nd| {
+        if nd.kind == ast::ExprKind::VarRef {
+            let idx = find_name(env.int_names, nd.name.as_bytes());
+            if idx >= 0 {
+                var hl = false;
+                var hh = false;
+                var lo: i64 = 0;
+                var hi: i64 = 0;
+                if has_lo.get(idx) |b| { hl = b; }
+                if has_hi.get(idx) |b| { hh = b; }
+                if int_lo.get(idx) |v| { lo = v; }
+                if int_hi.get(idx) |v| { hi = v; }
+                if hl and hh and lo < hi and (hi - lo) <= 7 {
+                    return idx;
+                }
+            }
+            return -1;
+        }
+        if nd.kind == ast::ExprKind::IntLit
+            or nd.kind == ast::ExprKind::BoolLit
+            or nd.kind == ast::ExprKind::EnumLit
+            or nd.kind == ast::ExprKind::SetEmpty
+            or nd.kind == ast::ExprKind::Call
+            or nd.kind == ast::ExprKind::CtorApp
+        {
+            return -1;
+        }
+        let fa = find_small_bounded_var_in_expr(env, exprs, nd.a, int_lo, int_hi, has_lo, has_hi);
+        if fa >= 0 { return fa; }
+        let fb = find_small_bounded_var_in_expr(env, exprs, nd.b, int_lo, int_hi, has_lo, has_hi);
+        if fb >= 0 { return fb; }
+        return find_small_bounded_var_in_expr(env, exprs, nd.c, int_lo, int_hi, has_lo, has_hi);
+    }
+    return -1;
 }
 
 fn solve_formula_rec(
@@ -3273,6 +4220,7 @@ fn solve_formula_rec(
     spec: ast::Spec,
     env: SymEnv,
     var exprs: array::Array<ast::ExprNode>,
+    lists: array::Array<i64>,
     items: array::Array<FormulaItem>,
     ineqs: array::Array<LinIneq>,
     bool_assign: array::Array<i64>,
@@ -3290,9 +4238,9 @@ fn solve_formula_rec(
     if branch_budget <= 0 {
         return unknown_outcome(var r, 0, "branch budget exhausted");
     }
+    branch_budget = branch_budget - 1;
     if items.len() == 0 {
-        branch_budget = branch_budget - 1;
-        let res = solve_lia_bb(var r, ineqs, env.int_names.len(), 0);
+        let res = solve_lia_bb_compact(var r, ineqs, env.int_names.len());
         match res.status {
             UnsatVerified => return proved_outcome(var r, 1, res.certs),
             Sat => {
@@ -3310,16 +4258,20 @@ fn solve_formula_rec(
         }
     }
 
+    if has_complementary_items(exprs, lists, items) {
+        return proved_outcome(var r, 1, 1);
+    }
+
+    let pick_idx = pick_next_item_idx(env, exprs, items, bool_assign, has_lo, has_hi);
     var head = FormulaItem { expr_id: -1, want_true: true };
-    if items.get(0) |it| { head = it; }
-    let rest = clone_items(var r, items, 1);
+    if items.get(pick_idx) |it| { head = it; }
+    let rest = clone_items_skip_at(var r, items, pick_idx);
 
     var h_found = false;
     var h_kind = ast::ExprKind::IntLit;
     var h_iv: i64 = 0;
     var h_a: i64 = -1;
     var h_b: i64 = -1;
-    var h_c: i64 = -1;
     var h_nm = string::new(var r);
     if exprs.at(head.expr_id) |node| {
         h_found = true;
@@ -3327,44 +4279,25 @@ fn solve_formula_rec(
         h_iv = node.int_val;
         h_a = node.a;
         h_b = node.b;
-        h_c = node.c;
         h_nm.append_bytes(var r, node.name.as_bytes());
     }
     if !h_found {
         return unknown_outcome(var r, 1, "invalid formula node");
     }
 
-    if h_kind == ast::ExprKind::Ite {
-        var left_items = array::new<FormulaItem>(var r);
-        left_items.push(var r, FormulaItem { expr_id: h_a, want_true: true });
-        left_items.push(var r, FormulaItem { expr_id: h_b, want_true: head.want_true });
-        var i: i64 = 0;
-        while rest.get(i) |it| { left_items.push(var r, it); i = i + 1; }
-        let lres = solve_formula_rec(var r, spec, env, var exprs, left_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
-        if lres.status != ProofStatus::Proved {
-            return move lres;
+    let known_head = eval_known_eq(env, exprs, head.expr_id, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi);
+    if known_head >= 0 {
+        let kh_bool = known_head != 0;
+        if kh_bool == head.want_true {
+            return solve_formula_rec(var r, spec, env, var exprs, lists, rest, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
         }
-        var right_items = array::new<FormulaItem>(var r);
-        right_items.push(var r, FormulaItem { expr_id: h_a, want_true: false });
-        right_items.push(var r, FormulaItem { expr_id: h_c, want_true: head.want_true });
-        i = 0;
-        while rest.get(i) |it| { right_items.push(var r, it); i = i + 1; }
-        let rres = solve_formula_rec(var r, spec, env, var exprs, right_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
-        return SearchOutcome {
-            status: rres.status,
-            branches: lres.branches + rres.branches,
-            certs: lres.certs + rres.certs,
-            int_sol: move rres.int_sol,
-            bool_sol: move rres.bool_sol,
-            enum_sol: move rres.enum_sol,
-            reason: move rres.reason,
-        };
+        return proved_outcome(var r, 1, 1);
     }
 
     if h_kind == ast::ExprKind::BoolLit {
         let bval = h_iv != 0;
         if bval == head.want_true {
-            return solve_formula_rec(var r, spec, env, var exprs, rest, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+            return solve_formula_rec(var r, spec, env, var exprs, lists, rest, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
         }
         return proved_outcome(var r, 1, 1);
     }
@@ -3373,7 +4306,7 @@ fn solve_formula_rec(
         next_items.push(var r, FormulaItem { expr_id: h_a, want_true: !head.want_true });
         var i: i64 = 0;
         while rest.get(i) |it| { next_items.push(var r, it); i = i + 1; }
-        return solve_formula_rec(var r, spec, env, var exprs, next_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+        return solve_formula_rec(var r, spec, env, var exprs, lists, next_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
     }
     if h_kind == ast::ExprKind::VarRef {
         let bidx = find_name(env.bool_names, h_nm.as_bytes());
@@ -3386,7 +4319,7 @@ fn solve_formula_rec(
             }
             var nba = clone_i64_array(var r, bool_assign);
             if nba.at_mut(bidx) |var slot| { slot = target; }
-            return solve_formula_rec(var r, spec, env, var exprs, rest, ineqs, nba, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+            return solve_formula_rec(var r, spec, env, var exprs, lists, rest, ineqs, nba, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
         }
     }
     if (h_kind == ast::ExprKind::And and head.want_true) or (h_kind == ast::ExprKind::Or and !head.want_true) {
@@ -3396,7 +4329,7 @@ fn solve_formula_rec(
         next_items.push(var r, FormulaItem { expr_id: h_b, want_true: child_want });
         var i: i64 = 0;
         while rest.get(i) |it| { next_items.push(var r, it); i = i + 1; }
-        return solve_formula_rec(var r, spec, env, var exprs, next_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+        return solve_formula_rec(var r, spec, env, var exprs, lists, next_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
     }
     if h_kind == ast::ExprKind::Implies and !head.want_true {
         var next_items = array::new<FormulaItem>(var r);
@@ -3404,7 +4337,7 @@ fn solve_formula_rec(
         next_items.push(var r, FormulaItem { expr_id: h_b, want_true: false });
         var i: i64 = 0;
         while rest.get(i) |it| { next_items.push(var r, it); i = i + 1; }
-        return solve_formula_rec(var r, spec, env, var exprs, next_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+        return solve_formula_rec(var r, spec, env, var exprs, lists, next_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
     }
     if (h_kind == ast::ExprKind::Or and head.want_true) or (h_kind == ast::ExprKind::And and !head.want_true) or (h_kind == ast::ExprKind::Implies and head.want_true) {
         let want_a = if h_kind == ast::ExprKind::Implies { false } else { head.want_true };
@@ -3413,7 +4346,7 @@ fn solve_formula_rec(
         left_items.push(var r, FormulaItem { expr_id: h_a, want_true: want_a });
         var i: i64 = 0;
         while rest.get(i) |it| { left_items.push(var r, it); i = i + 1; }
-        let lres = solve_formula_rec(var r, spec, env, var exprs, left_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+        let lres = solve_formula_rec(var r, spec, env, var exprs, lists, left_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
         if lres.status != ProofStatus::Proved {
             return move lres;
         }
@@ -3422,7 +4355,7 @@ fn solve_formula_rec(
         right_items.push(var r, FormulaItem { expr_id: h_b, want_true: want_b });
         i = 0;
         while rest.get(i) |it| { right_items.push(var r, it); i = i + 1; }
-        let rres = solve_formula_rec(var r, spec, env, var exprs, right_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+        let rres = solve_formula_rec(var r, spec, env, var exprs, lists, right_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
         return SearchOutcome {
             status: rres.status,
             branches: lres.branches + rres.branches,
@@ -3444,14 +4377,14 @@ fn solve_formula_rec(
             itb = ind.b;
             ifb = ind.c;
         }
-        let known_c = eval_known_eq(env, exprs, ic, int_lo, int_hi, has_lo, has_hi);
+        let known_c = eval_known_eq(env, exprs, ic, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi);
         if known_c == 1 {
             let head_t = replace_expr_id(var r, var exprs, head.expr_id, inner_ite, itb);
             var next_items = array::new<FormulaItem>(var r);
             next_items.push(var r, FormulaItem { expr_id: head_t, want_true: head.want_true });
             var i: i64 = 0;
             while rest.get(i) |it| { next_items.push(var r, it); i = i + 1; }
-            return solve_formula_rec(var r, spec, env, var exprs, next_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+            return solve_formula_rec(var r, spec, env, var exprs, lists, next_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
         }
         if known_c == 0 {
             let head_f = replace_expr_id(var r, var exprs, head.expr_id, inner_ite, ifb);
@@ -3459,7 +4392,72 @@ fn solve_formula_rec(
             next_items.push(var r, FormulaItem { expr_id: head_f, want_true: head.want_true });
             var i: i64 = 0;
             while rest.get(i) |it| { next_items.push(var r, it); i = i + 1; }
-            return solve_formula_rec(var r, spec, env, var exprs, next_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+            return solve_formula_rec(var r, spec, env, var exprs, lists, next_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+        }
+        let split_v = find_small_bounded_var_in_expr(env, exprs, ic, int_lo, int_hi, has_lo, has_hi);
+        if split_v >= 0 {
+            var slo: i64 = 0;
+            var shi: i64 = 0;
+            if int_lo.get(split_v) |v| { slo = v; }
+            if int_hi.get(split_v) |v| { shi = v; }
+            let nvars_i = env.int_names.len();
+            var total_br: i64 = 0;
+            var total_ct: i64 = 0;
+            var sv = slo;
+            while sv <= shi {
+                var nlo = clone_i64_array(var r, int_lo);
+                var nhi = clone_i64_array(var r, int_hi);
+                var nhlo = clone_bool_array(var r, has_lo);
+                var nhhi = clone_bool_array(var r, has_hi);
+                if nlo.at_mut(split_v) |var slot| { slot = sv; }
+                if nhi.at_mut(split_v) |var slot| { slot = sv; }
+                if nhlo.at_mut(split_v) |var slot| { slot = true; }
+                if nhhi.at_mut(split_v) |var slot| { slot = true; }
+                var prop_ok = true;
+                var pi_q: i64 = 0;
+                while ineqs.at(pi_q) |iq| {
+                    if prop_ok {
+                        if !tighten_bounds_from_ineq(iq, var nlo, var nhi, var nhlo, var nhhi) {
+                            prop_ok = false;
+                        }
+                    }
+                    pi_q = pi_q + 1;
+                }
+                if !prop_ok {
+                    total_br = total_br + 1;
+                    total_ct = total_ct + 1;
+                } else {
+                    var next_ineqs = clone_ineqs(var r, ineqs);
+                    var cs1 = array::new<i64>(var r);
+                    var cs2 = array::new<i64>(var r);
+                    var ci_k: i64 = 0;
+                    while ci_k < nvars_i {
+                        cs1.push(var r, if ci_k == split_v { 1 } else { 0 });
+                        cs2.push(var r, if ci_k == split_v { -1 } else { 0 });
+                        ci_k = ci_k + 1;
+                    }
+                    let q1 = LinIneq { coeffs: move cs1, rhs: sv };
+                    let q2 = LinIneq { coeffs: move cs2, rhs: -sv };
+                    next_ineqs.push(var r, move q1);
+                    next_ineqs.push(var r, move q2);
+                    let sub = solve_formula_rec(var r, spec, env, var exprs, lists, items, next_ineqs, bool_assign, enum_assign, nlo, nhi, nhlo, nhhi, unlowerable, var branch_budget);
+                    total_br = total_br + sub.branches;
+                    total_ct = total_ct + sub.certs;
+                    if sub.status != ProofStatus::Proved {
+                        return SearchOutcome {
+                            status: sub.status,
+                            branches: total_br,
+                            certs: total_ct,
+                            int_sol: move sub.int_sol,
+                            bool_sol: move sub.bool_sol,
+                            enum_sol: move sub.enum_sol,
+                            reason: move sub.reason,
+                        };
+                    }
+                }
+                sv = sv + 1;
+            }
+            return proved_outcome(var r, total_br, total_ct);
         }
         let head_t = replace_expr_id(var r, var exprs, head.expr_id, inner_ite, itb);
         var left_items = array::new<FormulaItem>(var r);
@@ -3467,7 +4465,7 @@ fn solve_formula_rec(
         left_items.push(var r, FormulaItem { expr_id: head_t, want_true: head.want_true });
         var i: i64 = 0;
         while rest.get(i) |it| { left_items.push(var r, it); i = i + 1; }
-        let lres = solve_formula_rec(var r, spec, env, var exprs, left_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+        let lres = solve_formula_rec(var r, spec, env, var exprs, lists, left_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
         if lres.status != ProofStatus::Proved {
             return move lres;
         }
@@ -3477,7 +4475,7 @@ fn solve_formula_rec(
         right_items.push(var r, FormulaItem { expr_id: head_f, want_true: head.want_true });
         i = 0;
         while rest.get(i) |it| { right_items.push(var r, it); i = i + 1; }
-        let rres = solve_formula_rec(var r, spec, env, var exprs, right_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+        let rres = solve_formula_rec(var r, spec, env, var exprs, lists, right_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
         return SearchOutcome {
             status: rres.status,
             branches: lres.branches + rres.branches,
@@ -3501,7 +4499,7 @@ fn solve_formula_rec(
             if !a_is_var and !b_is_var {
                 let matches = a_lit == b_lit;
                 if matches == eq_want {
-                    return solve_formula_rec(var r, spec, env, var exprs, rest, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+                    return solve_formula_rec(var r, spec, env, var exprs, lists, rest, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
                 }
                 return proved_outcome(var r, 1, 1);
             }
@@ -3520,7 +4518,7 @@ fn solve_formula_rec(
                 retry.push(var r, head);
                 var k: i64 = 0;
                 while rest.get(k) |it| { retry.push(var r, it); k = k + 1; }
-                let sub = solve_formula_rec(var r, spec, env, var exprs, retry, ineqs, bool_assign, nea, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+                let sub = solve_formula_rec(var r, spec, env, var exprs, lists, retry, ineqs, bool_assign, nea, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
                 total_br = total_br + sub.branches;
                 total_ct = total_ct + sub.certs;
                 if sub.status != ProofStatus::Proved {
@@ -3566,7 +4564,7 @@ fn solve_formula_rec(
                 var next_ineqs = clone_ineqs(var r, ineqs);
                 next_ineqs.push(var r, move q1);
                 next_ineqs.push(var r, move q2);
-                return solve_formula_rec(var r, spec, env, var exprs, rest, next_ineqs, bool_assign, enum_assign, nlo, nhi, nhlo, nhhi, unlowerable, var branch_budget);
+                return solve_formula_rec(var r, spec, env, var exprs, lists, rest, next_ineqs, bool_assign, enum_assign, nlo, nhi, nhlo, nhhi, unlowerable, var branch_budget);
             } else {
                 var ineq_ok = true;
                 let q1 = make_le_ineq(var r, la, lb, 1, var ineq_ok);
@@ -3582,7 +4580,7 @@ fn solve_formula_rec(
                 if tighten_bounds_from_ineq(q1, var nlo1, var nhi1, var nhlo1, var nhhi1) {
                     var li1 = clone_ineqs(var r, ineqs);
                     li1.push(var r, move q1);
-                    r1 = solve_formula_rec(var r, spec, env, var exprs, rest, li1, bool_assign, enum_assign, nlo1, nhi1, nhlo1, nhhi1, unlowerable, var branch_budget);
+                    r1 = solve_formula_rec(var r, spec, env, var exprs, lists, rest, li1, bool_assign, enum_assign, nlo1, nhi1, nhlo1, nhhi1, unlowerable, var branch_budget);
                     if r1.status != ProofStatus::Proved {
                         return move r1;
                     }
@@ -3596,7 +4594,7 @@ fn solve_formula_rec(
                 }
                 var li2 = clone_ineqs(var r, ineqs);
                 li2.push(var r, move q2);
-                let r2 = solve_formula_rec(var r, spec, env, var exprs, rest, li2, bool_assign, enum_assign, nlo2, nhi2, nhlo2, nhhi2, unlowerable, var branch_budget);
+                let r2 = solve_formula_rec(var r, spec, env, var exprs, lists, rest, li2, bool_assign, enum_assign, nlo2, nhi2, nhlo2, nhhi2, unlowerable, var branch_budget);
                 return SearchOutcome {
                     status: r2.status,
                     branches: r1.branches + r2.branches,
@@ -3619,7 +4617,7 @@ fn solve_formula_rec(
             t_items.push(var r, FormulaItem { expr_id: h_b, want_true: true });
             var i: i64 = 0;
             while rest.get(i) |it| { t_items.push(var r, it); i = i + 1; }
-            let r1 = solve_formula_rec(var r, spec, env, var exprs, t_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+            let r1 = solve_formula_rec(var r, spec, env, var exprs, lists, t_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
             if r1.status != ProofStatus::Proved {
                 return move r1;
             }
@@ -3628,7 +4626,7 @@ fn solve_formula_rec(
             f_items.push(var r, FormulaItem { expr_id: h_b, want_true: false });
             i = 0;
             while rest.get(i) |it| { f_items.push(var r, it); i = i + 1; }
-            let r2 = solve_formula_rec(var r, spec, env, var exprs, f_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+            let r2 = solve_formula_rec(var r, spec, env, var exprs, lists, f_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
             return SearchOutcome {
                 status: r2.status,
                 branches: r1.branches + r2.branches,
@@ -3644,7 +4642,7 @@ fn solve_formula_rec(
             tf_items.push(var r, FormulaItem { expr_id: h_b, want_true: false });
             var i: i64 = 0;
             while rest.get(i) |it| { tf_items.push(var r, it); i = i + 1; }
-            let r1 = solve_formula_rec(var r, spec, env, var exprs, tf_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+            let r1 = solve_formula_rec(var r, spec, env, var exprs, lists, tf_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
             if r1.status != ProofStatus::Proved {
                 return move r1;
             }
@@ -3653,7 +4651,7 @@ fn solve_formula_rec(
             ft_items.push(var r, FormulaItem { expr_id: h_b, want_true: true });
             i = 0;
             while rest.get(i) |it| { ft_items.push(var r, it); i = i + 1; }
-            let r2 = solve_formula_rec(var r, spec, env, var exprs, ft_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
+            let r2 = solve_formula_rec(var r, spec, env, var exprs, lists, ft_items, ineqs, bool_assign, enum_assign, int_lo, int_hi, has_lo, has_hi, unlowerable, var branch_budget);
             return SearchOutcome {
                 status: r2.status,
                 branches: r1.branches + r2.branches,
@@ -3694,7 +4692,7 @@ fn solve_formula_rec(
         }
         var next_ineqs = clone_ineqs(var r, ineqs);
         next_ineqs.push(var r, move q);
-        return solve_formula_rec(var r, spec, env, var exprs, rest, next_ineqs, bool_assign, enum_assign, nlo, nhi, nhlo, nhhi, unlowerable, var branch_budget);
+        return solve_formula_rec(var r, spec, env, var exprs, lists, rest, next_ineqs, bool_assign, enum_assign, nlo, nhi, nhlo, nhhi, unlowerable, var branch_budget);
     }
 
     return unknown_outcome(var r, 1, "unsupported formula construct");
@@ -4143,10 +5141,10 @@ fn run_obligation_solver(
         has_hi.push(var r, false);
         ii_k = ii_k + 1;
     }
-    var budget: i64 = 12000;
+    var budget: i64 = 60000;
     let empty_ineqs = array::new<LinIneq>(var r);
     var res = solve_formula_rec(
-        var r, spec, cell_env, var work_exprs, purified.items, empty_ineqs, ba, ea, ilo, ihi, has_lo, has_hi, false, var budget,
+        var r, spec, cell_env, var work_exprs, work_lists, purified.items, empty_ineqs, ba, ea, ilo, ihi, has_lo, has_hi, false, var budget,
     );
     if res.status == ProofStatus::Failed {
         if purified.uf_approx {
@@ -4162,7 +5160,752 @@ fn run_obligation_solver(
     return move res;
 }
 
-/// Runs unbounded 1-step inductive invariant verification with Farkas certificates.
+fn make_bool_mask(var r: mem::Region, n: i64, val: bool) -> array::Array<bool> {
+    var out = array::new<bool>(var r);
+    var i: i64 = 0;
+    while i < n {
+        out.push(var r, val);
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn mask_is_empty(m: array::Array<bool>) -> bool {
+    var i: i64 = 0;
+    while m.get(i) |b| {
+        if b { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn masks_intersect(a: array::Array<bool>, b: array::Array<bool>) -> bool {
+    var i: i64 = 0;
+    while a.get(i) |av| {
+        if av {
+            if b.get(i) |bv| {
+                if bv { return true; }
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn mask_union_into(var dst: array::Array<bool>, src: array::Array<bool>) -> bool {
+    var changed = false;
+    var i: i64 = 0;
+    while src.get(i) |sv| {
+        if sv {
+            if dst.at_mut(i) |var dslot| {
+                if !dslot {
+                    dslot = true;
+                    changed = true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return changed;
+}
+
+fn mark_all_mask(var dst: array::Array<bool>) -> void {
+    var i: i64 = 0;
+    while dst.at_mut(i) |var dslot| {
+        dslot = true;
+        i = i + 1;
+    }
+}
+
+fn collect_expr_vars_rec(
+    var r: mem::Region,
+    spec: ast::Spec,
+    eid: i64,
+    locals: array::Array<string::String>,
+    var deps: array::Array<bool>,
+    var visited_defs: array::Array<bool>,
+    depth: i64,
+) -> void {
+    if eid < 0 {
+        return;
+    }
+    if depth > 48 {
+        mark_all_mask(var deps);
+        return;
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => return,
+            BoolLit => return,
+            EnumLit => return,
+            SetEmpty => return,
+            VarRef => {
+                if find_name(locals, nd.name.as_bytes()) >= 0 {
+                    return;
+                }
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi >= 0 {
+                    if deps.at_mut(vi) |var slot| { slot = true; }
+                }
+            },
+            PrimeRef => {
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi >= 0 {
+                    if deps.at_mut(vi) |var slot| { slot = true; }
+                }
+            },
+            Sum => {
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi >= 0 {
+                    if deps.at_mut(vi) |var slot| { slot = true; }
+                }
+            },
+            Index => {
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi >= 0 {
+                    if deps.at_mut(vi) |var slot| { slot = true; }
+                }
+                collect_expr_vars_rec(var r, spec, nd.a, locals, var deps, var visited_defs, depth);
+            },
+            PrimeIndex => {
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi >= 0 {
+                    if deps.at_mut(vi) |var slot| { slot = true; }
+                }
+                collect_expr_vars_rec(var r, spec, nd.a, locals, var deps, var visited_defs, depth);
+            },
+            Call => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        collect_expr_vars_rec(var r, spec, aid, locals, var deps, var visited_defs, depth);
+                    }
+                    k = k + 1;
+                }
+                let di = ast::find_def(spec, nd.name.as_bytes());
+                if di >= 0 {
+                    var seen = false;
+                    if visited_defs.get(di) |sv| { seen = sv; }
+                    if !seen {
+                        if visited_defs.at_mut(di) |var vslot| { vslot = true; }
+                        if spec.defs.at(di) |dd| {
+                            var dlocals = array::new<string::String>(var r);
+                            var pi: i64 = 0;
+                            while dd.params.at(pi) |pm| {
+                                let pnm = string::from_bytes(var r, pm.name.as_bytes());
+                                dlocals.push(var r, move pnm);
+                                pi = pi + 1;
+                            }
+                            collect_expr_vars_rec(var r, spec, dd.body_expr, dlocals, var deps, var visited_defs, depth + 1);
+                        }
+                    }
+                }
+            },
+            CtorApp => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        collect_expr_vars_rec(var r, spec, aid, locals, var deps, var visited_defs, depth);
+                    }
+                    k = k + 1;
+                }
+            },
+            Forall => {
+                var sub = clone_string_array(var r, locals);
+                let qn = string::from_bytes(var r, nd.name.as_bytes());
+                sub.push(var r, move qn);
+                collect_expr_vars_rec(var r, spec, nd.c, sub, var deps, var visited_defs, depth);
+            },
+            Exists => {
+                var sub = clone_string_array(var r, locals);
+                let qn = string::from_bytes(var r, nd.name.as_bytes());
+                sub.push(var r, move qn);
+                collect_expr_vars_rec(var r, spec, nd.c, sub, var deps, var visited_defs, depth);
+            },
+            LetExpr => {
+                collect_expr_vars_rec(var r, spec, nd.a, locals, var deps, var visited_defs, depth);
+                var sub = clone_string_array(var r, locals);
+                let ln = string::from_bytes(var r, nd.name.as_bytes());
+                sub.push(var r, move ln);
+                collect_expr_vars_rec(var r, spec, nd.b, sub, var deps, var visited_defs, depth);
+            },
+            Match => {
+                collect_expr_vars_rec(var r, spec, nd.a, locals, var deps, var visited_defs, depth);
+                var k: i64 = 0;
+                while k < nd.c {
+                    if spec.match_arms.at(nd.b + k) |arm| {
+                        if !arm.is_wildcard and !arm.is_ctor_pat {
+                            collect_expr_vars_rec(var r, spec, arm.pat_expr, locals, var deps, var visited_defs, depth);
+                        }
+                        var sub = clone_string_array(var r, locals);
+                        if arm.is_ctor_pat {
+                            var bi: i64 = 0;
+                            while bi < arm.bind_len {
+                                if spec.name_lists.at(arm.bind_start + bi) |bn| {
+                                    let bcp = string::from_bytes(var r, bn.as_bytes());
+                                    sub.push(var r, move bcp);
+                                }
+                                bi = bi + 1;
+                            }
+                        }
+                        collect_expr_vars_rec(var r, spec, arm.body_expr, sub, var deps, var visited_defs, depth);
+                    }
+                    k = k + 1;
+                }
+            },
+            _ => {
+                collect_expr_vars_rec(var r, spec, nd.a, locals, var deps, var visited_defs, depth);
+                collect_expr_vars_rec(var r, spec, nd.b, locals, var deps, var visited_defs, depth);
+                collect_expr_vars_rec(var r, spec, nd.c, locals, var deps, var visited_defs, depth);
+            },
+        }
+    }
+}
+
+fn collect_expr_vars(var r: mem::Region, spec: ast::Spec, eid: i64) -> array::Array<bool> {
+    var deps = make_bool_mask(var r, spec.vars.len(), false);
+    var visited = make_bool_mask(var r, spec.defs.len(), false);
+    let empty_locals = array::new<string::String>(var r);
+    collect_expr_vars_rec(var r, spec, eid, empty_locals, var deps, var visited, 0);
+    return move deps;
+}
+
+fn expr_ast_weight(spec: ast::Spec, eid: i64, depth: i64) -> i64 {
+    if eid < 0 or depth > 32 { return 0; }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => return 1,
+            BoolLit => return 1,
+            EnumLit => return 1,
+            VarRef => return 1,
+            PrimeRef => return 1,
+            SetEmpty => return 1,
+            Sum => return 4,
+            Forall => {
+                let span = if nd.b >= nd.a { (nd.b - nd.a + 1) } else { 1 };
+                return 1 + span * expr_ast_weight(spec, nd.c, depth + 1);
+            },
+            Exists => {
+                let span = if nd.b >= nd.a { (nd.b - nd.a + 1) } else { 1 };
+                return 1 + span * expr_ast_weight(spec, nd.c, depth + 1);
+            },
+            Call => {
+                var w: i64 = 2;
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        w = w + expr_ast_weight(spec, aid, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                return w;
+            },
+            CtorApp => {
+                var w: i64 = 2;
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        w = w + expr_ast_weight(spec, aid, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                return w;
+            },
+            Match => return 8,
+            _ => return 1 + expr_ast_weight(spec, nd.a, depth + 1) + expr_ast_weight(spec, nd.b, depth + 1) + expr_ast_weight(spec, nd.c, depth + 1),
+        }
+    }
+    return 0;
+}
+
+fn stmt_writes_vars_rec(spec: ast::Spec, sid: i64, var writes: array::Array<bool>) -> void {
+    if spec.stmts.at(sid) |st| {
+        match st.kind {
+            Assign => {
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                if vi >= 0 {
+                    if writes.at_mut(vi) |var slot| { slot = true; }
+                }
+            },
+            AssignIndex => {
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                if vi >= 0 {
+                    if writes.at_mut(vi) |var slot| { slot = true; }
+                }
+            },
+            IfBranch => {
+                var k: i64 = 0;
+                while k < st.then_len {
+                    if spec.stmt_lists.get(st.then_start + k) |sub_sid| {
+                        stmt_writes_vars_rec(spec, sub_sid, var writes);
+                    }
+                    k = k + 1;
+                }
+                k = 0;
+                while k < st.else_len {
+                    if spec.stmt_lists.get(st.else_start + k) |sub_sid| {
+                        stmt_writes_vars_rec(spec, sub_sid, var writes);
+                    }
+                    k = k + 1;
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn stmt_list_writes_vars(var r: mem::Region, spec: ast::Spec, stmt_ids: array::Array<i64>) -> array::Array<bool> {
+    var writes = make_bool_mask(var r, spec.vars.len(), false);
+    var i: i64 = 0;
+    while stmt_ids.get(i) |sid| {
+        stmt_writes_vars_rec(spec, sid, var writes);
+        i = i + 1;
+    }
+    return move writes;
+}
+
+fn stmt_has_require_rec(spec: ast::Spec, sid: i64) -> bool {
+    if spec.stmts.at(sid) |st| {
+        match st.kind {
+            Require => return true,
+            AssignIndex => return true,
+            IfBranch => {
+                var k: i64 = 0;
+                while k < st.then_len {
+                    if spec.stmt_lists.get(st.then_start + k) |sub_sid| {
+                        if stmt_has_require_rec(spec, sub_sid) { return true; }
+                    }
+                    k = k + 1;
+                }
+                k = 0;
+                while k < st.else_len {
+                    if spec.stmt_lists.get(st.else_start + k) |sub_sid| {
+                        if stmt_has_require_rec(spec, sub_sid) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            _ => return false,
+        }
+    }
+    return false;
+}
+
+fn stmt_range_relevant(var r: mem::Region, spec: ast::Spec, start: i64, len: i64, keep_vars: array::Array<bool>) -> bool {
+    var writes = make_bool_mask(var r, spec.vars.len(), false);
+    var k: i64 = 0;
+    while k < len {
+        if spec.stmt_lists.get(start + k) |sub_sid| {
+            if stmt_has_require_rec(spec, sub_sid) {
+                return true;
+            }
+            stmt_writes_vars_rec(spec, sub_sid, var writes);
+        }
+        k = k + 1;
+    }
+    return masks_intersect(writes, keep_vars);
+}
+
+fn flatten_stmt_sliced(
+    var r: mem::Region,
+    spec: ast::Spec,
+    env: SymEnv,
+    var exprs: array::Array<ast::ExprNode>,
+    var lists: array::Array<i64>,
+    sid: i64,
+    keep_vars: array::Array<bool>,
+    var skipped_branch: bool,
+    move paths: array::Array<SymPath>,
+) -> array::Array<SymPath> {
+    if spec.stmts.at(sid) |st| {
+        match st.kind {
+            Require => {
+                var out = array::new<SymPath>(var r);
+                var i: i64 = 0;
+                while paths.at(i) |pt| {
+                    var lctx = LowerCtx { unlowerable: pt.unlowerable };
+                    let lc = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, st.expr_id, pt.binds, pt.next_slots, false, true, 0);
+                    var req_vars = make_bool_mask(var r, spec.vars.len(), false);
+                    collect_lowered_vars_rec(exprs, lists, lc, var req_vars, 0);
+                    var nc = clone_i64_array(var r, pt.conds);
+                    var nsc = clone_i64_array(var r, pt.skipped_conds);
+                    if mask_is_empty(req_vars) or masks_intersect(req_vars, keep_vars) {
+                        nc.push(var r, lc);
+                    } else {
+                        nsc.push(var r, lc);
+                    }
+                    let np = SymPath {
+                        conds: move nc,
+                        skipped_conds: move nsc,
+                        next_slots: clone_i64_array(var r, pt.next_slots),
+                        binds: clone_bindings(var r, pt.binds),
+                        unlowerable: lctx.unlowerable,
+                    };
+                    out.push(var r, move np);
+                    i = i + 1;
+                }
+                return move out;
+            },
+            LetBind => {
+                return flatten_stmt_mode(var r, spec, env, var exprs, var lists, sid, true, move paths);
+            },
+            Assign => {
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                var keep = false;
+                if vi >= 0 {
+                    if keep_vars.get(vi) |kv| { keep = kv; }
+                }
+                if !keep {
+                    return move paths;
+                }
+                return flatten_stmt_mode(var r, spec, env, var exprs, var lists, sid, true, move paths);
+            },
+            AssignIndex => {
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                var keep = false;
+                if vi >= 0 {
+                    if keep_vars.get(vi) |kv| { keep = kv; }
+                }
+                if keep {
+                    return flatten_stmt_mode(var r, spec, env, var exprs, var lists, sid, true, move paths);
+                }
+                var arr_len: i64 = 0;
+                if vi >= 0 {
+                    if spec.vars.at(vi) |vd| { arr_len = vd.array_len; }
+                }
+                var out = array::new<SymPath>(var r);
+                var i: i64 = 0;
+                while paths.at(i) |pt| {
+                    var lctx = LowerCtx { unlowerable: pt.unlowerable };
+                    let lidx = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, st.index_expr, pt.binds, pt.next_slots, false, true, 0);
+                    var nc = clone_i64_array(var r, pt.conds);
+                    var lit_ok = true;
+                    let lit_i = eval_int_lit(exprs, lidx, var lit_ok);
+                    if !(lit_ok and lit_i >= 0 and lit_i < arr_len) {
+                        let zero = push_sym_node(var r, var exprs, ast::ExprKind::IntLit, 0, -1, -1, -1, "", "");
+                        let hi = push_sym_node(var r, var exprs, ast::ExprKind::IntLit, arr_len, -1, -1, -1, "", "");
+                        let ge0 = push_sym_node(var r, var exprs, ast::ExprKind::Ge, 0, lidx, zero, -1, "", "");
+                        let ltn = push_sym_node(var r, var exprs, ast::ExprKind::Lt, 0, lidx, hi, -1, "", "");
+                        nc.push(var r, ge0);
+                        nc.push(var r, ltn);
+                    }
+                    let np = SymPath {
+                        conds: move nc,
+                        skipped_conds: clone_i64_array(var r, pt.skipped_conds),
+                        next_slots: clone_i64_array(var r, pt.next_slots),
+                        binds: clone_bindings(var r, pt.binds),
+                        unlowerable: lctx.unlowerable,
+                    };
+                    out.push(var r, move np);
+                    i = i + 1;
+                }
+                return move out;
+            },
+            IfBranch => {
+                let then_rel = stmt_range_relevant(var r, spec, st.then_start, st.then_len, keep_vars);
+                let else_rel = stmt_range_relevant(var r, spec, st.else_start, st.else_len, keep_vars);
+                if !then_rel and !else_rel {
+                    skipped_branch = true;
+                    return move paths;
+                }
+                var merged = array::new<SymPath>(var r);
+                var i: i64 = 0;
+                while paths.at(i) |pt| {
+                    let saved_len = pt.binds.len();
+                    var lctx = LowerCtx { unlowerable: pt.unlowerable };
+                    let lcond = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, st.expr_id, pt.binds, pt.next_slots, false, true, 0);
+                    let neg_cond = push_sym_node(var r, var exprs, ast::ExprKind::Not, 0, lcond, -1, -1, "", "");
+
+                    var sub_then = array::new<SymPath>(var r);
+                    var tc = clone_i64_array(var r, pt.conds);
+                    tc.push(var r, lcond);
+                    let tp = SymPath {
+                        conds: move tc,
+                        skipped_conds: clone_i64_array(var r, pt.skipped_conds),
+                        next_slots: clone_i64_array(var r, pt.next_slots),
+                        binds: clone_bindings(var r, pt.binds),
+                        unlowerable: lctx.unlowerable,
+                    };
+                    sub_then.push(var r, move tp);
+                    var k: i64 = 0;
+                    while k < st.then_len {
+                        if spec.stmt_lists.get(st.then_start + k) |sub_sid| {
+                            sub_then = flatten_stmt_sliced(var r, spec, env, var exprs, var lists, sub_sid, keep_vars, var skipped_branch, move sub_then);
+                        }
+                        k = k + 1;
+                    }
+                    var ti: i64 = 0;
+                    while sub_then.at(ti) |out_pt| {
+                        let mp = SymPath {
+                            conds: clone_i64_array(var r, out_pt.conds),
+                            skipped_conds: clone_i64_array(var r, out_pt.skipped_conds),
+                            next_slots: clone_i64_array(var r, out_pt.next_slots),
+                            binds: clone_bindings_prefix(var r, out_pt.binds, saved_len),
+                            unlowerable: out_pt.unlowerable,
+                        };
+                        merged.push(var r, move mp);
+                        ti = ti + 1;
+                    }
+
+                    var sub_else = array::new<SymPath>(var r);
+                    var ec = clone_i64_array(var r, pt.conds);
+                    ec.push(var r, neg_cond);
+                    let ep = SymPath {
+                        conds: move ec,
+                        skipped_conds: clone_i64_array(var r, pt.skipped_conds),
+                        next_slots: clone_i64_array(var r, pt.next_slots),
+                        binds: clone_bindings(var r, pt.binds),
+                        unlowerable: lctx.unlowerable,
+                    };
+                    sub_else.push(var r, move ep);
+                    k = 0;
+                    while k < st.else_len {
+                        if spec.stmt_lists.get(st.else_start + k) |sub_sid| {
+                            sub_else = flatten_stmt_sliced(var r, spec, env, var exprs, var lists, sub_sid, keep_vars, var skipped_branch, move sub_else);
+                        }
+                        k = k + 1;
+                    }
+                    var ei: i64 = 0;
+                    while sub_else.at(ei) |out_pt| {
+                        let mp = SymPath {
+                            conds: clone_i64_array(var r, out_pt.conds),
+                            skipped_conds: clone_i64_array(var r, out_pt.skipped_conds),
+                            next_slots: clone_i64_array(var r, out_pt.next_slots),
+                            binds: clone_bindings_prefix(var r, out_pt.binds, saved_len),
+                            unlowerable: out_pt.unlowerable,
+                        };
+                        merged.push(var r, move mp);
+                        ei = ei + 1;
+                    }
+                    i = i + 1;
+                }
+                return move merged;
+            },
+        }
+    }
+    return move paths;
+}
+
+fn parse_state_var_idx_from_sym(name: []u8) -> i64 {
+    let n = mem::len(name);
+    if n < 6 or name[0] != 95 or name[1] != 95 or name[2] != 118 or name[3] != 95 {
+        return -1;
+    }
+    var vi: i64 = 0;
+    var i: i64 = 4;
+    var saw_digit = false;
+    while i < n and name[i] >= 48 and name[i] <= 57 {
+        vi = vi * 10 + cast<i64>(name[i] - 48);
+        saw_digit = true;
+        i = i + 1;
+    }
+    if !saw_digit or i >= n or name[i] != 95 {
+        return -1;
+    }
+    return vi;
+}
+
+fn collect_lowered_vars_rec(
+    exprs: array::Array<ast::ExprNode>,
+    lists: array::Array<i64>,
+    eid: i64,
+    var mask: array::Array<bool>,
+    depth: i64,
+) -> void {
+    if eid < 0 or depth > 64 {
+        return;
+    }
+    if exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => return,
+            BoolLit => return,
+            EnumLit => return,
+            SetEmpty => return,
+            VarRef => {
+                let vi = parse_state_var_idx_from_sym(nd.name.as_bytes());
+                if vi >= 0 {
+                    if mask.at_mut(vi) |var slot| { slot = true; }
+                }
+            },
+            Call => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if lists.get(nd.a + k) |aid| {
+                        collect_lowered_vars_rec(exprs, lists, aid, var mask, depth + 1);
+                    }
+                    k = k + 1;
+                }
+            },
+            CtorApp => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if lists.get(nd.a + k) |aid| {
+                        collect_lowered_vars_rec(exprs, lists, aid, var mask, depth + 1);
+                    }
+                    k = k + 1;
+                }
+            },
+            _ => {
+                collect_lowered_vars_rec(exprs, lists, nd.a, var mask, depth + 1);
+                collect_lowered_vars_rec(exprs, lists, nd.b, var mask, depth + 1);
+                collect_lowered_vars_rec(exprs, lists, nd.c, var mask, depth + 1);
+            },
+        }
+    }
+}
+
+fn path_is_frame_for_vars(
+    spec: ast::Spec,
+    exprs: array::Array<ast::ExprNode>,
+    lists: array::Array<i64>,
+    init_next: array::Array<i64>,
+    pt_next: array::Array<i64>,
+    inv_vars: array::Array<bool>,
+) -> bool {
+    var vi: i64 = 0;
+    while spec.vars.at(vi) |vd| {
+        var need = false;
+        if inv_vars.get(vi) |iv| { need = iv; }
+        if need {
+            let off = ast::var_slot_offset(spec, vi);
+            let cnt = ast::var_slot_count(vd);
+            var k: i64 = 0;
+            while k < cnt {
+                var init_e: i64 = -1;
+                var cur_e: i64 = -1;
+                if init_next.get(off + k) |v| { init_e = v; }
+                if pt_next.get(off + k) |v| { cur_e = v; }
+                if !expr_struct_eq(exprs, lists, cur_e, init_e) {
+                    return false;
+                }
+                k = k + 1;
+            }
+        }
+        vi = vi + 1;
+    }
+    return true;
+}
+
+fn parse_state_slot_flat_idx(spec: ast::Spec, name: []u8) -> i64 {
+    let n = mem::len(name);
+    if n < 6 or name[0] != 95 or name[1] != 95 or name[2] != 118 or name[3] != 95 {
+        return -1;
+    }
+    var vi: i64 = 0;
+    var i: i64 = 4;
+    var saw_vi = false;
+    while i < n and name[i] >= 48 and name[i] <= 57 {
+        vi = vi * 10 + cast<i64>(name[i] - 48);
+        saw_vi = true;
+        i = i + 1;
+    }
+    if !saw_vi or i >= n or name[i] != 95 {
+        return -1;
+    }
+    i = i + 1;
+    var k: i64 = 0;
+    var saw_k = false;
+    while i < n and name[i] >= 48 and name[i] <= 57 {
+        k = k * 10 + cast<i64>(name[i] - 48);
+        saw_k = true;
+        i = i + 1;
+    }
+    if !saw_k or i != n {
+        return -1;
+    }
+    return ast::var_slot_offset(spec, vi) + k;
+}
+
+fn collect_lowered_slots_rec(
+    spec: ast::Spec,
+    exprs: array::Array<ast::ExprNode>,
+    lists: array::Array<i64>,
+    eid: i64,
+    var mask: array::Array<bool>,
+    depth: i64,
+) -> void {
+    if eid < 0 or depth > 64 {
+        return;
+    }
+    if exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => return,
+            BoolLit => return,
+            EnumLit => return,
+            SetEmpty => return,
+            VarRef => {
+                let sidx = parse_state_slot_flat_idx(spec, nd.name.as_bytes());
+                if sidx >= 0 {
+                    if mask.at_mut(sidx) |var slot| { slot = true; }
+                }
+            },
+            Call => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if lists.get(nd.a + k) |aid| {
+                        collect_lowered_slots_rec(spec, exprs, lists, aid, var mask, depth + 1);
+                    }
+                    k = k + 1;
+                }
+            },
+            CtorApp => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if lists.get(nd.a + k) |aid| {
+                        collect_lowered_slots_rec(spec, exprs, lists, aid, var mask, depth + 1);
+                    }
+                    k = k + 1;
+                }
+            },
+            _ => {
+                collect_lowered_slots_rec(spec, exprs, lists, nd.a, var mask, depth + 1);
+                collect_lowered_slots_rec(spec, exprs, lists, nd.b, var mask, depth + 1);
+                collect_lowered_slots_rec(spec, exprs, lists, nd.c, var mask, depth + 1);
+            },
+        }
+    }
+}
+
+fn flatten_and_conjuncts(
+    var r: mem::Region,
+    exprs: array::Array<ast::ExprNode>,
+    eid: i64,
+    var out: array::Array<i64>,
+) -> void {
+    if eid < 0 {
+        return;
+    }
+    var is_and = false;
+    var a: i64 = -1;
+    var b: i64 = -1;
+    if exprs.at(eid) |nd| {
+        if nd.kind == ast::ExprKind::And {
+            is_and = true;
+            a = nd.a;
+            b = nd.b;
+        }
+    }
+    if is_and {
+        flatten_and_conjuncts(var r, exprs, a, var out);
+        flatten_and_conjuncts(var r, exprs, b, var out);
+    } else {
+        out.push(var r, eid);
+    }
+}
+
+fn spec_has_composite_vars(spec: ast::Spec) -> bool {
+    var i: i64 = 0;
+    while spec.vars.at(i) |vd| {
+        if vd.ty == ast::ValType::MapInt or vd.ty == ast::ValType::SetInt or vd.ty == ast::ValType::Data {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Runs unbounded 1-step inductive invariant verification with Farkas certificates and COI slicing.
 pub fn prove_inductive(var r: mem::Region, spec: ast::Spec) -> ProveReport {
     var cells = array::new<ProofCell>(var r);
     var summaries = array::new<InvProofSummary>(var r);
@@ -4180,13 +5923,25 @@ pub fn prove_inductive(var r: mem::Region, spec: ast::Spec) -> ProveReport {
         return ProveReport { summaries: move summaries, cells: move cells };
     }
 
+    let nvars = spec.vars.len();
+    let n_targets = target_inv_ids.len();
+    var inv_deps = array::new<array::Array<bool>>(var r);
     var state_hyp_exprs = array::new<i64>(var r);
+    var state_hyp_inv_pos = array::new<i64>(var r);
+    var state_hyp_deps = array::new<array::Array<bool>>(var r);
+    var state_hyp_weights = array::new<i64>(var r);
     pi = 0;
     while target_inv_ids.get(pi) |inv_idx| {
         if spec.invariants.at(inv_idx) |inv| {
+            let deps = collect_expr_vars(var r, spec, inv.expr_id);
             if !inv.has_prime {
                 state_hyp_exprs.push(var r, inv.expr_id);
+                state_hyp_inv_pos.push(var r, pi);
+                let hdeps = clone_bool_array(var r, deps);
+                state_hyp_deps.push(var r, move hdeps);
+                state_hyp_weights.push(var r, expr_ast_weight(spec, inv.expr_id, 0));
             }
+            inv_deps.push(var r, move deps);
             let sm = InvProofSummary {
                 name: string::from_bytes(var r, inv.name.as_bytes()),
                 status: ProofStatus::Proved,
@@ -4198,6 +5953,18 @@ pub fn prove_inductive(var r: mem::Region, spec: ast::Spec) -> ProveReport {
         pi = pi + 1;
     }
 
+    let n_hyps = state_hyp_exprs.len();
+    var used_hyp_dep = make_bool_mask(var r, n_targets * n_hyps, false);
+    let has_composite = spec_has_composite_vars(spec);
+
+    var init_expr_deps = array::new<array::Array<bool>>(var r);
+    var ik_d: i64 = 0;
+    while spec.init_exprs.get(ik_d) |ie| {
+        let ied = collect_expr_vars(var r, spec, ie);
+        init_expr_deps.push(var r, move ied);
+        ik_d = ik_d + 1;
+    }
+
     let empty_params = array::new<ast::VarDecl>(var r);
     let init_env = build_sym_env(var r, spec, empty_params);
     let empty_binds = array::new<NameBinding>(var r);
@@ -4206,20 +5973,50 @@ pub fn prove_inductive(var r: mem::Region, spec: ast::Spec) -> ProveReport {
     while target_inv_ids.get(pi) |inv_idx| {
         if spec.invariants.at(inv_idx) |inv| {
             if !inv.has_prime {
+                var init_coi = make_bool_mask(var r, nvars, false);
+                if inv_deps.at(pi) |idps| {
+                    init_coi = clone_bool_array(var r, idps);
+                }
+                var init_fp = true;
+                while init_fp {
+                    init_fp = false;
+                    var k: i64 = 0;
+                    while init_expr_deps.at(k) |ied| {
+                        if masks_intersect(init_coi, ied) {
+                            if mask_union_into(var init_coi, ied) {
+                                init_fp = true;
+                            }
+                        }
+                        k = k + 1;
+                    }
+                }
+
                 var work_exprs = clone_exprs(var r, spec.exprs);
                 var work_lists = clone_i64_array(var r, spec.expr_lists);
                 var init_slots = make_initial_slots(var r, spec, var work_exprs);
                 var k: i64 = 0;
                 while spec.init_exprs.get(k) |ie| {
-                    populate_composite_init_slots_rec(var r, spec, init_env, var work_exprs, var work_lists, ie, var init_slots);
+                    var keep_ie = true;
+                    if init_expr_deps.at(k) |ied| {
+                        keep_ie = mask_is_empty(ied) or masks_intersect(init_coi, ied);
+                    }
+                    if keep_ie {
+                        populate_composite_init_slots_rec(var r, spec, init_env, var work_exprs, var work_lists, ie, var init_slots);
+                    }
                     k = k + 1;
                 }
                 var init_lctx = LowerCtx { unlowerable: false };
                 var items = array::new<FormulaItem>(var r);
                 k = 0;
                 while spec.init_exprs.get(k) |ie| {
-                    let lie = lower_expr(var r, spec, init_env, var work_exprs, var work_lists, var init_lctx, ie, empty_binds, init_slots, true);
-                    items.push(var r, FormulaItem { expr_id: lie, want_true: true });
+                    var keep_ie = true;
+                    if init_expr_deps.at(k) |ied| {
+                        keep_ie = mask_is_empty(ied) or masks_intersect(init_coi, ied);
+                    }
+                    if keep_ie {
+                        let lie = lower_expr(var r, spec, init_env, var work_exprs, var work_lists, var init_lctx, ie, empty_binds, init_slots, true);
+                        items.push(var r, FormulaItem { expr_id: lie, want_true: true });
+                    }
                     k = k + 1;
                 }
                 let linv = lower_expr(var r, spec, init_env, var work_exprs, var work_lists, var init_lctx, inv.expr_id, empty_binds, init_slots, true);
@@ -4267,69 +6064,445 @@ pub fn prove_inductive(var r: mem::Region, spec: ast::Spec) -> ProveReport {
     var ai: i64 = 0;
     while spec.actions.at(ai) |act| {
         let act_env = build_sym_env(var r, spec, act.params);
-        var base_exprs = clone_exprs(var r, spec.exprs);
-        var base_lists = clone_i64_array(var r, spec.expr_lists);
-        let init_next = make_initial_slots(var r, spec, var base_exprs);
-        let init_param_binds = make_param_binds(var r, act.params, var base_exprs);
-        var paths = array::new<SymPath>(var r);
-        let init_path = SymPath {
-            conds: array::new<i64>(var r),
-            next_slots: move init_next,
-            binds: move init_param_binds,
-            unlowerable: false,
-        };
-        paths.push(var r, move init_path);
-        var si: i64 = 0;
-        while act.stmt_ids.get(si) |sid| {
-            paths = flatten_stmt(var r, spec, act_env, var base_exprs, var base_lists, sid, move paths);
-            si = si + 1;
-        }
+        let act_writes = stmt_list_writes_vars(var r, spec, act.stmt_ids);
 
         pi = 0;
         while target_inv_ids.get(pi) |inv_idx| {
             if spec.invariants.at(inv_idx) |inv| {
+                var cur_inv_deps = make_bool_mask(var r, nvars, false);
+                if inv_deps.at(pi) |idps| {
+                    cur_inv_deps = clone_bool_array(var r, idps);
+                }
+
+                if !inv.has_prime and !masks_intersect(cur_inv_deps, act_writes) {
+                    if summaries.at_mut(pi) |var sm| {
+                        sm.certs_verified = sm.certs_verified + 1;
+                    }
+                    let cell = ProofCell {
+                        action_name: string::from_bytes(var r, act.name.as_bytes()),
+                        inv_name: string::from_bytes(var r, inv.name.as_bytes()),
+                        is_init: false,
+                        status: ProofStatus::Proved,
+                        branches_checked: 1,
+                        certs_verified: 1,
+                        has_cti: false,
+                        cti: empty_cti(var r),
+                        reason: string::from_bytes(var r, "frame condition: action does not modify invariant variables"),
+                    };
+                    cells.push(var r, move cell);
+                    pi = pi + 1;
+                    continue;
+                }
+
+                var self_hi: i64 = -1;
+                var shi_k: i64 = 0;
+                while state_hyp_inv_pos.get(shi_k) |hp| {
+                    if hp == pi {
+                        self_hi = shi_k;
+                    }
+                    shi_k = shi_k + 1;
+                }
+
+                var attempt: i64 = 0;
                 var cell_status = ProofStatus::Proved;
                 var cell_unknown_reason = string::new(var r);
                 var total_branches: i64 = 0;
                 var total_certs: i64 = 0;
                 var has_cti = false;
                 var cti = empty_cti(var r);
+                var done_attempts = false;
 
-                var path_i: i64 = 0;
-                while paths.at(path_i) |pt| {
-                    if cell_status == ProofStatus::Proved {
-                        var work_exprs = clone_exprs(var r, base_exprs);
-                        var work_lists = clone_i64_array(var r, base_lists);
-                        var path_lctx = LowerCtx { unlowerable: pt.unlowerable };
-                        let post_inv = lower_expr(var r, spec, act_env, var work_exprs, var work_lists, var path_lctx, inv.expr_id, empty_binds, pt.next_slots, !inv.has_prime);
-                        var items = array::new<FormulaItem>(var r);
-                        var hi: i64 = 0;
-                        while state_hyp_exprs.get(hi) |he| {
-                            let lhe = lower_expr(var r, spec, act_env, var work_exprs, var work_lists, var path_lctx, he, empty_binds, pt.next_slots, false);
-                            items.push(var r, FormulaItem { expr_id: lhe, want_true: true });
-                            hi = hi + 1;
+                while attempt < 2 and !done_attempts {
+                    var base_exprs = clone_exprs(var r, spec.exprs);
+                    var base_lists = clone_i64_array(var r, spec.expr_lists);
+                    let init_next = make_initial_slots(var r, spec, var base_exprs);
+                    let init_param_binds = make_param_binds(var r, act.params, var base_exprs);
+                    var paths = array::new<SymPath>(var r);
+                    let init_path = SymPath {
+                        conds: array::new<i64>(var r),
+                        skipped_conds: array::new<i64>(var r),
+                        next_slots: clone_i64_array(var r, init_next),
+                        binds: move init_param_binds,
+                        unlowerable: false,
+                    };
+                    paths.push(var r, move init_path);
+                    var skipped_branch = false;
+                    var si: i64 = 0;
+                    while act.stmt_ids.get(si) |sid| {
+                        if attempt == 0 {
+                            paths = flatten_stmt_sliced(var r, spec, act_env, var base_exprs, var base_lists, sid, cur_inv_deps, var skipped_branch, move paths);
+                        } else {
+                            paths = flatten_stmt(var r, spec, act_env, var base_exprs, var base_lists, sid, move paths);
                         }
-                        var ci: i64 = 0;
-                        while pt.conds.get(ci) |ce| {
-                            items.push(var r, FormulaItem { expr_id: ce, want_true: true });
-                            ci = ci + 1;
-                        }
-                        items.push(var r, FormulaItem { expr_id: post_inv, want_true: false });
+                        si = si + 1;
+                    }
 
-                        let res = run_obligation_solver(var r, spec, act_env, var work_exprs, var work_lists, path_lctx.unlowerable, move items);
-                        total_branches = total_branches + res.branches;
-                        total_certs = total_certs + res.certs;
-                        if res.status != ProofStatus::Proved {
-                            cell_status = res.status;
-                            if res.status == ProofStatus::Failed {
-                                has_cti = true;
-                                cti = extract_cti(var r, spec, act_env, act.params, res, true, work_exprs, pt.next_slots);
-                            } else if res.reason.len() > 0 {
-                                cell_unknown_reason = string::from_bytes(var r, res.reason.as_bytes());
+                    cell_status = ProofStatus::Proved;
+                    cell_unknown_reason = string::new(var r);
+                    total_branches = 0;
+                    total_certs = 0;
+                    has_cti = false;
+                    cti = empty_cti(var r);
+
+                    var path_i: i64 = 0;
+                    while paths.at(path_i) |pt| {
+                        if cell_status == ProofStatus::Proved {
+                            if !inv.has_prime and path_is_frame_for_vars(spec, base_exprs, base_lists, init_next, pt.next_slots, cur_inv_deps) {
+                                total_branches = total_branches + 1;
+                                total_certs = total_certs + 1;
+                                path_i = path_i + 1;
+                                continue;
+                            }
+
+                            var coi_vars = clone_bool_array(var r, cur_inv_deps);
+                            var ci_v: i64 = 0;
+                            while pt.conds.get(ci_v) |ce| {
+                                collect_lowered_vars_rec(base_exprs, base_lists, ce, var coi_vars, 0);
+                                ci_v = ci_v + 1;
+                            }
+                            var vi_s: i64 = 0;
+                            while spec.vars.at(vi_s) |vd| {
+                                var is_dep = false;
+                                if cur_inv_deps.get(vi_s) |iv| { is_dep = iv; }
+                                if is_dep {
+                                    let off = ast::var_slot_offset(spec, vi_s);
+                                    let cnt = ast::var_slot_count(vd);
+                                    var sk: i64 = 0;
+                                    while sk < cnt {
+                                        if pt.next_slots.get(off + sk) |neid| {
+                                            collect_lowered_vars_rec(base_exprs, base_lists, neid, var coi_vars, 0);
+                                        }
+                                        sk = sk + 1;
+                                    }
+                                }
+                                vi_s = vi_s + 1;
+                            }
+
+                            var coi_connected = make_bool_mask(var r, n_hyps, false);
+                            var reach_vars = clone_bool_array(var r, coi_vars);
+                            var fp_chg = true;
+                            while fp_chg {
+                                fp_chg = false;
+                                var hi_c: i64 = 0;
+                                while state_hyp_deps.at(hi_c) |hdeps| {
+                                    var already_c = false;
+                                    if coi_connected.get(hi_c) |cb| { already_c = cb; }
+                                    if !already_c and (mask_is_empty(hdeps) or masks_intersect(reach_vars, hdeps)) {
+                                        if coi_connected.at_mut(hi_c) |var slot| { slot = true; }
+                                        let _ = mask_union_into(var reach_vars, hdeps);
+                                        fp_chg = true;
+                                    }
+                                    hi_c = hi_c + 1;
+                                }
+                            }
+
+                            var active_hyps = make_bool_mask(var r, n_hyps, false);
+                            if self_hi >= 0 {
+                                if active_hyps.at_mut(self_hi) |var slot| { slot = true; }
+                            } else {
+                                var hi_d: i64 = 0;
+                                while state_hyp_deps.at(hi_d) |hdeps| {
+                                    if mask_is_empty(hdeps) or masks_intersect(coi_vars, hdeps) {
+                                        if active_hyps.at_mut(hi_d) |var slot| { slot = true; }
+                                    }
+                                    hi_d = hi_d + 1;
+                                }
+                            }
+
+                            var round: i64 = 0;
+                            var path_done = false;
+                            let total_slots = ast::total_state_slots(spec);
+                            var slot_strict = !has_composite;
+
+                            var prep_exprs = clone_exprs(var r, base_exprs);
+                            var prep_lists = clone_i64_array(var r, base_lists);
+                            var prep_lctx = LowerCtx { unlowerable: pt.unlowerable };
+                            let post_inv_top = lower_expr(var r, spec, act_env, var prep_exprs, var prep_lists, var prep_lctx, inv.expr_id, empty_binds, pt.next_slots, !inv.has_prime);
+                            var goal_conjs = array::new<i64>(var r);
+                            flatten_and_conjuncts(var r, prep_exprs, post_inv_top, var goal_conjs);
+                            var pre_conjs = array::new<i64>(var r);
+                            if !inv.has_prime {
+                                let pre_inv_top = lower_expr(var r, spec, act_env, var prep_exprs, var prep_lists, var prep_lctx, inv.expr_id, empty_binds, pt.next_slots, false);
+                                flatten_and_conjuncts(var r, prep_exprs, pre_inv_top, var pre_conjs);
+                            }
+
+                            if prep_lctx.unlowerable {
+                                cell_status = ProofStatus::Unknown;
+                                cell_unknown_reason = string::from_bytes(var r, "unlowerable symbolic match");
+                            }
+
+                            var gi: i64 = 0;
+                            while goal_conjs.get(gi) |gj| {
+                                if cell_status == ProofStatus::Proved {
+                                    var gj_is_true = false;
+                                    if prep_exprs.at(gj) |gn| {
+                                        if gn.kind == ast::ExprKind::BoolLit and gn.int_val != 0 {
+                                            gj_is_true = true;
+                                        }
+                                    }
+                                    if gj_is_true {
+                                        total_branches = total_branches + 1;
+                                        total_certs = total_certs + 1;
+                                        gi = gi + 1;
+                                        continue;
+                                    }
+                                    if !inv.has_prime {
+                                        var match_pre = false;
+                                        var pci: i64 = 0;
+                                        while pre_conjs.get(pci) |pc| {
+                                            if expr_struct_eq(prep_exprs, prep_lists, gj, pc) {
+                                                match_pre = true;
+                                            }
+                                            pci = pci + 1;
+                                        }
+                                        if match_pre {
+                                            total_branches = total_branches + 1;
+                                            total_certs = total_certs + 1;
+                                            gi = gi + 1;
+                                            continue;
+                                        }
+                                    }
+
+                                    var goal_slots = make_bool_mask(var r, total_slots, false);
+                                    collect_lowered_slots_rec(spec, prep_exprs, prep_lists, gj, var goal_slots, 0);
+
+                                    var g_active = clone_bool_array(var r, active_hyps);
+                                    var g_skipped_active = make_bool_mask(var r, pt.skipped_conds.len(), false);
+                                    var g_strict = slot_strict;
+                                    round = 0;
+                                    path_done = false;
+                                    let max_rounds = n_hyps + pt.skipped_conds.len() + 2;
+                                    while round <= max_rounds and !path_done {
+                                        var work_exprs = clone_exprs(var r, prep_exprs);
+                                        var work_lists = clone_i64_array(var r, prep_lists);
+                                        var path_lctx = LowerCtx { unlowerable: prep_lctx.unlowerable };
+                                        var items = array::new<FormulaItem>(var r);
+                                        var heavy_conds = array::new<i64>(var r);
+                                        var ci: i64 = 0;
+                                        while pt.conds.get(ci) |ce| {
+                                            var cconjs = array::new<i64>(var r);
+                                            flatten_and_conjuncts(var r, work_exprs, ce, var cconjs);
+                                            var cci: i64 = 0;
+                                            while cconjs.get(cci) |cc| {
+                                                if find_ite(work_exprs, cc) < 0 {
+                                                    items.push(var r, FormulaItem { expr_id: cc, want_true: true });
+                                                } else {
+                                                    heavy_conds.push(var r, cc);
+                                                }
+                                                cci = cci + 1;
+                                            }
+                                            ci = ci + 1;
+                                        }
+                                        var ski: i64 = 0;
+                                        while pt.skipped_conds.get(ski) |sce| {
+                                            var sc_on = false;
+                                            if g_skipped_active.get(ski) |sb| { sc_on = sb; }
+                                            if sc_on {
+                                                if find_ite(work_exprs, sce) < 0 {
+                                                    items.push(var r, FormulaItem { expr_id: sce, want_true: true });
+                                                } else {
+                                                    heavy_conds.push(var r, sce);
+                                                }
+                                            }
+                                            ski = ski + 1;
+                                        }
+                                        items.push(var r, FormulaItem { expr_id: gj, want_true: false });
+                                        if !inv.has_prime and gi < pre_conjs.len() {
+                                            if pre_conjs.get(gi) |matched_pre| {
+                                                items.push(var r, FormulaItem { expr_id: matched_pre, want_true: true });
+                                            }
+                                        }
+                                        var hci_c: i64 = 0;
+                                        while heavy_conds.get(hci_c) |hce| {
+                                            items.push(var r, FormulaItem { expr_id: hce, want_true: true });
+                                            hci_c = hci_c + 1;
+                                        }
+                                        var any_dropped_conj = false;
+                                        var hi: i64 = 0;
+                                        while state_hyp_exprs.get(hi) |he| {
+                                            var is_act = false;
+                                            if g_active.get(hi) |ab| { is_act = ab; }
+                                            if is_act {
+                                                let lhe = lower_expr(var r, spec, act_env, var work_exprs, var work_lists, var path_lctx, he, empty_binds, pt.next_slots, false);
+                                                if g_strict {
+                                                    var hconjs = array::new<i64>(var r);
+                                                    flatten_and_conjuncts(var r, work_exprs, lhe, var hconjs);
+                                                    var hci: i64 = 0;
+                                                    while hconjs.get(hci) |hc| {
+                                                        var hslots = make_bool_mask(var r, total_slots, false);
+                                                        collect_lowered_slots_rec(spec, work_exprs, work_lists, hc, var hslots, 0);
+                                                        if mask_is_empty(hslots) or masks_intersect(hslots, goal_slots) {
+                                                            items.push(var r, FormulaItem { expr_id: hc, want_true: true });
+                                                        } else {
+                                                            any_dropped_conj = true;
+                                                        }
+                                                        hci = hci + 1;
+                                                    }
+                                                } else {
+                                                    items.push(var r, FormulaItem { expr_id: lhe, want_true: true });
+                                                }
+                                            }
+                                            hi = hi + 1;
+                                        }
+
+                                        let res = run_obligation_solver(var r, spec, act_env, var work_exprs, var work_lists, path_lctx.unlowerable, move items);
+                                        total_branches = total_branches + res.branches;
+                                        total_certs = total_certs + res.certs;
+
+                                        if res.status == ProofStatus::Proved {
+                                            var dep_hi: i64 = 0;
+                                            while dep_hi < n_hyps {
+                                                if dep_hi != self_hi {
+                                                    var was_act = false;
+                                                    if g_active.get(dep_hi) |ab| { was_act = ab; }
+                                                    if was_act {
+                                                        if used_hyp_dep.at_mut(pi * n_hyps + dep_hi) |var dslot| {
+                                                            dslot = true;
+                                                        }
+                                                    }
+                                                }
+                                                dep_hi = dep_hi + 1;
+                                            }
+                                            path_done = true;
+                                        } else if res.status == ProofStatus::Failed {
+                                            var viol_sc: i64 = -1;
+                                            var sc_k: i64 = 0;
+                                            while pt.skipped_conds.get(sc_k) |sce| {
+                                                var sc_on = false;
+                                                if g_skipped_active.get(sc_k) |sb| { sc_on = sb; }
+                                                if !sc_on and viol_sc < 0 {
+                                                    if has_composite {
+                                                        viol_sc = sc_k;
+                                                    } else {
+                                                        var ovf = false;
+                                                        let scv = eval_sym_lowered(act_env, work_exprs, sce, res.int_sol, res.bool_sol, res.enum_sol, var ovf);
+                                                        if ovf or scv == 0 {
+                                                            viol_sc = sc_k;
+                                                        }
+                                                    }
+                                                }
+                                                sc_k = sc_k + 1;
+                                            }
+                                            if viol_sc >= 0 {
+                                                if g_skipped_active.at_mut(viol_sc) |var slot| { slot = true; }
+                                                if pt.skipped_conds.get(viol_sc) |sce| {
+                                                    collect_lowered_vars_rec(work_exprs, work_lists, sce, var reach_vars, 0);
+                                                    var fp2 = true;
+                                                    while fp2 {
+                                                        fp2 = false;
+                                                        var hi_c2: i64 = 0;
+                                                        while state_hyp_deps.at(hi_c2) |hdeps| {
+                                                            var already_c = false;
+                                                            if coi_connected.get(hi_c2) |cb| { already_c = cb; }
+                                                            if !already_c and (mask_is_empty(hdeps) or masks_intersect(reach_vars, hdeps)) {
+                                                                if coi_connected.at_mut(hi_c2) |var slot| { slot = true; }
+                                                                let _ = mask_union_into(var reach_vars, hdeps);
+                                                                fp2 = true;
+                                                            }
+                                                            hi_c2 = hi_c2 + 1;
+                                                        }
+                                                    }
+                                                }
+                                                round = round + 1;
+                                            } else {
+                                                var best_add: i64 = -1;
+                                                var best_w: i64 = 9223372036854775807;
+                                                var any_omitted_conn = false;
+                                                var chk_hi: i64 = 0;
+                                                while state_hyp_exprs.get(chk_hi) |he| {
+                                                    var is_conn = false;
+                                                    var is_act = false;
+                                                    if coi_connected.get(chk_hi) |cb| { is_conn = cb; }
+                                                    if g_active.get(chk_hi) |ab| { is_act = ab; }
+                                                    if is_conn and !is_act {
+                                                        any_omitted_conn = true;
+                                                        if !has_composite {
+                                                            var eval_lctx = LowerCtx { unlowerable: false };
+                                                            let lhe = lower_expr(var r, spec, act_env, var work_exprs, var work_lists, var eval_lctx, he, empty_binds, pt.next_slots, false);
+                                                            if !eval_lctx.unlowerable {
+                                                                var ovf = false;
+                                                                let hv = eval_sym_lowered(act_env, work_exprs, lhe, res.int_sol, res.bool_sol, res.enum_sol, var ovf);
+                                                                if !ovf and hv == 0 {
+                                                                    var hw: i64 = 1000;
+                                                                    if state_hyp_weights.get(chk_hi) |w| { hw = w; }
+                                                                    if hw < best_w {
+                                                                        best_w = hw;
+                                                                        best_add = chk_hi;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    chk_hi = chk_hi + 1;
+                                                }
+                                                if best_add >= 0 {
+                                                    if g_active.at_mut(best_add) |var slot| { slot = true; }
+                                                    round = round + 1;
+                                                } else if g_strict and any_dropped_conj {
+                                                    g_strict = false;
+                                                    round = round + 1;
+                                                } else if any_omitted_conn {
+                                                    var act_all: i64 = 0;
+                                                    while act_all < n_hyps {
+                                                        var is_conn = false;
+                                                        if coi_connected.get(act_all) |cb| { is_conn = cb; }
+                                                        if is_conn {
+                                                            if g_active.at_mut(act_all) |var slot| { slot = true; }
+                                                        }
+                                                        act_all = act_all + 1;
+                                                    }
+                                                    g_strict = false;
+                                                    round = round + 1;
+                                                } else {
+                                                    cell_status = ProofStatus::Failed;
+                                                    has_cti = true;
+                                                    cti = extract_cti(var r, spec, act_env, act.params, res, true, work_exprs, pt.next_slots);
+                                                    path_done = true;
+                                                }
+                                            }
+                                        } else {
+                                            var added_for_unknown = false;
+                                            if round == 0 and has_composite {
+                                                var hi_u: i64 = 0;
+                                                while hi_u < n_hyps {
+                                                    var is_conn = false;
+                                                    var is_act = false;
+                                                    if coi_connected.get(hi_u) |cb| { is_conn = cb; }
+                                                    if g_active.get(hi_u) |ab| { is_act = ab; }
+                                                    if is_conn and !is_act {
+                                                        if g_active.at_mut(hi_u) |var slot| { slot = true; }
+                                                        added_for_unknown = true;
+                                                    }
+                                                    hi_u = hi_u + 1;
+                                                }
+                                            }
+                                            if added_for_unknown {
+                                                round = round + 1;
+                                            } else {
+                                                cell_status = ProofStatus::Unknown;
+                                                if res.reason.len() > 0 {
+                                                    cell_unknown_reason = string::from_bytes(var r, res.reason.as_bytes());
+                                                }
+                                                path_done = true;
+                                            }
+                                        }
+                                    }
+                                    if !path_done {
+                                        cell_status = ProofStatus::Unknown;
+                                        cell_unknown_reason = string::from_bytes(var r, "CEGAR refinement round limit exceeded");
+                                    }
+                                }
+                                gi = gi + 1;
                             }
                         }
+                        path_i = path_i + 1;
                     }
-                    path_i = path_i + 1;
+
+                    if cell_status == ProofStatus::Failed and attempt == 0 and skipped_branch {
+                        attempt = 1;
+                    } else {
+                        done_attempts = true;
+                    }
                 }
 
                 if summaries.at_mut(pi) |var sm| {
@@ -4366,36 +6539,36 @@ pub fn prove_inductive(var r: mem::Region, spec: ast::Spec) -> ProveReport {
         ai = ai + 1;
     }
 
-    var any_state_hyp_unproved = false;
-    pi = 0;
-    while target_inv_ids.get(pi) |inv_idx| {
-        if spec.invariants.at(inv_idx) |inv| {
-            if !inv.has_prime {
-                if summaries.at(pi) |sm| {
-                    if sm.status != ProofStatus::Proved {
-                        any_state_hyp_unproved = true;
-                    }
-                }
-            }
-        }
-        pi = pi + 1;
-    }
-
-    if any_state_hyp_unproved {
+    var dg_changed = true;
+    while dg_changed {
+        dg_changed = false;
         pi = 0;
         while target_inv_ids.get(pi) |inv_idx| {
-            if spec.invariants.at(inv_idx) |inv| {
-                let relied_on_hyps = state_hyp_exprs.len() > 1 or (inv.has_prime and state_hyp_exprs.len() > 0);
-                if relied_on_hyps {
-                    var downgraded = false;
-                    if summaries.at_mut(pi) |var sm| {
-                        if sm.status == ProofStatus::Proved {
-                            sm.status = ProofStatus::Unknown;
-                            sm.failed_action = string::from_bytes(var r, "depends on unproved mutual invariant");
-                            downgraded = true;
+            var is_currently_proved = false;
+            if summaries.at(pi) |sm| {
+                is_currently_proved = sm.status == ProofStatus::Proved;
+            }
+            if is_currently_proved {
+                var bad_dep = false;
+                var hi: i64 = 0;
+                while state_hyp_inv_pos.get(hi) |h_pi| {
+                    var relied = false;
+                    if used_hyp_dep.get(pi * n_hyps + hi) |u| { relied = u; }
+                    if relied {
+                        if summaries.at(h_pi) |hsm| {
+                            if hsm.status != ProofStatus::Proved {
+                                bad_dep = true;
+                            }
                         }
                     }
-                    if downgraded {
+                    hi = hi + 1;
+                }
+                if bad_dep {
+                    if summaries.at_mut(pi) |var sm| {
+                        sm.status = ProofStatus::Unknown;
+                        sm.failed_action = string::from_bytes(var r, "depends on unproved mutual invariant");
+                    }
+                    if spec.invariants.at(inv_idx) |inv| {
                         var ci_idx: i64 = 0;
                         while cells.at_mut(ci_idx) |var cl| {
                             if !cl.is_init and cl.status == ProofStatus::Proved and mem::equal_bytes(cl.inv_name.as_bytes(), inv.name.as_bytes()) {
@@ -4405,6 +6578,7 @@ pub fn prove_inductive(var r: mem::Region, spec: ast::Spec) -> ProveReport {
                             ci_idx = ci_idx + 1;
                         }
                     }
+                    dg_changed = true;
                 }
             }
             pi = pi + 1;
@@ -4451,6 +6625,8 @@ fn spec_uses_arrays(spec: ast::Spec) -> bool {
             or nd.kind == ast::ExprKind::SetEmpty
             or nd.kind == ast::ExprKind::SetHas
             or nd.kind == ast::ExprKind::SetAdd
+            or nd.kind == ast::ExprKind::SetRemove
+            or nd.kind == ast::ExprKind::SetSize
         {
             return true;
         }
@@ -4577,6 +6753,29 @@ fn append_smt_expr(
                 out.append_byte(var r, 32);
                 append_smt_expr(var r, var out, exprs, nd.b, var uses_nonlinear, var ok, var err_msg);
                 out.append_bytes(var r, " true)");
+            },
+            SetRemove => {
+                out.append_bytes(var r, "(store ");
+                append_smt_expr(var r, var out, exprs, nd.a, var uses_nonlinear, var ok, var err_msg);
+                out.append_byte(var r, 32);
+                append_smt_expr(var r, var out, exprs, nd.b, var uses_nonlinear, var ok, var err_msg);
+                out.append_bytes(var r, " false)");
+            },
+            SetSize => {
+                var is_empty = false;
+                if exprs.at(nd.a) |sn| {
+                    if sn.kind == ast::ExprKind::SetEmpty {
+                        is_empty = true;
+                    }
+                }
+                if is_empty {
+                    out.append_byte(var r, 48);
+                } else {
+                    ok = false;
+                    if err_msg.len() == 0 {
+                        err_msg.append_bytes(var r, "unsupported set_size in QF_ALIA SMT-LIB2 export");
+                    }
+                }
             },
             Not => {
                 out.append_bytes(var r, "(not ");
@@ -4886,6 +7085,7 @@ pub fn export_smt2(var r: mem::Region, spec: ast::Spec) -> Smt2Export {
         var paths = array::new<SymPath>(var r);
         let init_path = SymPath {
             conds: array::new<i64>(var r),
+            skipped_conds: array::new<i64>(var r),
             next_slots: move init_next,
             binds: move init_param_binds,
             unlowerable: false,

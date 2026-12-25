@@ -86,6 +86,9 @@ pub enum ExprKind {
     SetEmpty,
     SetHas,
     SetAdd,
+    SetRemove,
+    SetSize,
+    LetExpr,
     Not,
     Neg,
     Add,
@@ -177,10 +180,17 @@ pub struct DomainBind {
     pub hi: i64,
 }
 
-/// Mutant declaration that overrides one action and expects a property to fail.
+/// Constant override inside a mutant declaration (`override const NAME = <expr>`).
+pub struct ConstOverride {
+    pub name: string::String,
+    pub expr_id: i64,
+}
+
+/// Mutant declaration that overrides constants and/or actions and expects a property to fail.
 pub struct MutantDecl {
     pub name: string::String,
-    pub override_action: ActionDecl,
+    pub override_consts: array::Array<ConstOverride>,
+    pub override_actions: array::Array<ActionDecl>,
     pub expect_fail: string::String,
 }
 
@@ -484,6 +494,9 @@ pub fn expr_has_prime(spec: Spec, expr_id: i64) -> bool {
             MapSet => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b) or expr_has_prime(spec, node.c),
             SetHas => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             SetAdd => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            SetRemove => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            SetSize => return expr_has_prime(spec, node.a),
+            LetExpr => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             Add => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             Sub => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             Mul => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),

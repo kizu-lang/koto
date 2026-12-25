@@ -157,22 +157,23 @@ fn pq_push(
 ) -> void {
     var cur = pq.len();
     pq.push(var r, new_idx);
-    while cur > 0 {
-        let parent = (cur - 1) / 2;
-        let cur_val = pq.get_or_panic(cur);
-        let par_val = pq.get_or_panic(parent);
-        if box_better_priority(var r, boxes, cur_val, par_val, want_max) {
-            let _ = pq.replace(cur, par_val);
-            let _ = pq.replace(parent, cur_val);
-            cur = parent;
-        } else {
-            break;
+    region cmp_r(mem::page_backing()) {
+        while cur > 0 {
+            let parent = (cur - 1) / 2;
+            let cur_val = pq.get_or_panic(cur);
+            let par_val = pq.get_or_panic(parent);
+            if box_better_priority(var cmp_r, boxes, cur_val, par_val, want_max) {
+                let _ = pq.replace(cur, par_val);
+                let _ = pq.replace(parent, cur_val);
+                cur = parent;
+            } else {
+                break;
+            }
         }
     }
 }
 
 fn pq_pop(
-    var r: mem::Region,
     var pq: array::Array<i64>,
     boxes: array::Array<ActiveBox>,
     want_max: bool,
@@ -186,28 +187,30 @@ fn pq_pop(
     let _ = pq.replace(0, last);
     let rem = pq.len();
     var cur: i64 = 0;
-    while true {
-        let left = 2 * cur + 1;
-        let right = 2 * cur + 2;
-        var best = cur;
-        if left < rem {
-            if box_better_priority(var r, boxes, pq.get_or_panic(left), pq.get_or_panic(best), want_max) {
-                best = left;
+    region cmp_r(mem::page_backing()) {
+        while true {
+            let left = 2 * cur + 1;
+            let right = 2 * cur + 2;
+            var best = cur;
+            if left < rem {
+                if box_better_priority(var cmp_r, boxes, pq.get_or_panic(left), pq.get_or_panic(best), want_max) {
+                    best = left;
+                }
             }
-        }
-        if right < rem {
-            if box_better_priority(var r, boxes, pq.get_or_panic(right), pq.get_or_panic(best), want_max) {
-                best = right;
+            if right < rem {
+                if box_better_priority(var cmp_r, boxes, pq.get_or_panic(right), pq.get_or_panic(best), want_max) {
+                    best = right;
+                }
             }
+            if best == cur {
+                break;
+            }
+            let cv = pq.get_or_panic(cur);
+            let bv = pq.get_or_panic(best);
+            let _ = pq.replace(cur, bv);
+            let _ = pq.replace(best, cv);
+            cur = best;
         }
-        if best == cur {
-            break;
-        }
-        let cv = pq.get_or_panic(cur);
-        let bv = pq.get_or_panic(best);
-        let _ = pq.replace(cur, bv);
-        let _ = pq.replace(best, cv);
-        cur = best;
     }
     return top;
 }
@@ -220,61 +223,96 @@ struct IncumbentState {
     domain_err: string::String,
 }
 
-fn sample_witness_point(
-    var r: mem::Region,
-    var ctx: num::OptEvalCtx,
+struct WitnessSampleOut {
+    failed: bool,
+    err_msg: string::String,
+    improved: bool,
+    new_bound: bigint::BigRat,
+}
+
+fn eval_witness_in_scratch(
+    var sr: mem::Region,
+    ctx: num::OptEvalCtx,
+    var cache: num::OptCache,
     goal_idx: i64,
     vars: array::Array<num::OptVarDecl>,
     has_req: bool,
     want_max: bool,
     pt_box: array::Array<num::Interval>,
-    var inc: IncumbentState,
-) -> void {
-    if inc.domain_failed {
-        return;
-    }
+    has_inc: bool,
+    cur_bound: bigint::BigRat,
+) -> WitnessSampleOut {
     if has_req {
-        let req_r = num::eval_opt_requires(var r, var ctx, goal_idx, pt_box);
+        let req_r = num::eval_opt_requires_cached(var sr, ctx, var cache, goal_idx, pt_box);
         if req_r.val == num::Kleene::DomainError and req_r.definite_err {
-            inc.domain_failed = true;
-            var msg = string::from_bytes(var r, "domain fault in requires (");
-            msg.append_bytes(var r, req_r.error_msg.as_bytes());
-            msg.append_bytes(var r, ") at ");
-            let ws = num::format_opt_witness(var r, vars, pt_box);
-            msg.append_bytes(var r, ws.as_bytes());
-            inc.domain_err = move msg;
-            return;
+            var msg = string::from_bytes(var sr, "domain fault in requires (");
+            msg.append_bytes(var sr, req_r.error_msg.as_bytes());
+            msg.append_bytes(var sr, ") at ");
+            let ws = num::format_opt_witness(var sr, vars, pt_box);
+            msg.append_bytes(var sr, ws.as_bytes());
+            return WitnessSampleOut {
+                failed: true,
+                err_msg: move msg,
+                improved: false,
+                new_bound: bigint::rat_zero(var sr),
+            };
         }
         if req_r.val != num::Kleene::True {
-            return;
+            return WitnessSampleOut {
+                failed: false,
+                err_msg: string::new(var sr),
+                improved: false,
+                new_bound: bigint::rat_zero(var sr),
+            };
         }
     }
-    let res = num::eval_opt_point(var r, var ctx, goal_idx, pt_box);
+    let res = num::eval_opt_point_cached(var sr, ctx, var cache, goal_idx, pt_box);
     if !res.ok {
         if res.definite_err {
-            inc.domain_failed = true;
-            var msg = string::from_bytes(var r, "domain violation (");
-            msg.append_bytes(var r, res.error_msg.as_bytes());
-            msg.append_bytes(var r, ") at ");
-            let ws = num::format_opt_witness(var r, vars, pt_box);
-            msg.append_bytes(var r, ws.as_bytes());
-            inc.domain_err = move msg;
+            var msg = string::from_bytes(var sr, "domain violation (");
+            msg.append_bytes(var sr, res.error_msg.as_bytes());
+            msg.append_bytes(var sr, ") at ");
+            let ws = num::format_opt_witness(var sr, vars, pt_box);
+            msg.append_bytes(var sr, ws.as_bytes());
+            return WitnessSampleOut {
+                failed: true,
+                err_msg: move msg,
+                improved: false,
+                new_bound: bigint::rat_zero(var sr),
+            };
         }
-        return;
+        return WitnessSampleOut {
+            failed: false,
+            err_msg: string::new(var sr),
+            improved: false,
+            new_bound: bigint::rat_zero(var sr),
+        };
     }
     if !want_max {
-        if !inc.has_incumbent or bigint::rat_cmp(var r, res.iv.hi, inc.bound) < 0 {
-            inc.has_incumbent = true;
-            inc.bound = bigint::rat_clone(var r, res.iv.hi);
-            inc.witness_pt = clone_box(var r, pt_box);
+        if !has_inc or bigint::rat_cmp(var sr, res.iv.hi, cur_bound) < 0 {
+            return WitnessSampleOut {
+                failed: false,
+                err_msg: string::new(var sr),
+                improved: true,
+                new_bound: bigint::rat_clone(var sr, res.iv.hi),
+            };
         }
     } else {
-        if !inc.has_incumbent or bigint::rat_cmp(var r, res.iv.lo, inc.bound) > 0 {
-            inc.has_incumbent = true;
-            inc.bound = bigint::rat_clone(var r, res.iv.lo);
-            inc.witness_pt = clone_box(var r, pt_box);
+        if !has_inc or bigint::rat_cmp(var sr, res.iv.lo, cur_bound) > 0 {
+            return WitnessSampleOut {
+                failed: false,
+                err_msg: string::new(var sr),
+                improved: true,
+                new_bound: bigint::rat_clone(var sr, res.iv.lo),
+            };
         }
     }
+    return WitnessSampleOut {
+        failed: false,
+        err_msg: string::new(var sr),
+        improved: false,
+        new_bound: bigint::rat_zero(var sr),
+    };
 }
 
 fn make_midpoint_box(var r: mem::Region, box_ivs: array::Array<num::Interval>) -> array::Array<num::Interval> {
@@ -491,350 +529,698 @@ fn fail_direction(var r: mem::Region, boxes_explored: i64, move err: string::Str
     };
 }
 
-fn eval_and_enqueue_box(
-    var r: mem::Region,
-    var ctx: num::OptEvalCtx,
+fn clone_direction_out(var r: mem::Region, src: DirectionSolveOut) -> DirectionSolveOut {
+    return DirectionSolveOut {
+        ok: src.ok,
+        cert_bound: bigint::rat_clone(var r, src.cert_bound),
+        enclosure_lo: bigint::rat_clone(var r, src.enclosure_lo),
+        enclosure_hi: bigint::rat_clone(var r, src.enclosure_hi),
+        witness_str: string::from_bytes(var r, src.witness_str.as_bytes()),
+        boxes_explored: src.boxes_explored,
+        err_msg: string::from_bytes(var r, src.err_msg.as_bytes()),
+    };
+}
+
+struct ScratchBoxDecision {
+    mode: i64,
+    has_bounds: bool,
+    iv: num::Interval,
+    err_msg: string::String,
+    inc_failed: bool,
+    inc_err: string::String,
+    inc_improved: bool,
+    inc_bound: bigint::BigRat,
+    inc_witness: array::Array<num::Interval>,
+}
+
+fn eval_box_in_iter(
+    var sr: mem::Region,
+    ctx: num::OptEvalCtx,
+    var cache: num::OptCache,
     goal_idx: i64,
     vars: array::Array<num::OptVarDecl>,
     has_req: bool,
     want_max: bool,
+    is_abs_max: bool,
+    box_ivs: array::Array<num::Interval>,
+    orig_has_inc: bool,
+    orig_inc_bound: bigint::BigRat,
+) -> ScratchBoxDecision {
+    var cur_has_inc = orig_has_inc;
+    var cur_bound = bigint::rat_clone(var sr, orig_inc_bound);
+    var inc_improved = false;
+    var best_witness = array::new<num::Interval>(var sr);
+    let z0 = bigint::rat_zero(var sr);
+    let ziv0 = num::iv_point(var sr, z0);
+
+    let mid_pt = make_midpoint_box(var sr, box_ivs);
+    let w_mid = eval_witness_in_scratch(var sr, ctx, var cache, goal_idx, vars, has_req, want_max, mid_pt, cur_has_inc, cur_bound);
+    if w_mid.failed {
+        return ScratchBoxDecision {
+            mode: 0,
+            has_bounds: false,
+            iv: move ziv0,
+            err_msg: string::new(var sr),
+            inc_failed: true,
+            inc_err: string::from_bytes(var sr, w_mid.err_msg.as_bytes()),
+            inc_improved: false,
+            inc_bound: move cur_bound,
+            inc_witness: move best_witness,
+        };
+    }
+    if w_mid.improved {
+        cur_has_inc = true;
+        inc_improved = true;
+        cur_bound = bigint::rat_clone(var sr, w_mid.new_bound);
+        best_witness = move mid_pt;
+    }
+
+    var req_val = num::Kleene::True;
+    if has_req {
+        let req_r = num::eval_opt_requires_cached(var sr, ctx, var cache, goal_idx, box_ivs);
+        if req_r.val == num::Kleene::False {
+            return ScratchBoxDecision {
+                mode: 1,
+                has_bounds: false,
+                iv: move ziv0,
+                err_msg: string::new(var sr),
+                inc_failed: false,
+                inc_err: string::new(var sr),
+                inc_improved: inc_improved,
+                inc_bound: move cur_bound,
+                inc_witness: move best_witness,
+            };
+        }
+        if req_r.val == num::Kleene::DomainError and req_r.definite_err {
+            var msg = string::from_bytes(var sr, "domain fault in requires (");
+            msg.append_bytes(var sr, req_r.error_msg.as_bytes());
+            msg.append_bytes(var sr, ") on ");
+            let bb = num::format_opt_box(var sr, vars, box_ivs);
+            msg.append_bytes(var sr, bb.as_bytes());
+            return ScratchBoxDecision {
+                mode: 0,
+                has_bounds: false,
+                iv: move ziv0,
+                err_msg: string::new(var sr),
+                inc_failed: true,
+                inc_err: move msg,
+                inc_improved: false,
+                inc_bound: move cur_bound,
+                inc_witness: move best_witness,
+            };
+        }
+        if req_r.val == num::Kleene::DomainError {
+            return ScratchBoxDecision {
+                mode: 2,
+                has_bounds: false,
+                iv: move ziv0,
+                err_msg: string::from_bytes(var sr, req_r.error_msg.as_bytes()),
+                inc_failed: false,
+                inc_err: string::new(var sr),
+                inc_improved: inc_improved,
+                inc_bound: move cur_bound,
+                inc_witness: move best_witness,
+            };
+        }
+        req_val = req_r.val;
+    }
+
+    var res_ok = false;
+    var res_def_err = false;
+    let z_init = bigint::rat_zero(var sr);
+    var res_iv = num::iv_point(var sr, z_init);
+    var res_err_msg = string::new(var sr);
+    if is_abs_max {
+        let u_res = num::eval_opt_abs_inner_box_cached(var sr, ctx, var cache, goal_idx, box_ivs);
+        res_ok = u_res.ok;
+        res_def_err = u_res.definite_err;
+        if u_res.ok {
+            let neg_u_lo = bigint::rat_neg(var sr, u_res.iv.lo);
+            let max_abs_u = bigint::rat_max(var sr, neg_u_lo, u_res.iv.hi);
+            let abs_iv = num::iv_abs(var sr, u_res.iv);
+            res_iv = num::Interval { lo: bigint::rat_clone(var sr, abs_iv.lo), hi: move max_abs_u };
+        } else {
+            res_err_msg = string::from_bytes(var sr, u_res.error_msg.as_bytes());
+        }
+    } else {
+        let res = num::eval_opt_box_cached(var sr, ctx, var cache, goal_idx, box_ivs);
+        res_ok = res.ok;
+        res_def_err = res.definite_err;
+        if res.ok {
+            res_iv = num::iv_clone(var sr, res.iv);
+        } else {
+            res_err_msg = string::from_bytes(var sr, res.error_msg.as_bytes());
+        }
+    }
+
+    if !res_ok {
+        if res_def_err and (!has_req or req_val == num::Kleene::True) {
+            var msg = string::from_bytes(var sr, "domain violation (");
+            msg.append_bytes(var sr, res_err_msg.as_bytes());
+            msg.append_bytes(var sr, ") on ");
+            let bb = num::format_opt_box(var sr, vars, box_ivs);
+            msg.append_bytes(var sr, bb.as_bytes());
+            return ScratchBoxDecision {
+                mode: 0,
+                has_bounds: false,
+                iv: move ziv0,
+                err_msg: string::new(var sr),
+                inc_failed: true,
+                inc_err: move msg,
+                inc_improved: false,
+                inc_bound: move cur_bound,
+                inc_witness: move best_witness,
+            };
+        }
+        return ScratchBoxDecision {
+            mode: 2,
+            has_bounds: false,
+            iv: move ziv0,
+            err_msg: move res_err_msg,
+            inc_failed: false,
+            inc_err: string::new(var sr),
+            inc_improved: inc_improved,
+            inc_bound: move cur_bound,
+            inc_witness: move best_witness,
+        };
+    }
+
+    if is_abs_max {
+        if num::suggest_opt_abs_candidate_point_cached(var sr, ctx, var cache, goal_idx, box_ivs, true) |cand_pos| {
+            let wp = eval_witness_in_scratch(var sr, ctx, var cache, goal_idx, vars, has_req, want_max, cand_pos, cur_has_inc, cur_bound);
+            if wp.failed {
+                return ScratchBoxDecision {
+                    mode: 0,
+                    has_bounds: false,
+                    iv: move ziv0,
+                    err_msg: string::new(var sr),
+                    inc_failed: true,
+                    inc_err: string::from_bytes(var sr, wp.err_msg.as_bytes()),
+                    inc_improved: false,
+                    inc_bound: move cur_bound,
+                    inc_witness: move best_witness,
+                };
+            }
+            if wp.improved {
+                cur_has_inc = true;
+                inc_improved = true;
+                cur_bound = bigint::rat_clone(var sr, wp.new_bound);
+                best_witness = move cand_pos;
+            }
+        }
+        if num::suggest_opt_abs_candidate_point_cached(var sr, ctx, var cache, goal_idx, box_ivs, false) |cand_neg| {
+            let wn = eval_witness_in_scratch(var sr, ctx, var cache, goal_idx, vars, has_req, want_max, cand_neg, cur_has_inc, cur_bound);
+            if wn.failed {
+                return ScratchBoxDecision {
+                    mode: 0,
+                    has_bounds: false,
+                    iv: move ziv0,
+                    err_msg: string::new(var sr),
+                    inc_failed: true,
+                    inc_err: string::from_bytes(var sr, wn.err_msg.as_bytes()),
+                    inc_improved: false,
+                    inc_bound: move cur_bound,
+                    inc_witness: move best_witness,
+                };
+            }
+            if wn.improved {
+                cur_has_inc = true;
+                inc_improved = true;
+                cur_bound = bigint::rat_clone(var sr, wn.new_bound);
+                best_witness = move cand_neg;
+            }
+        }
+    } else if num::suggest_opt_candidate_point_cached(var sr, ctx, var cache, goal_idx, box_ivs, want_max) |cand_pt| {
+        let wc = eval_witness_in_scratch(var sr, ctx, var cache, goal_idx, vars, has_req, want_max, cand_pt, cur_has_inc, cur_bound);
+        if wc.failed {
+            return ScratchBoxDecision {
+                mode: 0,
+                has_bounds: false,
+                iv: move ziv0,
+                err_msg: string::new(var sr),
+                inc_failed: true,
+                inc_err: string::from_bytes(var sr, wc.err_msg.as_bytes()),
+                inc_improved: false,
+                inc_bound: move cur_bound,
+                inc_witness: move best_witness,
+            };
+        }
+        if wc.improved {
+            cur_has_inc = true;
+            inc_improved = true;
+            cur_bound = bigint::rat_clone(var sr, wc.new_bound);
+            best_witness = move cand_pt;
+        }
+    }
+
+    if cur_has_inc {
+        if !want_max and bigint::rat_cmp(var sr, res_iv.lo, cur_bound) > 0 {
+            return ScratchBoxDecision {
+                mode: 1,
+                has_bounds: false,
+                iv: move ziv0,
+                err_msg: string::new(var sr),
+                inc_failed: false,
+                inc_err: string::new(var sr),
+                inc_improved: inc_improved,
+                inc_bound: move cur_bound,
+                inc_witness: move best_witness,
+            };
+        }
+        if want_max and bigint::rat_cmp(var sr, res_iv.hi, cur_bound) < 0 {
+            return ScratchBoxDecision {
+                mode: 1,
+                has_bounds: false,
+                iv: move ziv0,
+                err_msg: string::new(var sr),
+                inc_failed: false,
+                inc_err: string::new(var sr),
+                inc_improved: inc_improved,
+                inc_bound: move cur_bound,
+                inc_witness: move best_witness,
+            };
+        }
+    }
+
+    return ScratchBoxDecision {
+        mode: 2,
+        has_bounds: true,
+        iv: move res_iv,
+        err_msg: string::new(var sr),
+        inc_failed: false,
+        inc_err: string::new(var sr),
+        inc_improved: inc_improved,
+        inc_bound: move cur_bound,
+        inc_witness: move best_witness,
+    };
+}
+
+fn eval_and_enqueue_box(
+    var r: mem::Region,
+    ctx: num::OptEvalCtx,
+    var cache: num::OptCache,
+    goal_idx: i64,
+    vars: array::Array<num::OptVarDecl>,
+    has_req: bool,
+    want_max: bool,
+    is_abs_max: bool,
     box_ivs: array::Array<num::Interval>,
     depth: i64,
     var inc: IncumbentState,
     var boxes: array::Array<ActiveBox>,
     var pq: array::Array<i64>,
 ) -> bool {
-    let mid_pt = make_midpoint_box(var r, box_ivs);
-    sample_witness_point(var r, var ctx, goal_idx, vars, has_req, want_max, mid_pt, var inc);
-    if inc.domain_failed {
+    var mode: i64 = 1;
+    var keep_has_bounds = false;
+    let z_r = bigint::rat_zero(var r);
+    var keep_iv = num::iv_point(var r, z_r);
+    var keep_err = string::new(var r);
+
+    region eval_r(mem::page_backing()) {
+        let dec = eval_box_in_iter(var eval_r, ctx, var cache, goal_idx, vars, has_req, want_max, is_abs_max, box_ivs, inc.has_incumbent, inc.bound);
+        mode = dec.mode;
+        if dec.inc_failed {
+            inc.domain_failed = true;
+            inc.domain_err = string::from_bytes(var r, dec.inc_err.as_bytes());
+        } else {
+            if dec.inc_improved {
+                inc.has_incumbent = true;
+                inc.bound = bigint::rat_clone(var r, dec.inc_bound);
+                inc.witness_pt = clone_box(var r, dec.inc_witness);
+            }
+            if dec.mode == 2 {
+                keep_has_bounds = dec.has_bounds;
+                keep_iv = num::iv_clone(var r, dec.iv);
+                keep_err = string::from_bytes(var r, dec.err_msg.as_bytes());
+            }
+        }
+    }
+
+    if mode == 0 or inc.domain_failed {
         return false;
     }
-
-    var req_val = num::Kleene::True;
-    if has_req {
-        let req_r = num::eval_opt_requires(var r, var ctx, goal_idx, box_ivs);
-        if req_r.val == num::Kleene::False {
-            return true;
-        }
-        if req_r.val == num::Kleene::DomainError and req_r.definite_err {
-            inc.domain_failed = true;
-            var msg = string::from_bytes(var r, "domain fault in requires (");
-            msg.append_bytes(var r, req_r.error_msg.as_bytes());
-            msg.append_bytes(var r, ") on ");
-            let bb = num::format_opt_box(var r, vars, box_ivs);
-            msg.append_bytes(var r, bb.as_bytes());
-            inc.domain_err = move msg;
-            return false;
-        }
-        if req_r.val == num::Kleene::DomainError {
-            let idx = boxes.len();
-            let cb = clone_box(var r, box_ivs);
-            let z = bigint::rat_zero(var r);
-            let ziv = num::iv_point(var r, z);
-            let em = string::from_bytes(var r, req_r.error_msg.as_bytes());
-            boxes.push(var r, ActiveBox {
-                box_ivs: move cb,
-                depth: depth,
-                has_bounds: false,
-                iv: move ziv,
-                err_msg: move em,
-            });
-            pq_push(var r, var pq, boxes, idx, want_max);
-            return true;
-        }
-        req_val = req_r.val;
-    }
-
-    let res = num::eval_opt_box(var r, var ctx, goal_idx, box_ivs);
-    if !res.ok {
-        if res.definite_err and (!has_req or req_val == num::Kleene::True) {
-            inc.domain_failed = true;
-            var msg = string::from_bytes(var r, "domain violation (");
-            msg.append_bytes(var r, res.error_msg.as_bytes());
-            msg.append_bytes(var r, ") on ");
-            let bb = num::format_opt_box(var r, vars, box_ivs);
-            msg.append_bytes(var r, bb.as_bytes());
-            inc.domain_err = move msg;
-            return false;
-        }
+    if mode == 2 {
         let idx = boxes.len();
         let cb = clone_box(var r, box_ivs);
-        let z = bigint::rat_zero(var r);
-        let ziv = num::iv_point(var r, z);
-        let em = string::from_bytes(var r, res.error_msg.as_bytes());
         boxes.push(var r, ActiveBox {
             box_ivs: move cb,
             depth: depth,
-            has_bounds: false,
-            iv: move ziv,
-            err_msg: move em,
+            has_bounds: keep_has_bounds,
+            iv: move keep_iv,
+            err_msg: move keep_err,
         });
         pq_push(var r, var pq, boxes, idx, want_max);
-        return true;
     }
-
-    if num::suggest_opt_candidate_point(var r, var ctx, goal_idx, box_ivs, want_max) |cand_pt| {
-        sample_witness_point(var r, var ctx, goal_idx, vars, has_req, want_max, cand_pt, var inc);
-        if inc.domain_failed {
-            return false;
-        }
-    }
-
-    if inc.has_incumbent {
-        if !want_max and bigint::rat_cmp(var r, res.iv.lo, inc.bound) > 0 {
-            return true;
-        }
-        if want_max and bigint::rat_cmp(var r, res.iv.hi, inc.bound) < 0 {
-            return true;
-        }
-    }
-
-    let idx = boxes.len();
-    let cb = clone_box(var r, box_ivs);
-    let civ = num::iv_clone(var r, res.iv);
-    let empty_err = string::new(var r);
-    boxes.push(var r, ActiveBox {
-        box_ivs: move cb,
-        depth: depth,
-        has_bounds: true,
-        iv: move civ,
-        err_msg: move empty_err,
-    });
-    pq_push(var r, var pq, boxes, idx, want_max);
     return true;
 }
 
-fn solve_direction(
-    var r: mem::Region,
-    var ctx: num::OptEvalCtx,
+fn solve_direction_inner(
+    var keep_r: mem::Region,
+    ctx: num::OptEvalCtx,
     goal_idx: i64,
     want_max: bool,
 ) -> DirectionSolveOut {
-    var vars = array::new<num::OptVarDecl>(var r);
+    var cache = num::new_opt_cache();
+    var vars = array::new<num::OptVarDecl>(var keep_r);
     var has_req = false;
-    var tol = bigint::rat_zero(var r);
+    var tol = bigint::rat_zero(var keep_r);
     var max_boxes: i64 = 4096;
     var max_depth: i64 = 36;
+    let is_abs_max = want_max and num::opt_goal_is_abs(ctx, goal_idx);
     if ctx.goals.at(goal_idx) |g| {
         has_req = g.has_req;
-        tol = bigint::rat_clone(var r, g.tol);
+        tol = bigint::rat_clone(var keep_r, g.tol);
         max_boxes = g.max_boxes;
         max_depth = g.max_depth;
         var vi: i64 = 0;
         while g.vars.at(vi) |vd| {
-            let nm = string::from_bytes(var r, vd.name.as_bytes());
-            let dom = num::iv_clone(var r, vd.domain);
-            vars.push(var r, num::OptVarDecl { name: move nm, domain: move dom });
+            let nm = string::from_bytes(var keep_r, vd.name.as_bytes());
+            let dom = num::iv_clone(var keep_r, vd.domain);
+            vars.push(var keep_r, num::OptVarDecl { name: move nm, domain: move dom });
             vi = vi + 1;
         }
     }
 
     let nvars = vars.len();
-    var root_box = array::with_capacity<num::Interval>(var r, nvars);
-    var root_widths = array::with_capacity<bigint::BigRat>(var r, nvars);
+    var root_box = array::with_capacity<num::Interval>(var keep_r, nvars);
+    var root_widths = array::with_capacity<bigint::BigRat>(var keep_r, nvars);
     var vi: i64 = 0;
     while vars.at(vi) |vd| {
-        let cp = num::iv_clone(var r, vd.domain);
-        let w = bigint::rat_sub(var r, vd.domain.hi, vd.domain.lo);
-        root_box.push(var r, move cp);
-        root_widths.push(var r, move w);
+        let cp = num::iv_clone(var keep_r, vd.domain);
+        let w = bigint::rat_sub(var keep_r, vd.domain.hi, vd.domain.lo);
+        root_box.push(var keep_r, move cp);
+        root_widths.push(var keep_r, move w);
         vi = vi + 1;
     }
 
     var inc = IncumbentState {
         has_incumbent: false,
-        bound: bigint::rat_zero(var r),
-        witness_pt: array::new<num::Interval>(var r),
+        bound: bigint::rat_zero(var keep_r),
+        witness_pt: array::new<num::Interval>(var keep_r),
         domain_failed: false,
-        domain_err: string::new(var r),
+        domain_err: string::new(var keep_r),
     };
 
     if nvars > 0 and nvars <= 4 {
         let total_corners = cast<i64>(cast<u64>(1) << cast<u64>(nvars));
         var mask: i64 = 0;
         while mask < total_corners and !inc.domain_failed {
-            var corner_pt = array::with_capacity<num::Interval>(var r, nvars);
-            var bit: i64 = 0;
-            while bit < nvars {
-                let take_hi = ((cast<u64>(mask) >> cast<u64>(bit)) & 1) != 0;
-                if root_box.at(bit) |riv| {
-                    let pt = if take_hi { num::iv_point(var r, riv.hi) } else { num::iv_point(var r, riv.lo) };
-                    corner_pt.push(var r, move pt);
+            region iter_r(mem::page_backing()) {
+                var corner_pt = array::with_capacity<num::Interval>(var iter_r, nvars);
+                var bit: i64 = 0;
+                while bit < nvars {
+                    let take_hi = ((cast<u64>(mask) >> cast<u64>(bit)) & 1) != 0;
+                    if root_box.at(bit) |riv| {
+                        let pt = if take_hi { num::iv_point(var iter_r, riv.hi) } else { num::iv_point(var iter_r, riv.lo) };
+                        corner_pt.push(var iter_r, move pt);
+                    }
+                    bit = bit + 1;
                 }
-                bit = bit + 1;
+                let cout = eval_witness_in_scratch(var iter_r, ctx, var cache, goal_idx, vars, has_req, want_max, corner_pt, inc.has_incumbent, inc.bound);
+                if cout.failed {
+                    inc.domain_failed = true;
+                    inc.domain_err = string::from_bytes(var keep_r, cout.err_msg.as_bytes());
+                } else if cout.improved {
+                    inc.has_incumbent = true;
+                    inc.bound = bigint::rat_clone(var keep_r, cout.new_bound);
+                    inc.witness_pt = clone_box(var keep_r, corner_pt);
+                }
             }
-            sample_witness_point(var r, var ctx, goal_idx, vars, has_req, want_max, corner_pt, var inc);
             mask = mask + 1;
         }
         if inc.domain_failed {
-            return fail_direction(var r, 1, move inc.domain_err);
+            return fail_direction(var keep_r, 1, move inc.domain_err);
         }
     }
 
-    var boxes = array::new<ActiveBox>(var r);
-    var pq = array::new<i64>(var r);
+    var boxes = array::new<ActiveBox>(var keep_r);
+    var pq = array::new<i64>(var keep_r);
     var boxes_explored: i64 = 1;
-    if !eval_and_enqueue_box(var r, var ctx, goal_idx, vars, has_req, want_max, root_box, 0, var inc, var boxes, var pq) {
-        return fail_direction(var r, boxes_explored, move inc.domain_err);
+    if !eval_and_enqueue_box(var keep_r, ctx, var cache, goal_idx, vars, has_req, want_max, is_abs_max, root_box, 0, var inc, var boxes, var pq) {
+        return fail_direction(var keep_r, boxes_explored, move inc.domain_err);
     }
 
     var root_has_bounds = false;
-    var root_extreme = bigint::rat_zero(var r);
+    var root_extreme = bigint::rat_zero(var keep_r);
     if boxes.at(0) |b0| {
         if b0.has_bounds {
             root_has_bounds = true;
             root_extreme = if !want_max {
-                bigint::rat_clone(var r, b0.iv.lo)
+                bigint::rat_clone(var keep_r, b0.iv.lo)
             } else {
-                bigint::rat_clone(var r, b0.iv.hi)
+                bigint::rat_clone(var keep_r, b0.iv.hi)
             };
         }
     }
 
-    let zero = bigint::rat_zero(var r);
-    let inner_tol = bigint::rat_midpoint(var r, zero, tol);
+    let zero = bigint::rat_zero(var keep_r);
+    let inner_tol = bigint::rat_midpoint(var keep_r, zero, tol);
     var has_locked_bound = false;
-    var locked_bound = bigint::rat_zero(var r);
+    var locked_bound = bigint::rat_zero(var keep_r);
+    var loop_hard_err = false;
+    var loop_err_msg = string::new(var keep_r);
 
-    while !inc.domain_failed and pq.len() > 0 and boxes_explored < max_boxes {
-        let top_idx = pq.get_or_panic(0);
-        var should_pop_prune = false;
-        var converged = false;
-        if boxes.at(top_idx) |tb| {
-            if tb.has_bounds and inc.has_incumbent {
-                if !want_max and bigint::rat_cmp(var r, tb.iv.lo, inc.bound) > 0 {
-                    should_pop_prune = true;
-                } else if want_max and bigint::rat_cmp(var r, tb.iv.hi, inc.bound) < 0 {
-                    should_pop_prune = true;
-                } else {
-                    let cur_gap = if !want_max {
-                        bigint::rat_sub(var r, inc.bound, tb.iv.lo)
+    while !inc.domain_failed and !loop_hard_err and pq.len() > 0 and boxes_explored < max_boxes {
+        var iter_action: i64 = 0;
+        var next_depth: i64 = 0;
+        var left_dec_mode: i64 = 1;
+        var left_has_bounds = false;
+        let zl0 = bigint::rat_zero(var keep_r);
+        var left_iv = num::iv_point(var keep_r, zl0);
+        var left_err = string::new(var keep_r);
+        var left_box_keep = array::new<num::Interval>(var keep_r);
+
+        var right_dec_mode: i64 = 1;
+        var right_has_bounds = false;
+        let zr0 = bigint::rat_zero(var keep_r);
+        var right_iv = num::iv_point(var keep_r, zr0);
+        var right_err = string::new(var keep_r);
+        var right_box_keep = array::new<num::Interval>(var keep_r);
+
+        region iter_r(mem::page_backing()) {
+            let top_idx = pq.get_or_panic(0);
+            var should_pop_prune = false;
+            var converged = false;
+            if boxes.at(top_idx) |tb| {
+                if tb.has_bounds and inc.has_incumbent {
+                    if !want_max and bigint::rat_cmp(var iter_r, tb.iv.lo, inc.bound) > 0 {
+                        should_pop_prune = true;
+                    } else if want_max and bigint::rat_cmp(var iter_r, tb.iv.hi, inc.bound) < 0 {
+                        should_pop_prune = true;
                     } else {
-                        bigint::rat_sub(var r, tb.iv.hi, inc.bound)
+                        let cur_gap = if !want_max {
+                            bigint::rat_sub(var iter_r, inc.bound, tb.iv.lo)
+                        } else {
+                            bigint::rat_sub(var iter_r, tb.iv.hi, inc.bound)
+                        };
+                        if bigint::rat_cmp(var iter_r, cur_gap, inner_tol) <= 0 {
+                            converged = true;
+                        }
+                    }
+                }
+            }
+            if should_pop_prune {
+                iter_action = 1;
+            } else if converged {
+                iter_action = 2;
+            } else {
+                iter_action = 3;
+            }
+        }
+
+        if iter_action == 1 {
+            let _ = pq_pop(var pq, boxes, want_max);
+            continue;
+        }
+        if iter_action == 2 {
+            break;
+        }
+
+        let pop_idx = pq_pop(var pq, boxes, want_max);
+        var did_split = false;
+
+        region iter_r(mem::page_backing()) {
+            var pop_box = array::new<num::Interval>(var iter_r);
+            var pop_depth: i64 = 0;
+            var pop_has_bounds = false;
+            var pop_iv = num::iv_point(var iter_r, zero);
+            var pop_err = string::new(var iter_r);
+            if boxes.at(pop_idx) |pb| {
+                pop_box = clone_box(var iter_r, pb.box_ivs);
+                pop_depth = pb.depth;
+                pop_has_bounds = pb.has_bounds;
+                pop_iv = num::iv_clone(var iter_r, pb.iv);
+                pop_err = string::from_bytes(var iter_r, pb.err_msg.as_bytes());
+            }
+
+            let split_v = pick_split_axis(var iter_r, root_widths, pop_box);
+            if split_v < 0 or pop_depth >= max_depth {
+                if !pop_has_bounds {
+                    var dmsg = string::from_bytes(var iter_r, "unresolved potential domain error (");
+                    dmsg.append_bytes(var iter_r, pop_err.as_bytes());
+                    dmsg.append_bytes(var iter_r, ") on ");
+                    let bb = num::format_opt_box(var iter_r, vars, pop_box);
+                    dmsg.append_bytes(var iter_r, bb.as_bytes());
+                    loop_hard_err = true;
+                    loop_err_msg = string::from_bytes(var keep_r, dmsg.as_bytes());
+                } else {
+                    let cand_b = if !want_max {
+                        bigint::rat_clone(var iter_r, pop_iv.lo)
+                    } else {
+                        bigint::rat_clone(var iter_r, pop_iv.hi)
                     };
-                    if bigint::rat_cmp(var r, cur_gap, inner_tol) <= 0 {
-                        converged = true;
+                    if !has_locked_bound {
+                        has_locked_bound = true;
+                        locked_bound = bigint::rat_clone(var keep_r, cand_b);
+                    } else if !want_max {
+                        let nb = bigint::rat_min(var iter_r, locked_bound, cand_b);
+                        locked_bound = bigint::rat_clone(var keep_r, nb);
+                    } else {
+                        let nb = bigint::rat_max(var iter_r, locked_bound, cand_b);
+                        locked_bound = bigint::rat_clone(var keep_r, nb);
+                    }
+                }
+            } else {
+                did_split = true;
+                next_depth = pop_depth + 1;
+                let sp = split_opt_box(var iter_r, pop_box, split_v);
+                boxes_explored = boxes_explored + 1;
+                let ldec = eval_box_in_iter(var iter_r, ctx, var cache, goal_idx, vars, has_req, want_max, is_abs_max, sp.left_box, inc.has_incumbent, inc.bound);
+                left_dec_mode = ldec.mode;
+                if ldec.inc_failed {
+                    inc.domain_failed = true;
+                    inc.domain_err = string::from_bytes(var keep_r, ldec.inc_err.as_bytes());
+                } else {
+                    if ldec.inc_improved {
+                        inc.has_incumbent = true;
+                        inc.bound = bigint::rat_clone(var keep_r, ldec.inc_bound);
+                        inc.witness_pt = clone_box(var keep_r, ldec.inc_witness);
+                    }
+                    if ldec.mode == 2 {
+                        left_has_bounds = ldec.has_bounds;
+                        left_iv = num::iv_clone(var keep_r, ldec.iv);
+                        left_err = string::from_bytes(var keep_r, ldec.err_msg.as_bytes());
+                        left_box_keep = clone_box(var keep_r, sp.left_box);
+                    }
+                }
+
+                if !inc.domain_failed and left_dec_mode != 0 {
+                    if boxes_explored < max_boxes {
+                        boxes_explored = boxes_explored + 1;
+                    }
+                    let rdec = eval_box_in_iter(var iter_r, ctx, var cache, goal_idx, vars, has_req, want_max, is_abs_max, sp.right_box, inc.has_incumbent, inc.bound);
+                    right_dec_mode = rdec.mode;
+                    if rdec.inc_failed {
+                        inc.domain_failed = true;
+                        inc.domain_err = string::from_bytes(var keep_r, rdec.inc_err.as_bytes());
+                    } else {
+                        if rdec.inc_improved {
+                            inc.has_incumbent = true;
+                            inc.bound = bigint::rat_clone(var keep_r, rdec.inc_bound);
+                            inc.witness_pt = clone_box(var keep_r, rdec.inc_witness);
+                        }
+                        if rdec.mode == 2 {
+                            right_has_bounds = rdec.has_bounds;
+                            right_iv = num::iv_clone(var keep_r, rdec.iv);
+                            right_err = string::from_bytes(var keep_r, rdec.err_msg.as_bytes());
+                            right_box_keep = clone_box(var keep_r, sp.right_box);
+                        }
                     }
                 }
             }
         }
-        if should_pop_prune {
-            let _ = pq_pop(var r, var pq, boxes, want_max);
-            continue;
-        }
-        if converged {
-            break;
-        }
 
-        let pop_idx = pq_pop(var r, var pq, boxes, want_max);
-        var pop_box = array::new<num::Interval>(var r);
-        var pop_depth: i64 = 0;
-        var pop_has_bounds = false;
-        var pop_iv = num::iv_point(var r, zero);
-        var pop_err = string::new(var r);
-        if boxes.at(pop_idx) |pb| {
-            pop_box = clone_box(var r, pb.box_ivs);
-            pop_depth = pb.depth;
-            pop_has_bounds = pb.has_bounds;
-            pop_iv = num::iv_clone(var r, pb.iv);
-            pop_err = string::from_bytes(var r, pb.err_msg.as_bytes());
-        }
-
-        let split_v = pick_split_axis(var r, root_widths, pop_box);
-        if split_v < 0 or pop_depth >= max_depth {
-            if !pop_has_bounds {
-                var dmsg = string::from_bytes(var r, "unresolved potential domain error (");
-                dmsg.append_bytes(var r, pop_err.as_bytes());
-                dmsg.append_bytes(var r, ") on ");
-                let bb = num::format_opt_box(var r, vars, pop_box);
-                dmsg.append_bytes(var r, bb.as_bytes());
-                return fail_direction(var r, boxes_explored, move dmsg);
+        if did_split and !inc.domain_failed and !loop_hard_err {
+            if left_dec_mode == 2 {
+                let lidx = boxes.len();
+                boxes.push(var keep_r, ActiveBox {
+                    box_ivs: move left_box_keep,
+                    depth: next_depth,
+                    has_bounds: left_has_bounds,
+                    iv: move left_iv,
+                    err_msg: move left_err,
+                });
+                pq_push(var keep_r, var pq, boxes, lidx, want_max);
             }
-            let cand_b = if !want_max {
-                bigint::rat_clone(var r, pop_iv.lo)
-            } else {
-                bigint::rat_clone(var r, pop_iv.hi)
-            };
-            if !has_locked_bound {
-                has_locked_bound = true;
-                locked_bound = move cand_b;
-            } else if !want_max {
-                locked_bound = bigint::rat_min(var r, locked_bound, cand_b);
-            } else {
-                locked_bound = bigint::rat_max(var r, locked_bound, cand_b);
+            if right_dec_mode == 2 {
+                let ridx = boxes.len();
+                boxes.push(var keep_r, ActiveBox {
+                    box_ivs: move right_box_keep,
+                    depth: next_depth,
+                    has_bounds: right_has_bounds,
+                    iv: move right_iv,
+                    err_msg: move right_err,
+                });
+                pq_push(var keep_r, var pq, boxes, ridx, want_max);
             }
-            continue;
-        }
-
-        let sp = split_opt_box(var r, pop_box, split_v);
-        boxes_explored = boxes_explored + 1;
-        if !eval_and_enqueue_box(var r, var ctx, goal_idx, vars, has_req, want_max, sp.left_box, pop_depth + 1, var inc, var boxes, var pq) {
-            return fail_direction(var r, boxes_explored, move inc.domain_err);
-        }
-        if boxes_explored < max_boxes {
-            boxes_explored = boxes_explored + 1;
-        }
-        if !eval_and_enqueue_box(var r, var ctx, goal_idx, vars, has_req, want_max, sp.right_box, pop_depth + 1, var inc, var boxes, var pq) {
-            return fail_direction(var r, boxes_explored, move inc.domain_err);
         }
     }
 
+    if loop_hard_err {
+        return fail_direction(var keep_r, boxes_explored, move loop_err_msg);
+    }
     if inc.domain_failed {
-        return fail_direction(var r, boxes_explored, move inc.domain_err);
+        return fail_direction(var keep_r, boxes_explored, move inc.domain_err);
     }
 
     var qi: i64 = 0;
     while pq.get(qi) |bidx| {
         if boxes.at(bidx) |ab| {
             if !ab.has_bounds {
-                var umsg = string::from_bytes(var r, "unresolved potential domain error (");
-                umsg.append_bytes(var r, ab.err_msg.as_bytes());
-                umsg.append_bytes(var r, ") on ");
-                let bb = num::format_opt_box(var r, vars, ab.box_ivs);
-                umsg.append_bytes(var r, bb.as_bytes());
-                return fail_direction(var r, boxes_explored, move umsg);
+                var umsg = string::from_bytes(var keep_r, "unresolved potential domain error (");
+                umsg.append_bytes(var keep_r, ab.err_msg.as_bytes());
+                umsg.append_bytes(var keep_r, ") on ");
+                let bb = num::format_opt_box(var keep_r, vars, ab.box_ivs);
+                umsg.append_bytes(var keep_r, bb.as_bytes());
+                return fail_direction(var keep_r, boxes_explored, move umsg);
             }
         }
         qi = qi + 1;
     }
 
     if !inc.has_incumbent {
-        let fmsg = string::from_bytes(var r, "no feasible witness point found in domain");
-        return fail_direction(var r, boxes_explored, move fmsg);
+        let fmsg = string::from_bytes(var keep_r, "no feasible witness point found in domain");
+        return fail_direction(var keep_r, boxes_explored, move fmsg);
     }
 
-    var raw_extreme = bigint::rat_clone(var r, inc.bound);
+    var raw_extreme = bigint::rat_clone(var keep_r, inc.bound);
     if has_locked_bound {
         raw_extreme = if !want_max {
-            bigint::rat_min(var r, raw_extreme, locked_bound)
+            bigint::rat_min(var keep_r, raw_extreme, locked_bound)
         } else {
-            bigint::rat_max(var r, raw_extreme, locked_bound)
+            bigint::rat_max(var keep_r, raw_extreme, locked_bound)
         };
     }
     qi = 0;
     while pq.get(qi) |bidx| {
         if boxes.at(bidx) |ab| {
-            if !want_max {
-                raw_extreme = bigint::rat_min(var r, raw_extreme, ab.iv.lo);
-            } else {
-                raw_extreme = bigint::rat_max(var r, raw_extreme, ab.iv.hi);
+            region cmp_r(mem::page_backing()) {
+                if !want_max {
+                    if bigint::rat_cmp(var cmp_r, ab.iv.lo, raw_extreme) < 0 {
+                        raw_extreme = bigint::rat_clone(var keep_r, ab.iv.lo);
+                    }
+                } else {
+                    if bigint::rat_cmp(var cmp_r, ab.iv.hi, raw_extreme) > 0 {
+                        raw_extreme = bigint::rat_clone(var keep_r, ab.iv.hi);
+                    }
+                }
             }
         }
         qi = qi + 1;
     }
 
-    let ws = num::format_opt_witness(var r, vars, inc.witness_pt);
-    let empty_err = string::new(var r);
+    let ws = num::format_opt_witness(var keep_r, vars, inc.witness_pt);
+    let empty_err = string::new(var keep_r);
     if !want_max {
-        let l_cert = snap_lower_bound_clean(var r, raw_extreme, inc.bound, root_has_bounds, root_extreme, tol);
-        let lo_cp = bigint::rat_clone(var r, l_cert);
-        let hi_cap = bigint::rat_add(var r, l_cert, tol);
+        let l_cert = snap_lower_bound_clean(var keep_r, raw_extreme, inc.bound, root_has_bounds, root_extreme, tol);
+        let lo_cp = bigint::rat_clone(var keep_r, l_cert);
+        let hi_cap = bigint::rat_add(var keep_r, l_cert, tol);
         let hi_cp = if is_compact_rat(inc.bound) {
-            bigint::rat_clone(var r, inc.bound)
-        } else if bigint::rat_cmp(var r, inc.bound, hi_cap) <= 0 {
-            find_clean_decimal_in_range(var r, inc.bound, hi_cap, false)
+            bigint::rat_clone(var keep_r, inc.bound)
+        } else if bigint::rat_cmp(var keep_r, inc.bound, hi_cap) <= 0 {
+            find_clean_decimal_in_range(var keep_r, inc.bound, hi_cap, false)
         } else {
-            bigint::rat_clone(var r, inc.bound)
+            bigint::rat_clone(var keep_r, inc.bound)
         };
         return DirectionSolveOut {
             ok: true,
@@ -847,16 +1233,16 @@ fn solve_direction(
         };
     }
 
-    let u_cert = snap_upper_bound_clean(var r, inc.bound, raw_extreme, root_has_bounds, root_extreme, tol);
-    let lo_floor = bigint::rat_sub(var r, u_cert, tol);
+    let u_cert = snap_upper_bound_clean(var keep_r, inc.bound, raw_extreme, root_has_bounds, root_extreme, tol);
+    let lo_floor = bigint::rat_sub(var keep_r, u_cert, tol);
     let lo_cp = if is_compact_rat(inc.bound) {
-        bigint::rat_clone(var r, inc.bound)
-    } else if bigint::rat_cmp(var r, lo_floor, inc.bound) <= 0 {
-        find_clean_decimal_in_range(var r, lo_floor, inc.bound, true)
+        bigint::rat_clone(var keep_r, inc.bound)
+    } else if bigint::rat_cmp(var keep_r, lo_floor, inc.bound) <= 0 {
+        find_clean_decimal_in_range(var keep_r, lo_floor, inc.bound, true)
     } else {
-        bigint::rat_clone(var r, inc.bound)
+        bigint::rat_clone(var keep_r, inc.bound)
     };
-    let hi_cp = bigint::rat_clone(var r, u_cert);
+    let hi_cp = bigint::rat_clone(var keep_r, u_cert);
     return DirectionSolveOut {
         ok: true,
         cert_bound: move u_cert,
@@ -866,6 +1252,21 @@ fn solve_direction(
         boxes_explored: boxes_explored,
         err_msg: move empty_err,
     };
+}
+
+fn solve_direction(
+    var r: mem::Region,
+    ctx: num::OptEvalCtx,
+    goal_idx: i64,
+    want_max: bool,
+) -> DirectionSolveOut {
+    let emp_s = string::new(var r);
+    var out = fail_direction(var r, 0, move emp_s);
+    region solve_r(mem::page_backing()) {
+        let inner = solve_direction_inner(var solve_r, ctx, goal_idx, want_max);
+        out = clone_direction_out(var r, inner);
+    }
+    return move out;
 }
 
 struct Phase1GoalPlan {
@@ -954,8 +1355,43 @@ fn append_synthesized_theorem(
     out.append_bytes(var r, ")\n}\n\n");
 }
 
-/// Discovers tight global bounds via best-first interval branch-and-bound, synthesizes a `numeric` proof module, verifies it via the trusted kernel, and exports a `koto-num-cert-v1` JSON certificate.
-pub fn run_discover_source(io: Io, var r: mem::Region, src: []u8, jobs: i64) -> DiscoverReport {
+fn clone_discover_report(var r: mem::Region, rep: DiscoverReport) -> DiscoverReport {
+    var out_res = array::with_capacity<DiscoverResult>(var r, rep.results.len());
+    var i: i64 = 0;
+    while rep.results.at(i) |dr| {
+        let nm = string::from_bytes(var r, dr.name.as_bytes());
+        let kd = string::from_bytes(var r, dr.kind.as_bytes());
+        let blo = string::from_bytes(var r, dr.best_lo.as_bytes());
+        let bhi = string::from_bytes(var r, dr.best_hi.as_bytes());
+        let wp = string::from_bytes(var r, dr.witness_point.as_bytes());
+        let em = string::from_bytes(var r, dr.error_msg.as_bytes());
+        out_res.push(var r, DiscoverResult {
+            name: move nm,
+            kind: move kd,
+            ok: dr.ok,
+            kernel_ok: dr.kernel_ok,
+            best_lo: move blo,
+            best_hi: move bhi,
+            witness_point: move wp,
+            boxes_explored: dr.boxes_explored,
+            cert_boxes: dr.cert_boxes,
+            error_msg: move em,
+        });
+        i = i + 1;
+    }
+    let gen_s = string::from_bytes(var r, rep.generated_numeric_src.as_bytes());
+    let cert_s = string::from_bytes(var r, rep.cert_json.as_bytes());
+    let err_s = string::from_bytes(var r, rep.error_msg.as_bytes());
+    return DiscoverReport {
+        ok: rep.ok,
+        results: move out_res,
+        generated_numeric_src: move gen_s,
+        cert_json: move cert_s,
+        error_msg: move err_s,
+    };
+}
+
+fn run_discover_source_inner(io: Io, var r: mem::Region, src: []u8, jobs: i64) -> DiscoverReport {
     var parsed = num::parse_discover_spec(var r, src);
     if !parsed.ok {
         let empty_res = array::new<DiscoverResult>(var r);
@@ -987,7 +1423,7 @@ pub fn run_discover_source(io: Io, var r: mem::Region, src: []u8, jobs: i64) -> 
 
         match g_kind {
             Minimize => {
-                let s = solve_direction(var r, var parsed.ctx, gi, false);
+                let s = solve_direction(var r, parsed.ctx, gi, false);
                 let s_ok = s.ok;
                 let s_boxes = s.boxes_explored;
                 let s_wit = move s.witness_str;
@@ -1040,7 +1476,7 @@ pub fn run_discover_source(io: Io, var r: mem::Region, src: []u8, jobs: i64) -> 
                 }
             },
             Maximize => {
-                let s = solve_direction(var r, var parsed.ctx, gi, true);
+                let s = solve_direction(var r, parsed.ctx, gi, true);
                 let s_ok = s.ok;
                 let s_boxes = s.boxes_explored;
                 let s_wit = move s.witness_str;
@@ -1093,7 +1529,7 @@ pub fn run_discover_source(io: Io, var r: mem::Region, src: []u8, jobs: i64) -> 
                 }
             },
             Bounds => {
-                let s_min = solve_direction(var r, var parsed.ctx, gi, false);
+                let s_min = solve_direction(var r, parsed.ctx, gi, false);
                 let min_ok = s_min.ok;
                 let min_boxes = s_min.boxes_explored;
                 let min_wit = move s_min.witness_str;
@@ -1125,7 +1561,7 @@ pub fn run_discover_source(io: Io, var r: mem::Region, src: []u8, jobs: i64) -> 
                         err_msg: move min_err,
                     });
                 } else {
-                    let s_max = solve_direction(var r, var parsed.ctx, gi, true);
+                    let s_max = solve_direction(var r, parsed.ctx, gi, true);
                     let max_ok = s_max.ok;
                     let max_wit = move s_max.witness_str;
                     let max_err = move s_max.err_msg;
@@ -1294,4 +1730,20 @@ pub fn run_discover_source(io: Io, var r: mem::Region, src: []u8, jobs: i64) -> 
         cert_json: move cert_json,
         error_msg: move first_err,
     };
+}
+
+/// Discovers tight global bounds via best-first interval branch-and-bound, synthesizes a `numeric` proof module, verifies it via the trusted kernel, and exports a `koto-num-cert-v1` JSON certificate.
+pub fn run_discover_source(io: Io, var r: mem::Region, src: []u8, jobs: i64) -> DiscoverReport {
+    var out = DiscoverReport {
+        ok: false,
+        results: array::new<DiscoverResult>(var r),
+        generated_numeric_src: string::new(var r),
+        cert_json: string::new(var r),
+        error_msg: string::new(var r),
+    };
+    region work_r(mem::page_backing()) {
+        let inner = run_discover_source_inner(io, var work_r, src, jobs);
+        out = clone_discover_report(var r, inner);
+    }
+    return move out;
 }

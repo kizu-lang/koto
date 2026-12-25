@@ -71,6 +71,32 @@ fn clone_locals(var r: mem::Region, src: array::Array<ast::VarDecl>) -> array::A
     return move out;
 }
 
+fn is_reserved_ident(name: []u8) -> bool {
+    return mem::equal_bytes(name, "let")
+        or mem::equal_bytes(name, "forall")
+        or mem::equal_bytes(name, "exists")
+        or mem::equal_bytes(name, "ite")
+        or mem::equal_bytes(name, "match")
+        or mem::equal_bytes(name, "arm")
+        or mem::equal_bytes(name, "ctor")
+        or mem::equal_bytes(name, "pat")
+        or mem::equal_bytes(name, "index")
+        or mem::equal_bytes(name, "prime_index")
+        or mem::equal_bytes(name, "sum")
+        or mem::equal_bytes(name, "sum_prime")
+        or mem::equal_bytes(name, "map_empty")
+        or mem::equal_bytes(name, "map_get")
+        or mem::equal_bytes(name, "map_set")
+        or mem::equal_bytes(name, "set_empty")
+        or mem::equal_bytes(name, "set_has")
+        or mem::equal_bytes(name, "set_add")
+        or mem::equal_bytes(name, "set_remove")
+        or mem::equal_bytes(name, "set_size")
+        or mem::equal_bytes(name, "and")
+        or mem::equal_bytes(name, "or")
+        or mem::equal_bytes(name, "not");
+}
+
 fn check_params_valid(
     var r: mem::Region,
     params: array::Array<ast::VarDecl>,
@@ -79,6 +105,9 @@ fn check_params_valid(
 ) -> void {
     var i: i64 = 0;
     while params.at(i) |p| {
+        if is_reserved_ident(p.name.as_bytes()) {
+            add_err(var r, var errs, "reserved identifier cannot be used as parameter: ", p.name.as_bytes());
+        }
         if p.array_len > 0 {
             add_err(var r, var errs, "array parameter not supported: ", p.name.as_bytes());
         }
@@ -168,6 +197,9 @@ fn check_unique_decls(var r: mem::Region, spec: ast::Spec, var errs: array::Arra
 
     i = 0;
     while spec.consts.at(i) |cd| {
+        if is_reserved_ident(cd.name.as_bytes()) {
+            add_err(var r, var errs, "reserved identifier cannot be used as const: ", cd.name.as_bytes());
+        }
         var j: i64 = 0;
         while j < i {
             if spec.consts.at(j) |pc| {
@@ -182,6 +214,9 @@ fn check_unique_decls(var r: mem::Region, spec: ast::Spec, var errs: array::Arra
 
     i = 0;
     while spec.vars.at(i) |vd| {
+        if is_reserved_ident(vd.name.as_bytes()) {
+            add_err(var r, var errs, "reserved identifier cannot be used as var: ", vd.name.as_bytes());
+        }
         if ast::find_const(spec, vd.name.as_bytes()) >= 0 {
             add_err(var r, var errs, "var collides with const name: ", vd.name.as_bytes());
         }
@@ -199,6 +234,9 @@ fn check_unique_decls(var r: mem::Region, spec: ast::Spec, var errs: array::Arra
 
     i = 0;
     while spec.defs.at(i) |dd| {
+        if is_reserved_ident(dd.name.as_bytes()) {
+            add_err(var r, var errs, "reserved identifier cannot be used as def: ", dd.name.as_bytes());
+        }
         var j: i64 = 0;
         while j < i {
             if spec.defs.at(j) |pd| {
@@ -550,6 +588,39 @@ fn check_expr(
                 }
                 return ok_type(ast::ValType::SetInt, -1);
             },
+            SetRemove => {
+                let st = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let kt = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if st.valid and st.ty != ast::ValType::SetInt {
+                    add_err(var r, var errs, "set_remove first argument must be set", "");
+                }
+                if kt.valid and kt.ty != ast::ValType::Int {
+                    add_err(var r, var errs, "set_remove element must be int", "");
+                }
+                return ok_type(ast::ValType::SetInt, -1);
+            },
+            SetSize => {
+                let st = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                if st.valid and st.ty != ast::ValType::SetInt {
+                    add_err(var r, var errs, "set_size argument must be set", "");
+                }
+                return ok_type(ast::ValType::Int, -1);
+            },
+            LetExpr => {
+                if is_reserved_ident(node.name.as_bytes()) {
+                    add_err(var r, var errs, "reserved identifier cannot be used as let binding: ", node.name.as_bytes());
+                }
+                let tv = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                var sub = clone_locals(var r, locals);
+                let ld = ast::VarDecl {
+                    name: string::from_bytes(var r, node.name.as_bytes()),
+                    ty: tv.ty,
+                    enum_idx: tv.type_idx,
+                    array_len: 0,
+                };
+                sub.push(var r, move ld);
+                return check_expr(var r, spec, node.b, sub, allow_prime, allow_vars, var errs);
+            },
             Call => {
                 let di = ast::find_def(spec, node.name.as_bytes());
                 if di < 0 {
@@ -716,6 +787,9 @@ fn check_expr(
                 return tt;
             },
             Forall => {
+                if is_reserved_ident(node.name.as_bytes()) {
+                    add_err(var r, var errs, "reserved identifier cannot be used as quantifier variable: ", node.name.as_bytes());
+                }
                 var sub = clone_locals(var r, locals);
                 let qd = ast::VarDecl { name: string::from_bytes(var r, node.name.as_bytes()), ty: ast::ValType::Int, enum_idx: -1, array_len: 0 };
                 sub.push(var r, move qd);
@@ -726,6 +800,9 @@ fn check_expr(
                 return ok_type(ast::ValType::Bool, -1);
             },
             Exists => {
+                if is_reserved_ident(node.name.as_bytes()) {
+                    add_err(var r, var errs, "reserved identifier cannot be used as quantifier variable: ", node.name.as_bytes());
+                }
                 var sub = clone_locals(var r, locals);
                 let qd = ast::VarDecl { name: string::from_bytes(var r, node.name.as_bytes()), ty: ast::ValType::Int, enum_idx: -1, array_len: 0 };
                 sub.push(var r, move qd);
@@ -758,6 +835,9 @@ fn check_expr(
                                         var bi: i64 = 0;
                                         while bi < arm.bind_len {
                                             if spec.name_lists.at(arm.bind_start + bi) |bn| {
+                                                if is_reserved_ident(bn.as_bytes()) {
+                                                    add_err(var r, var errs, "reserved identifier cannot be used in constructor pattern: ", bn.as_bytes());
+                                                }
                                                 var bj: i64 = 0;
                                                 while bj < bi {
                                                     if spec.name_lists.at(arm.bind_start + bj) |pb| {
@@ -928,6 +1008,14 @@ fn check_calls_decreasing(
                 let next_subs = clone_names_without_one(var r, subterms, nd.name.as_bytes());
                 let next_target = if mem::len(target_var) > 0 and mem::equal_bytes(nd.name.as_bytes(), target_var) { "" } else { target_var };
                 return check_calls_decreasing(var r, spec, nd.c, fn_name, dec_idx, next_target, next_subs);
+            },
+            LetExpr => {
+                if !check_calls_decreasing(var r, spec, nd.a, fn_name, dec_idx, target_var, subterms) {
+                    return false;
+                }
+                let next_subs = clone_names_without_one(var r, subterms, nd.name.as_bytes());
+                let next_target = if mem::len(target_var) > 0 and mem::equal_bytes(nd.name.as_bytes(), target_var) { "" } else { target_var };
+                return check_calls_decreasing(var r, spec, nd.b, fn_name, dec_idx, next_target, next_subs);
             },
             Match => {
                 if !check_calls_decreasing(var r, spec, nd.a, fn_name, dec_idx, target_var, subterms) {
@@ -1210,6 +1298,9 @@ fn check_stmt(
                 }
             },
             LetBind => {
+                if is_reserved_ident(st.target_var.as_bytes()) {
+                    add_err(var r, var errs, "reserved identifier cannot be used as let binding: ", st.target_var.as_bytes());
+                }
                 let t = check_expr(var r, spec, st.expr_id, locals, false, true, var errs);
                 let ld = ast::VarDecl {
                     name: string::from_bytes(var r, st.target_var.as_bytes()),
@@ -1403,19 +1494,57 @@ pub fn check_spec(var r: mem::Region, var spec: ast::Spec) -> CheckResult {
 
     i = 0;
     while spec.mutants.at(i) |mt| {
-        var found_act = false;
-        var ai: i64 = 0;
-        while spec.actions.at(ai) |act| {
-            if mem::equal_bytes(act.name.as_bytes(), mt.override_action.name.as_bytes()) {
-                found_act = true;
+        var coi: i64 = 0;
+        while mt.override_consts.at(coi) |co| {
+            let cidx = ast::find_const(spec, co.name.as_bytes());
+            if cidx < 0 {
+                add_err(var r, var errs, "mutant overrides unknown const: ", co.name.as_bytes());
+            } else {
+                var coj: i64 = 0;
+                while coj < coi {
+                    if mt.override_consts.at(coj) |pco| {
+                        if mem::equal_bytes(pco.name.as_bytes(), co.name.as_bytes()) {
+                            add_err(var r, var errs, "duplicate const override in mutant: ", co.name.as_bytes());
+                        }
+                    }
+                    coj = coj + 1;
+                }
+                let ct = check_expr(var r, spec, co.expr_id, empty_locals, false, false, var errs);
+                if spec.consts.at(cidx) |cd| {
+                    if !same_type(ct, ok_type(cd.ty, cd.enum_idx)) {
+                        add_err(var r, var errs, "mutant const override type mismatch: ", co.name.as_bytes());
+                    }
+                }
             }
-            ai = ai + 1;
+            coi = coi + 1;
         }
-        if !found_act {
-            add_err(var r, var errs, "mutant overrides unknown action: ", mt.override_action.name.as_bytes());
+        var oai: i64 = 0;
+        while mt.override_actions.at(oai) |oa| {
+            var found_act = false;
+            var ai: i64 = 0;
+            while spec.actions.at(ai) |act| {
+                if mem::equal_bytes(act.name.as_bytes(), oa.name.as_bytes()) {
+                    found_act = true;
+                }
+                ai = ai + 1;
+            }
+            if !found_act {
+                add_err(var r, var errs, "mutant overrides unknown action: ", oa.name.as_bytes());
+            }
+            var oaj: i64 = 0;
+            while oaj < oai {
+                if mt.override_actions.at(oaj) |poa| {
+                    if mem::equal_bytes(poa.name.as_bytes(), oa.name.as_bytes()) {
+                        add_err(var r, var errs, "duplicate action override in mutant: ", oa.name.as_bytes());
+                    }
+                }
+                oaj = oaj + 1;
+            }
+            check_params_valid(var r, oa.params, oa.name.as_bytes(), var errs);
+            var locals = clone_locals(var r, oa.params);
+            check_stmt_list(var r, spec, oa.stmt_ids, var locals, var errs);
+            oai = oai + 1;
         }
-        var locals = clone_locals(var r, mt.override_action.params);
-        check_stmt_list(var r, spec, mt.override_action.stmt_ids, var locals, var errs);
         if ast::find_invariant(spec, mt.expect_fail.as_bytes()) < 0 and ast::find_liveness(spec, mt.expect_fail.as_bytes()) < 0 {
             add_err(var r, var errs, "mutant expect_fail references unknown property: ", mt.expect_fail.as_bytes());
         }
