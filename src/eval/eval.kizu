@@ -18,36 +18,53 @@ pub struct MapEntry {
     pub val: i64,
 }
 
-/// Interned finite integer map with a default value and sorted non-default entries.
+pub struct RecordVal {
+    pub record_idx: i64,
+    pub fields: array::Array<i64>,
+}
+
+pub struct TupleVal {
+    pub elems: array::Array<i64>,
+}
+
+pub struct ListVal {
+    pub elems: array::Array<i64>,
+}
+
 pub struct MapVal {
+    pub partial: bool,
     pub default_val: i64,
     pub entries: array::Array<MapEntry>,
 }
 
-/// Interned finite integer set with sorted distinct elements.
 pub struct SetVal {
     pub elems: array::Array<i64>,
 }
 
-/// Runtime category of an interned composite value in ValHeap.
 pub enum HeapKind {
     Data,
     MapInt,
     SetInt,
+    Str,
+    Record,
+    Tuple,
+    List,
 }
 
-/// Canonical hash-consed runtime value heap for ADTs, integer maps, and integer sets.
 pub struct ValHeap {
     pub kinds: array::Array<HeapKind>,
     pub sub_idx: array::Array<i64>,
     pub datas: array::Array<DataVal>,
     pub maps: array::Array<MapVal>,
     pub sets: array::Array<SetVal>,
+    pub strs: array::Array<string::String>,
+    pub records: array::Array<RecordVal>,
+    pub tuples: array::Array<TupleVal>,
+    pub lists: array::Array<ListVal>,
     pub keys: array::Array<string::String>,
     pub index: map::Map<[]u8, i64>,
 }
 
-/// Creates an empty hash-consed runtime value heap in region r.
 pub fn new_val_heap(var r: mem::Region) -> ValHeap {
     return ValHeap {
         kinds: array::new<HeapKind>(var r),
@@ -55,6 +72,10 @@ pub fn new_val_heap(var r: mem::Region) -> ValHeap {
         datas: array::new<DataVal>(var r),
         maps: array::new<MapVal>(var r),
         sets: array::new<SetVal>(var r),
+        strs: array::new<string::String>(var r),
+        records: array::new<RecordVal>(var r),
+        tuples: array::new<TupleVal>(var r),
+        lists: array::new<ListVal>(var r),
         keys: array::new<string::String>(var r),
         index: map::new<[]u8, i64>(var r),
     };
@@ -231,15 +252,18 @@ fn copy_map_entries(var r: mem::Region, entries: array::Array<MapEntry>) -> arra
     return move out;
 }
 
-fn heap_intern_map(
+fn heap_intern_map_ex(
     var heap_r: mem::Region,
     var sr: mem::Region,
     var heap: ValHeap in heap_r,
+    partial: bool,
     default_val: i64,
     entries: array::Array<MapEntry>,
 ) -> i64 {
-    var key_str = string::from_bytes(var sr, "M");
-    fmt::append_i64(var sr, var key_str, default_val);
+    var key_str = string::from_bytes(var sr, if partial { "P" } else { "M" });
+    if !partial {
+        fmt::append_i64(var sr, var key_str, default_val);
+    }
     key_str.append_byte(var sr, 123);
     var i: i64 = 0;
     while entries.get(i) |ent| {
@@ -262,10 +286,129 @@ fn heap_intern_map(
     heap.kinds.push(var heap_r, HeapKind::MapInt);
     heap.sub_idx.push(var heap_r, msub);
     let mv = MapVal {
+        partial: partial,
         default_val: default_val,
         entries: copy_map_entries(var heap_r, entries),
     };
     heap.maps.push(var heap_r, move mv);
+    return id;
+}
+
+fn heap_intern_str(
+    var heap_r: mem::Region,
+    var sr: mem::Region,
+    var heap: ValHeap in heap_r,
+    bytes: []u8,
+) -> i64 {
+    var key_str = string::from_bytes(var sr, "T");
+    key_str.append_bytes(var sr, bytes);
+    if heap.index.get(key_str.as_bytes()) |existing| {
+        return existing;
+    }
+    let id = heap.kinds.len();
+    let ssub = heap.strs.len();
+    let _ = heap.index.put(var heap_r, key_str.as_bytes(), id);
+    heap.kinds.push(var heap_r, HeapKind::Str);
+    heap.sub_idx.push(var heap_r, ssub);
+    let sv = string::from_bytes(var heap_r, bytes);
+    heap.strs.push(var heap_r, move sv);
+    return id;
+}
+
+fn heap_intern_record(
+    var heap_r: mem::Region,
+    var sr: mem::Region,
+    var heap: ValHeap in heap_r,
+    record_idx: i64,
+    fields: array::Array<i64>,
+) -> i64 {
+    var key_str = string::from_bytes(var sr, "R");
+    fmt::append_i64(var sr, var key_str, record_idx);
+    key_str.append_byte(var sr, 40);
+    var i: i64 = 0;
+    while fields.get(i) |fv| {
+        if i > 0 {
+            key_str.append_byte(var sr, 44);
+        }
+        fmt::append_i64(var sr, var key_str, fv);
+        i = i + 1;
+    }
+    key_str.append_byte(var sr, 41);
+    if heap.index.get(key_str.as_bytes()) |existing| {
+        return existing;
+    }
+    let id = heap.kinds.len();
+    let rsub = heap.records.len();
+    let _ = heap.index.put(var heap_r, key_str.as_bytes(), id);
+    heap.kinds.push(var heap_r, HeapKind::Record);
+    heap.sub_idx.push(var heap_r, rsub);
+    let rv = RecordVal {
+        record_idx: record_idx,
+        fields: copy_vals(var heap_r, fields),
+    };
+    heap.records.push(var heap_r, move rv);
+    return id;
+}
+
+fn heap_intern_tuple(
+    var heap_r: mem::Region,
+    var sr: mem::Region,
+    var heap: ValHeap in heap_r,
+    elems: array::Array<i64>,
+) -> i64 {
+    var key_str = string::from_bytes(var sr, "U(");
+    var i: i64 = 0;
+    while elems.get(i) |ev| {
+        if i > 0 {
+            key_str.append_byte(var sr, 44);
+        }
+        fmt::append_i64(var sr, var key_str, ev);
+        i = i + 1;
+    }
+    key_str.append_byte(var sr, 41);
+    if heap.index.get(key_str.as_bytes()) |existing| {
+        return existing;
+    }
+    let id = heap.kinds.len();
+    let tsub = heap.tuples.len();
+    let _ = heap.index.put(var heap_r, key_str.as_bytes(), id);
+    heap.kinds.push(var heap_r, HeapKind::Tuple);
+    heap.sub_idx.push(var heap_r, tsub);
+    let tv = TupleVal {
+        elems: copy_vals(var heap_r, elems),
+    };
+    heap.tuples.push(var heap_r, move tv);
+    return id;
+}
+
+fn heap_intern_list(
+    var heap_r: mem::Region,
+    var sr: mem::Region,
+    var heap: ValHeap in heap_r,
+    elems: array::Array<i64>,
+) -> i64 {
+    var key_str = string::from_bytes(var sr, "L[");
+    var i: i64 = 0;
+    while elems.get(i) |ev| {
+        if i > 0 {
+            key_str.append_byte(var sr, 44);
+        }
+        fmt::append_i64(var sr, var key_str, ev);
+        i = i + 1;
+    }
+    key_str.append_byte(var sr, 93);
+    if heap.index.get(key_str.as_bytes()) |existing| {
+        return existing;
+    }
+    let id = heap.kinds.len();
+    let lsub = heap.lists.len();
+    let _ = heap.index.put(var heap_r, key_str.as_bytes(), id);
+    heap.kinds.push(var heap_r, HeapKind::List);
+    heap.sub_idx.push(var heap_r, lsub);
+    let lv = ListVal {
+        elems: copy_vals(var heap_r, elems),
+    };
+    heap.lists.push(var heap_r, move lv);
     return id;
 }
 
@@ -301,7 +444,7 @@ fn heap_intern_set(
     return id;
 }
 
-fn clone_val_heap_readonly(var dst_r: mem::Region, src: ValHeap) -> ValHeap {
+pub fn clone_val_heap_readonly(var dst_r: mem::Region, src: ValHeap) -> ValHeap {
     var kinds = array::with_capacity<HeapKind>(var dst_r, src.kinds.len());
     var i: i64 = 0;
     while src.kinds.get(i) |k| {
@@ -329,6 +472,7 @@ fn clone_val_heap_readonly(var dst_r: mem::Region, src: ValHeap) -> ValHeap {
     i = 0;
     while src.maps.at(i) |mv| {
         let cp = MapVal {
+            partial: mv.partial,
             default_val: mv.default_val,
             entries: copy_map_entries(var dst_r, mv.entries),
         };
@@ -344,12 +488,51 @@ fn clone_val_heap_readonly(var dst_r: mem::Region, src: ValHeap) -> ValHeap {
         sets.push(var dst_r, move cp);
         i = i + 1;
     }
+    var strs = array::with_capacity<string::String>(var dst_r, src.strs.len());
+    i = 0;
+    while src.strs.at(i) |st| {
+        let cp = string::from_bytes(var dst_r, st.as_bytes());
+        strs.push(var dst_r, move cp);
+        i = i + 1;
+    }
+    var records = array::with_capacity<RecordVal>(var dst_r, src.records.len());
+    i = 0;
+    while src.records.at(i) |rv| {
+        let cp = RecordVal {
+            record_idx: rv.record_idx,
+            fields: copy_vals(var dst_r, rv.fields),
+        };
+        records.push(var dst_r, move cp);
+        i = i + 1;
+    }
+    var tuples = array::with_capacity<TupleVal>(var dst_r, src.tuples.len());
+    i = 0;
+    while src.tuples.at(i) |tv| {
+        let cp = TupleVal {
+            elems: copy_vals(var dst_r, tv.elems),
+        };
+        tuples.push(var dst_r, move cp);
+        i = i + 1;
+    }
+    var lists = array::with_capacity<ListVal>(var dst_r, src.lists.len());
+    i = 0;
+    while src.lists.at(i) |lv| {
+        let cp = ListVal {
+            elems: copy_vals(var dst_r, lv.elems),
+        };
+        lists.push(var dst_r, move cp);
+        i = i + 1;
+    }
     return ValHeap {
         kinds: move kinds,
         sub_idx: move sub_idx,
         datas: move datas,
         maps: move maps,
         sets: move sets,
+        strs: move strs,
+        records: move records,
+        tuples: move tuples,
+        lists: move lists,
         keys: array::new<string::String>(var dst_r),
         index: map::new<[]u8, i64>(var dst_r),
     };
@@ -357,7 +540,66 @@ fn clone_val_heap_readonly(var dst_r: mem::Region, src: ValHeap) -> ValHeap {
 
 fn heap_map_empty(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, default_val: i64) -> i64 {
     let empty_entries = array::new<MapEntry>(var sr);
-    return heap_intern_map(var heap_r, var sr, var heap, default_val, empty_entries);
+    return heap_intern_map_ex(var heap_r, var sr, var heap, false, default_val, empty_entries);
+}
+
+fn heap_map_partial_empty(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r) -> i64 {
+    let empty_entries = array::new<MapEntry>(var sr);
+    return heap_intern_map_ex(var heap_r, var sr, var heap, true, 0, empty_entries);
+}
+
+fn heap_map_has(heap: ValHeap, mid: i64, key: i64) -> bool {
+    if mid < 0 or mid >= heap.kinds.len() {
+        return false;
+    }
+    var hk = HeapKind::Data;
+    if heap.kinds.get(mid) |k| { hk = k; }
+    if hk != HeapKind::MapInt {
+        return false;
+    }
+    var msub: i64 = -1;
+    if heap.sub_idx.get(mid) |si| { msub = si; }
+    if heap.maps.at(msub) |mv| {
+        if !mv.partial {
+            return true;
+        }
+        var lo: i64 = 0;
+        var hi = mv.entries.len() - 1;
+        while lo <= hi {
+            let mid_idx = lo + (hi - lo) / 2;
+            var ent = MapEntry { key: 0, val: 0 };
+            if mv.entries.get(mid_idx) |e| { ent = e; }
+            if ent.key == key {
+                return true;
+            }
+            if ent.key < key {
+                lo = mid_idx + 1;
+            } else {
+                hi = mid_idx - 1;
+            }
+        }
+    }
+    return false;
+}
+
+fn heap_map_keys(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, mid: i64) -> i64 {
+    var keys = array::new<i64>(var sr);
+    if mid >= 0 and mid < heap.kinds.len() {
+        var hk = HeapKind::Data;
+        if heap.kinds.get(mid) |k| { hk = k; }
+        if hk == HeapKind::MapInt {
+            var msub: i64 = -1;
+            if heap.sub_idx.get(mid) |si| { msub = si; }
+            if heap.maps.at(msub) |mv| {
+                var i: i64 = 0;
+                while mv.entries.get(i) |e| {
+                    keys.push(var sr, e.key);
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    return heap_intern_set(var heap_r, var sr, var heap, keys);
 }
 
 fn heap_map_get(heap: ValHeap, mid: i64, key: i64) -> i64 {
@@ -393,6 +635,7 @@ fn heap_map_get(heap: ValHeap, mid: i64, key: i64) -> i64 {
 }
 
 fn heap_map_set(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, mid: i64, key: i64, val: i64) -> i64 {
+    var partial = false;
     var def_val: i64 = 0;
     var new_entries = array::new<MapEntry>(var sr);
     var inserted = false;
@@ -403,19 +646,20 @@ fn heap_map_set(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap 
             var msub: i64 = -1;
             if heap.sub_idx.get(mid) |si| { msub = si; }
             if heap.maps.at(msub) |mv| {
+                partial = mv.partial;
                 def_val = mv.default_val;
                 var i: i64 = 0;
                 while mv.entries.get(i) |e| {
                     if e.key < key {
                         new_entries.push(var sr, e);
                     } else if e.key == key {
-                        if val != def_val {
+                        if partial or val != def_val {
                             new_entries.push(var sr, MapEntry { key: key, val: val });
                         }
                         inserted = true;
                     } else {
                         if !inserted {
-                            if val != def_val {
+                            if partial or val != def_val {
                                 new_entries.push(var sr, MapEntry { key: key, val: val });
                             }
                             inserted = true;
@@ -427,10 +671,451 @@ fn heap_map_set(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap 
             }
         }
     }
-    if !inserted and val != def_val {
+    if !inserted and (partial or val != def_val) {
         new_entries.push(var sr, MapEntry { key: key, val: val });
     }
-    return heap_intern_map(var heap_r, var sr, var heap, def_val, new_entries);
+    return heap_intern_map_ex(var heap_r, var sr, var heap, partial, def_val, new_entries);
+}
+
+fn heap_list_empty(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r) -> i64 {
+    let empty = array::new<i64>(var sr);
+    return heap_intern_list(var heap_r, var sr, var heap, empty);
+}
+
+fn heap_list_len(heap: ValHeap, lid: i64) -> i64 {
+    if lid >= 0 and lid < heap.kinds.len() {
+        var hk = HeapKind::Data;
+        if heap.kinds.get(lid) |k| { hk = k; }
+        if hk == HeapKind::List {
+            var lsub: i64 = -1;
+            if heap.sub_idx.get(lid) |si| { lsub = si; }
+            if heap.lists.at(lsub) |lv| {
+                return lv.elems.len();
+            }
+        }
+    }
+    return 0;
+}
+
+fn heap_list_get(heap: ValHeap, lid: i64, idx: i64) -> i64 {
+    if lid >= 0 and lid < heap.kinds.len() {
+        var hk = HeapKind::Data;
+        if heap.kinds.get(lid) |k| { hk = k; }
+        if hk == HeapKind::List {
+            var lsub: i64 = -1;
+            if heap.sub_idx.get(lid) |si| { lsub = si; }
+            if heap.lists.at(lsub) |lv| {
+                if idx >= 0 and idx < lv.elems.len() {
+                    if lv.elems.get(idx) |v| { return v; }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+fn heap_list_append(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, lid: i64, elem: i64) -> i64 {
+    var elems = array::new<i64>(var sr);
+    if lid >= 0 and lid < heap.kinds.len() {
+        var hk = HeapKind::Data;
+        if heap.kinds.get(lid) |k| { hk = k; }
+        if hk == HeapKind::List {
+            var lsub: i64 = -1;
+            if heap.sub_idx.get(lid) |si| { lsub = si; }
+            if heap.lists.at(lsub) |lv| {
+                var i: i64 = 0;
+                while lv.elems.get(i) |v| {
+                    elems.push(var sr, v);
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    elems.push(var sr, elem);
+    return heap_intern_list(var heap_r, var sr, var heap, elems);
+}
+
+fn heap_list_concat(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, la: i64, lb: i64) -> i64 {
+    var elems = array::new<i64>(var sr);
+    if la >= 0 and la < heap.kinds.len() {
+        var hk = HeapKind::Data;
+        if heap.kinds.get(la) |k| { hk = k; }
+        if hk == HeapKind::List {
+            var lsub: i64 = -1;
+            if heap.sub_idx.get(la) |si| { lsub = si; }
+            if heap.lists.at(lsub) |lv| {
+                var i: i64 = 0;
+                while lv.elems.get(i) |v| {
+                    elems.push(var sr, v);
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    if lb >= 0 and lb < heap.kinds.len() {
+        var hk = HeapKind::Data;
+        if heap.kinds.get(lb) |k| { hk = k; }
+        if hk == HeapKind::List {
+            var lsub: i64 = -1;
+            if heap.sub_idx.get(lb) |si| { lsub = si; }
+            if heap.lists.at(lsub) |lv| {
+                var i: i64 = 0;
+                while lv.elems.get(i) |v| {
+                    elems.push(var sr, v);
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    return heap_intern_list(var heap_r, var sr, var heap, elems);
+}
+
+fn heap_list_slice(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, lid: i64, lo_in: i64, hi_in: i64) -> i64 {
+    var elems = array::new<i64>(var sr);
+    if lid >= 0 and lid < heap.kinds.len() {
+        var hk = HeapKind::Data;
+        if heap.kinds.get(lid) |k| { hk = k; }
+        if hk == HeapKind::List {
+            var lsub: i64 = -1;
+            if heap.sub_idx.get(lid) |si| { lsub = si; }
+            if heap.lists.at(lsub) |lv| {
+                let n = lv.elems.len();
+                let lo = if lo_in < 0 { 0 } else if lo_in > n { n } else { lo_in };
+                let hi = if hi_in < lo { lo } else if hi_in > n { n } else { hi_in };
+                var i = lo;
+                while i < hi {
+                    if lv.elems.get(i) |v| {
+                        elems.push(var sr, v);
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    return heap_intern_list(var heap_r, var sr, var heap, elems);
+}
+
+fn heap_list_set(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, lid: i64, idx: i64, val: i64) -> i64 {
+    var elems = array::new<i64>(var sr);
+    if lid >= 0 and lid < heap.kinds.len() {
+        var hk = HeapKind::Data;
+        if heap.kinds.get(lid) |k| { hk = k; }
+        if hk == HeapKind::List {
+            var lsub: i64 = -1;
+            if heap.sub_idx.get(lid) |si| { lsub = si; }
+            if heap.lists.at(lsub) |lv| {
+                var i: i64 = 0;
+                while lv.elems.get(i) |v| {
+                    elems.push(var sr, if i == idx { val } else { v });
+                    i = i + 1;
+                }
+            }
+        }
+    }
+    return heap_intern_list(var heap_r, var sr, var heap, elems);
+}
+
+fn heap_list_range(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, lo: i64, hi: i64) -> i64 {
+    var elems = array::new<i64>(var sr);
+    var v = lo;
+    var limit: i64 = 0;
+    while v < hi and limit < 4096 {
+        elems.push(var sr, v);
+        v = v + 1;
+        limit = limit + 1;
+    }
+    return heap_intern_list(var heap_r, var sr, var heap, elems);
+}
+
+fn heap_set_range(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, lo: i64, hi: i64) -> i64 {
+    var elems = array::new<i64>(var sr);
+    var v = lo;
+    var limit: i64 = 0;
+    while v <= hi and limit < 4096 {
+        elems.push(var sr, v);
+        v = v + 1;
+        limit = limit + 1;
+    }
+    return heap_intern_set(var heap_r, var sr, var heap, elems);
+}
+
+fn heap_set_from_unsorted(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, raw: array::Array<i64>) -> i64 {
+    var sid = heap_set_empty(var heap_r, var sr, var heap);
+    var i: i64 = 0;
+    while raw.get(i) |v| {
+        sid = heap_set_add(var heap_r, var sr, var heap, sid, v);
+        i = i + 1;
+    }
+    return sid;
+}
+
+fn heap_set_union(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, sa: i64, sb: i64) -> i64 {
+    if sa == sb {
+        return sa;
+    }
+    var out = array::new<i64>(var sr);
+    var sub_a: i64 = -1;
+    var sub_b: i64 = -1;
+    if sa >= 0 and sa < heap.kinds.len() {
+        if heap.kinds.get(sa) |k| {
+            if k == HeapKind::SetInt {
+                if heap.sub_idx.get(sa) |si| { sub_a = si; }
+            }
+        }
+    }
+    if sb >= 0 and sb < heap.kinds.len() {
+        if heap.kinds.get(sb) |k| {
+            if k == HeapKind::SetInt {
+                if heap.sub_idx.get(sb) |si| { sub_b = si; }
+            }
+        }
+    }
+    if sub_a < 0 { return sb; }
+    if sub_b < 0 { return sa; }
+    if heap.sets.at(sub_a) |a| {
+        if heap.sets.at(sub_b) |b| {
+            let la = a.elems.len();
+            let lb = b.elems.len();
+            if la == 0 { return sb; }
+            if lb == 0 { return sa; }
+            var ia: i64 = 0;
+            var ib: i64 = 0;
+            while ia < la and ib < lb {
+                var va: i64 = 0;
+                var vb: i64 = 0;
+                if a.elems.get(ia) |v| { va = v; }
+                if b.elems.get(ib) |v| { vb = v; }
+                if va < vb {
+                    out.push(var sr, va);
+                    ia = ia + 1;
+                } else if vb < va {
+                    out.push(var sr, vb);
+                    ib = ib + 1;
+                } else {
+                    out.push(var sr, va);
+                    ia = ia + 1;
+                    ib = ib + 1;
+                }
+            }
+            while ia < la {
+                if a.elems.get(ia) |v| { out.push(var sr, v); }
+                ia = ia + 1;
+            }
+            while ib < lb {
+                if b.elems.get(ib) |v| { out.push(var sr, v); }
+                ib = ib + 1;
+            }
+        }
+    }
+    return heap_intern_set(var heap_r, var sr, var heap, out);
+}
+
+fn heap_set_diff(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, sa: i64, sb: i64) -> i64 {
+    if sa == sb {
+        return heap_set_empty(var heap_r, var sr, var heap);
+    }
+    var out = array::new<i64>(var sr);
+    var sub_a: i64 = -1;
+    var sub_b: i64 = -1;
+    if sa >= 0 and sa < heap.kinds.len() {
+        if heap.kinds.get(sa) |k| {
+            if k == HeapKind::SetInt {
+                if heap.sub_idx.get(sa) |si| { sub_a = si; }
+            }
+        }
+    }
+    if sb >= 0 and sb < heap.kinds.len() {
+        if heap.kinds.get(sb) |k| {
+            if k == HeapKind::SetInt {
+                if heap.sub_idx.get(sb) |si| { sub_b = si; }
+            }
+        }
+    }
+    if sub_a < 0 { return heap_set_empty(var heap_r, var sr, var heap); }
+    if sub_b < 0 { return sa; }
+    if heap.sets.at(sub_a) |a| {
+        if heap.sets.at(sub_b) |b| {
+            let la = a.elems.len();
+            let lb = b.elems.len();
+            if la == 0 or lb == 0 { return sa; }
+            var ia: i64 = 0;
+            var ib: i64 = 0;
+            while ia < la {
+                var va: i64 = 0;
+                if a.elems.get(ia) |v| { va = v; }
+                while ib < lb {
+                    var vb: i64 = 0;
+                    if b.elems.get(ib) |v| { vb = v; }
+                    if vb < va {
+                        ib = ib + 1;
+                    } else {
+                        break;
+                    }
+                }
+                var hit = false;
+                if ib < lb {
+                    if b.elems.get(ib) |vb2| {
+                        if vb2 == va { hit = true; }
+                    }
+                }
+                if !hit {
+                    out.push(var sr, va);
+                }
+                ia = ia + 1;
+            }
+        }
+    }
+    return heap_intern_set(var heap_r, var sr, var heap, out);
+}
+
+fn heap_set_inter(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, sa: i64, sb: i64) -> i64 {
+    if sa == sb {
+        return sa;
+    }
+    var out = array::new<i64>(var sr);
+    var sub_a: i64 = -1;
+    var sub_b: i64 = -1;
+    if sa >= 0 and sa < heap.kinds.len() {
+        if heap.kinds.get(sa) |k| {
+            if k == HeapKind::SetInt {
+                if heap.sub_idx.get(sa) |si| { sub_a = si; }
+            }
+        }
+    }
+    if sb >= 0 and sb < heap.kinds.len() {
+        if heap.kinds.get(sb) |k| {
+            if k == HeapKind::SetInt {
+                if heap.sub_idx.get(sb) |si| { sub_b = si; }
+            }
+        }
+    }
+    if sub_a < 0 or sub_b < 0 { return heap_set_empty(var heap_r, var sr, var heap); }
+    if heap.sets.at(sub_a) |a| {
+        if heap.sets.at(sub_b) |b| {
+            let la = a.elems.len();
+            let lb = b.elems.len();
+            var ia: i64 = 0;
+            var ib: i64 = 0;
+            while ia < la and ib < lb {
+                var va: i64 = 0;
+                var vb: i64 = 0;
+                if a.elems.get(ia) |v| { va = v; }
+                if b.elems.get(ib) |v| { vb = v; }
+                if va < vb {
+                    ia = ia + 1;
+                } else if vb < va {
+                    ib = ib + 1;
+                } else {
+                    out.push(var sr, va);
+                    ia = ia + 1;
+                    ib = ib + 1;
+                }
+            }
+        }
+    }
+    return heap_intern_set(var heap_r, var sr, var heap, out);
+}
+
+fn heap_set_powerset(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, sid: i64, var eval_err: bool) -> i64 {
+    var base = array::new<i64>(var sr);
+    if sid >= 0 and sid < heap.kinds.len() {
+        if heap.kinds.get(sid) |k| {
+            if k == HeapKind::SetInt {
+                if heap.sub_idx.get(sid) |si| {
+                    if heap.sets.at(si) |sv| {
+                        var i: i64 = 0;
+                        while sv.elems.get(i) |ev| {
+                            base.push(var sr, ev);
+                            i = i + 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let n = base.len();
+    if n > 14 {
+        eval_err = true;
+        return heap_set_empty(var heap_r, var sr, var heap);
+    }
+    var count: i64 = 1;
+    var k: i64 = 0;
+    while k < n {
+        count = count * 2;
+        k = k + 1;
+    }
+    var sub_ids = array::with_capacity<i64>(var sr, count);
+    var mask: i64 = 0;
+    while mask < count {
+        var sub_elems = array::new<i64>(var sr);
+        var b: i64 = 0;
+        var bit: i64 = 1;
+        while b < n {
+            if (mask / bit) % 2 == 1 {
+                if base.get(b) |ev| { sub_elems.push(var sr, ev); }
+            }
+            bit = bit * 2;
+            b = b + 1;
+        }
+        let sub_id = heap_intern_set(var heap_r, var sr, var heap, sub_elems);
+        sub_ids.push(var sr, sub_id);
+        mask = mask + 1;
+    }
+    return heap_set_from_unsorted(var heap_r, var sr, var heap, sub_ids);
+}
+
+fn heap_set_tuples_rec(
+    var heap_r: mem::Region,
+    var sr: mem::Region,
+    var heap: ValHeap in heap_r,
+    sets: array::Array<array::Array<i64>>,
+    idx: i64,
+    var cur: array::Array<i64> in sr,
+    var out_ids: array::Array<i64> in sr,
+) -> void {
+    if idx >= sets.len() {
+        let tid = heap_intern_tuple(var heap_r, var sr, var heap, cur);
+        out_ids.push(var sr, tid);
+        return;
+    }
+    if sets.at(idx) |elems| {
+        var i: i64 = 0;
+        while elems.get(i) |ev| {
+            if cur.at_mut(idx) |var slot| { slot = ev; }
+            heap_set_tuples_rec(var heap_r, var sr, var heap, sets, idx + 1, var cur, var out_ids);
+            i = i + 1;
+        }
+    }
+}
+
+fn heap_get_coll_elems(var sr: mem::Region, heap: ValHeap, cid: i64, var is_list: bool) -> array::Array<i64> in sr {
+    is_list = false;
+    var out = array::new<i64>(var sr);
+    if cid >= 0 and cid < heap.kinds.len() {
+        if heap.kinds.get(cid) |k| {
+            var sub: i64 = -1;
+            if heap.sub_idx.get(cid) |si| { sub = si; }
+            if k == HeapKind::List {
+                is_list = true;
+                if heap.lists.at(sub) |lv| {
+                    var i: i64 = 0;
+                    while lv.elems.get(i) |v| {
+                        out.push(var sr, v);
+                        i = i + 1;
+                    }
+                }
+            } else if k == HeapKind::SetInt {
+                if heap.sets.at(sub) |sv| {
+                    var i: i64 = 0;
+                    while sv.elems.get(i) |v| {
+                        out.push(var sr, v);
+                        i = i + 1;
+                    }
+                }
+            }
+        }
+    }
+    return move out;
 }
 
 fn heap_set_empty(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r) -> i64 {
@@ -623,7 +1308,7 @@ pub fn find_bind_idx(spec: ast::Spec, name: []u8) -> i64 {
     return -1;
 }
 
-struct EvalCache {
+pub struct EvalCache {
     expr_var_slot: array::Array<i64>,
     expr_var_len: array::Array<i64>,
     expr_const_idx: array::Array<i64>,
@@ -632,7 +1317,7 @@ struct EvalCache {
     stmt_var_len: array::Array<i64>,
 }
 
-fn build_eval_cache(var r: mem::Region, spec: ast::Spec) -> EvalCache {
+pub fn build_eval_cache(var r: mem::Region, spec: ast::Spec) -> EvalCache {
     var var_offsets = array::with_capacity<i64>(var r, spec.vars.len());
     var var_lens = array::with_capacity<i64>(var r, spec.vars.len());
     var off: i64 = 0;
@@ -794,6 +1479,7 @@ fn eval_expr_rec(
         match node.kind {
             IntLit => return node.int_val,
             BoolLit => return node.int_val,
+            StrLit => return heap_intern_str(var heap_r, var sr, var heap, node.name.as_bytes()),
             EnumLit => return node.int_val,
             CtorApp => {
                 var field_ids = array::with_capacity<i64>(var sr, node.b);
@@ -807,6 +1493,165 @@ fn eval_expr_rec(
                     k = k + 1;
                 }
                 return heap_intern_data(var heap_r, var sr, var heap, node.c, node.int_val, field_ids);
+            },
+            RecordLit => {
+                let ridx = node.int_val;
+                var n_fields: i64 = 0;
+                if spec.records.at(ridx) |rd| {
+                    n_fields = rd.fields.len();
+                }
+                var fvals = array::with_capacity<i64>(var sr, n_fields);
+                var fi: i64 = 0;
+                while fi < n_fields {
+                    fvals.push(var sr, 0);
+                    fi = fi + 1;
+                }
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.field_assigns.at(node.a + k) |fa| {
+                        let fv = eval_expr_rec(var heap_r, var sr, spec, cache, fa.expr_id, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                        let fidx = ast::find_record_field(spec, ridx, fa.name.as_bytes());
+                        if fidx >= 0 {
+                            if fvals.at_mut(fidx) |var slot| { slot = fv; }
+                        }
+                    }
+                    k = k + 1;
+                }
+                return heap_intern_record(var heap_r, var sr, var heap, ridx, fvals);
+            },
+            RecordUpdate => {
+                let base_id = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                var ridx = node.int_val;
+                var fvals = array::new<i64>(var sr);
+                if base_id >= 0 and base_id < heap.kinds.len() {
+                    if heap.kinds.get(base_id) |hk| {
+                        if hk == HeapKind::Record {
+                            if heap.sub_idx.get(base_id) |rsub| {
+                                if heap.records.at(rsub) |rv| {
+                                    ridx = rv.record_idx;
+                                    var fi: i64 = 0;
+                                    while rv.fields.get(fi) |v| {
+                                        fvals.push(var sr, v);
+                                        fi = fi + 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                var k: i64 = 0;
+                while k < node.c {
+                    if spec.field_assigns.at(node.b + k) |fa| {
+                        let fv = eval_expr_rec(var heap_r, var sr, spec, cache, fa.expr_id, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                        let fidx = ast::find_record_field(spec, ridx, fa.name.as_bytes());
+                        if fidx >= 0 and fidx < fvals.len() {
+                            if fvals.at_mut(fidx) |var slot| { slot = fv; }
+                        }
+                    }
+                    k = k + 1;
+                }
+                return heap_intern_record(var heap_r, var sr, var heap, ridx, fvals);
+            },
+            FieldAccess => {
+                let base_id = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                if base_id >= 0 and base_id < heap.kinds.len() {
+                    if heap.kinds.get(base_id) |hk| {
+                        if hk == HeapKind::Record {
+                            if heap.sub_idx.get(base_id) |rsub| {
+                                if heap.records.at(rsub) |rv| {
+                                    let fidx = if node.int_val >= 0 {
+                                        node.int_val
+                                    } else {
+                                        ast::find_record_field(spec, rv.record_idx, node.name.as_bytes())
+                                    };
+                                    if rv.fields.get(fidx) |v| {
+                                        return v;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return 0;
+            },
+            TupleLit => {
+                var elems = array::with_capacity<i64>(var sr, node.b);
+                var k: i64 = 0;
+                while k < node.b {
+                    var ev: i64 = 0;
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        ev = eval_expr_rec(var heap_r, var sr, spec, cache, aid, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                    }
+                    elems.push(var sr, ev);
+                    k = k + 1;
+                }
+                return heap_intern_tuple(var heap_r, var sr, var heap, elems);
+            },
+            TupleIndex => {
+                let base_id = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                if base_id >= 0 and base_id < heap.kinds.len() {
+                    if heap.kinds.get(base_id) |hk| {
+                        if hk == HeapKind::Tuple {
+                            if heap.sub_idx.get(base_id) |tsub| {
+                                if heap.tuples.at(tsub) |tv| {
+                                    if tv.elems.get(node.int_val) |v| {
+                                        return v;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return 0;
+            },
+            ListLit => {
+                var elems = array::with_capacity<i64>(var sr, node.b);
+                var k: i64 = 0;
+                while k < node.b {
+                    var ev: i64 = 0;
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        ev = eval_expr_rec(var heap_r, var sr, spec, cache, aid, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                    }
+                    elems.push(var sr, ev);
+                    k = k + 1;
+                }
+                return heap_intern_list(var heap_r, var sr, var heap, elems);
+            },
+            ListRange => {
+                let lo = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let hi = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return heap_list_range(var heap_r, var sr, var heap, lo, hi);
+            },
+            ListLen => {
+                let lid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return heap_list_len(heap, lid);
+            },
+            ListGet => {
+                let lid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let idx = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return heap_list_get(heap, lid, idx);
+            },
+            ListAppend => {
+                let lid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let el = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return heap_list_append(var heap_r, var sr, var heap, lid, el);
+            },
+            ListConcat => {
+                let la = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let lb = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return heap_list_concat(var heap_r, var sr, var heap, la, lb);
+            },
+            ListSlice => {
+                let lid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let lo = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let hi = eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return heap_list_slice(var heap_r, var sr, var heap, lid, lo, hi);
+            },
+            ListSet => {
+                let lid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let idx = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let val = eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return heap_list_set(var heap_r, var sr, var heap, lid, idx, val);
             },
             VarRef => {
                 if locals_len > locals_base {
@@ -913,6 +1758,26 @@ fn eval_expr_rec(
                 let def_val = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 return heap_map_empty(var heap_r, var sr, var heap, def_val);
             },
+            MapPartialEmpty => {
+                return heap_map_partial_empty(var heap_r, var sr, var heap);
+            },
+            MapOf => {
+                var mid = heap_map_partial_empty(var heap_r, var sr, var heap);
+                var k: i64 = 0;
+                while k < node.b {
+                    var kv: i64 = 0;
+                    var vv: i64 = 0;
+                    if spec.expr_lists.get(node.a + k * 2) |ke| {
+                        kv = eval_expr_rec(var heap_r, var sr, spec, cache, ke, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                    }
+                    if spec.expr_lists.get(node.a + k * 2 + 1) |ve| {
+                        vv = eval_expr_rec(var heap_r, var sr, spec, cache, ve, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                    }
+                    mid = heap_map_set(var heap_r, var sr, var heap, mid, kv, vv);
+                    k = k + 1;
+                }
+                return mid;
+            },
             MapGet => {
                 let mid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 let key = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
@@ -924,8 +1789,35 @@ fn eval_expr_rec(
                 let val = eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 return heap_map_set(var heap_r, var sr, var heap, mid, key, val);
             },
+            MapHas => {
+                let mid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let key = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return if heap_map_has(heap, mid, key) { 1 } else { 0 };
+            },
+            MapKeys => {
+                let mid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return heap_map_keys(var heap_r, var sr, var heap, mid);
+            },
             SetEmpty => {
                 return heap_set_empty(var heap_r, var sr, var heap);
+            },
+            SetOf => {
+                var sid = heap_set_empty(var heap_r, var sr, var heap);
+                var k: i64 = 0;
+                while k < node.b {
+                    var ev: i64 = 0;
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        ev = eval_expr_rec(var heap_r, var sr, spec, cache, aid, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                    }
+                    sid = heap_set_add(var heap_r, var sr, var heap, sid, ev);
+                    k = k + 1;
+                }
+                return sid;
+            },
+            SetRange => {
+                let lo = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let hi = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return heap_set_range(var heap_r, var sr, var heap, lo, hi);
             },
             SetHas => {
                 let sid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
@@ -950,6 +1842,44 @@ fn eval_expr_rec(
                 let sa = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 let sb = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 return if heap_set_subset(heap, sa, sb) { 1 } else { 0 };
+            },
+            SetUnion => {
+                let sa = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let sb = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return heap_set_union(var heap_r, var sr, var heap, sa, sb);
+            },
+            SetDiff => {
+                let sa = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let sb = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return heap_set_diff(var heap_r, var sr, var heap, sa, sb);
+            },
+            SetInter => {
+                let sa = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let sb = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return heap_set_inter(var heap_r, var sr, var heap, sa, sb);
+            },
+            SetPowerset => {
+                let sid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return heap_set_powerset(var heap_r, var sr, var heap, sid, var eval_err);
+            },
+            SetTuples => {
+                var sets = array::new<array::Array<i64>>(var sr);
+                var cur = array::new<i64>(var sr);
+                var k: i64 = 0;
+                while k < node.b {
+                    var sid: i64 = -1;
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        sid = eval_expr_rec(var heap_r, var sr, spec, cache, aid, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                    }
+                    var is_l = false;
+                    let elems = heap_get_coll_elems(var sr, heap, sid, var is_l);
+                    sets.push(var sr, move elems);
+                    cur.push(var sr, 0);
+                    k = k + 1;
+                }
+                var out_ids = array::new<i64>(var sr);
+                heap_set_tuples_rec(var heap_r, var sr, var heap, sets, 0, var cur, var out_ids);
+                return heap_set_from_unsorted(var heap_r, var sr, var heap, out_ids);
             },
             LetExpr => {
                 let val = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
@@ -1094,6 +2024,186 @@ fn eval_expr_rec(
                 }
                 locals_len = saved;
                 return cnt;
+            },
+            ForallColl => {
+                let cid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                if eval_err { return 1; }
+                var is_l = false;
+                let elems = heap_get_coll_elems(var sr, heap, cid, var is_l);
+                let saved = locals_len;
+                let bind = !mem::equal_bytes(node.name.as_bytes(), "_");
+                if bind {
+                    push_local(var sr, var locals, var locals_len, node.name.as_bytes(), 0);
+                }
+                var i: i64 = 0;
+                while elems.get(i) |ev| {
+                    if bind {
+                        if locals.at_mut(saved) |var lv| { lv.val = ev; }
+                    }
+                    let holds = eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                    if eval_err or holds == 0 {
+                        locals_len = saved;
+                        return 0;
+                    }
+                    i = i + 1;
+                }
+                locals_len = saved;
+                return 1;
+            },
+            ExistsColl => {
+                let cid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                if eval_err { return 0; }
+                var is_l = false;
+                let elems = heap_get_coll_elems(var sr, heap, cid, var is_l);
+                let saved = locals_len;
+                let bind = !mem::equal_bytes(node.name.as_bytes(), "_");
+                if bind {
+                    push_local(var sr, var locals, var locals_len, node.name.as_bytes(), 0);
+                }
+                var i: i64 = 0;
+                while elems.get(i) |ev| {
+                    if bind {
+                        if locals.at_mut(saved) |var lv| { lv.val = ev; }
+                    }
+                    let holds = eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                    if eval_err {
+                        locals_len = saved;
+                        return 0;
+                    }
+                    if holds != 0 {
+                        locals_len = saved;
+                        return 1;
+                    }
+                    i = i + 1;
+                }
+                locals_len = saved;
+                return 0;
+            },
+            CollFold => {
+                let cid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                var acc = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                if eval_err { return 0; }
+                var is_l = false;
+                let elems = heap_get_coll_elems(var sr, heap, cid, var is_l);
+                let saved = locals_len;
+                let bind_acc = !mem::equal_bytes(node.name.as_bytes(), "_");
+                let bind_el = !mem::equal_bytes(node.enum_variant.as_bytes(), "_");
+                var acc_slot: i64 = -1;
+                var el_slot: i64 = -1;
+                if bind_acc {
+                    acc_slot = locals_len;
+                    push_local(var sr, var locals, var locals_len, node.name.as_bytes(), acc);
+                }
+                if bind_el {
+                    el_slot = locals_len;
+                    push_local(var sr, var locals, var locals_len, node.enum_variant.as_bytes(), 0);
+                }
+                var i: i64 = 0;
+                while elems.get(i) |ev| {
+                    if acc_slot >= 0 {
+                        if locals.at_mut(acc_slot) |var lv| { lv.val = acc; }
+                    }
+                    if el_slot >= 0 {
+                        if locals.at_mut(el_slot) |var lv| { lv.val = ev; }
+                    }
+                    acc = eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                    if eval_err {
+                        locals_len = saved;
+                        return 0;
+                    }
+                    i = i + 1;
+                }
+                locals_len = saved;
+                return acc;
+            },
+            CollMap => {
+                let cid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                if eval_err { return 0; }
+                var is_l = false;
+                let elems = heap_get_coll_elems(var sr, heap, cid, var is_l);
+                let saved = locals_len;
+                let bind = !mem::equal_bytes(node.name.as_bytes(), "_");
+                if bind {
+                    push_local(var sr, var locals, var locals_len, node.name.as_bytes(), 0);
+                }
+                var out = array::with_capacity<i64>(var sr, elems.len());
+                var i: i64 = 0;
+                while elems.get(i) |ev| {
+                    if bind {
+                        if locals.at_mut(saved) |var lv| { lv.val = ev; }
+                    }
+                    let mv = eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                    if eval_err {
+                        locals_len = saved;
+                        return 0;
+                    }
+                    out.push(var sr, mv);
+                    i = i + 1;
+                }
+                locals_len = saved;
+                if is_l {
+                    return heap_intern_list(var heap_r, var sr, var heap, out);
+                }
+                return heap_set_from_unsorted(var heap_r, var sr, var heap, out);
+            },
+            CollFilter => {
+                let cid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                if eval_err { return 0; }
+                var is_l = false;
+                let elems = heap_get_coll_elems(var sr, heap, cid, var is_l);
+                let saved = locals_len;
+                let bind = !mem::equal_bytes(node.name.as_bytes(), "_");
+                if bind {
+                    push_local(var sr, var locals, var locals_len, node.name.as_bytes(), 0);
+                }
+                var out = array::new<i64>(var sr);
+                var i: i64 = 0;
+                while elems.get(i) |ev| {
+                    if bind {
+                        if locals.at_mut(saved) |var lv| { lv.val = ev; }
+                    }
+                    let keep = eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                    if eval_err {
+                        locals_len = saved;
+                        return 0;
+                    }
+                    if keep != 0 {
+                        out.push(var sr, ev);
+                    }
+                    i = i + 1;
+                }
+                locals_len = saved;
+                if is_l {
+                    return heap_intern_list(var heap_r, var sr, var heap, out);
+                }
+                return heap_intern_set(var heap_r, var sr, var heap, out);
+            },
+            MapBy => {
+                let cid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                if eval_err { return 0; }
+                var is_l = false;
+                let elems = heap_get_coll_elems(var sr, heap, cid, var is_l);
+                let saved = locals_len;
+                let bind = !mem::equal_bytes(node.name.as_bytes(), "_");
+                if bind {
+                    push_local(var sr, var locals, var locals_len, node.name.as_bytes(), 0);
+                }
+                var mid = heap_map_partial_empty(var heap_r, var sr, var heap);
+                var i: i64 = 0;
+                while elems.get(i) |ev| {
+                    if bind {
+                        if locals.at_mut(saved) |var lv| { lv.val = ev; }
+                    }
+                    let vv = eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                    if eval_err {
+                        locals_len = saved;
+                        return 0;
+                    }
+                    mid = heap_map_set(var heap_r, var sr, var heap, mid, ev, vv);
+                    i = i + 1;
+                }
+                locals_len = saved;
+                return mid;
             },
             Match => {
                 let sv = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
@@ -1249,6 +2359,18 @@ pub fn format_scalar_val(var r: mem::Region, spec: ast::Spec, decl: ast::VarDecl
         SetInt => {
             out.append_bytes(var r, "<set>");
         },
+        Str => {
+            out.append_bytes(var r, "<str>");
+        },
+        Record => {
+            out.append_bytes(var r, "<record>");
+        },
+        Tuple => {
+            out.append_bytes(var r, "<tuple>");
+        },
+        List => {
+            out.append_bytes(var r, "<list>");
+        },
     }
     return move out;
 }
@@ -1273,6 +2395,23 @@ fn format_typed_val_heap_rec(
         },
         Bool => {
             out.append_bytes(var r, if val != 0 { "true" } else { "false" });
+        },
+        Str => {
+            if val >= 0 and val < heap.kinds.len() {
+                if heap.kinds.get(val) |hk| {
+                    if hk == HeapKind::Str {
+                        if heap.sub_idx.get(val) |ssub| {
+                            if heap.strs.at(ssub) |sv| {
+                                out.append_byte(var r, 34);
+                                out.append_bytes(var r, sv.as_bytes());
+                                out.append_byte(var r, 34);
+                                return move out;
+                            }
+                        }
+                    }
+                }
+            }
+            out.append_bytes(var r, "\"\"");
         },
         Enum => {
             if spec.enums.at(type_idx) |e| {
@@ -1319,6 +2458,101 @@ fn format_typed_val_heap_rec(
             }
             out.append_bytes(var r, "<data>");
         },
+        Record => {
+            if val >= 0 and val < heap.kinds.len() {
+                if heap.kinds.get(val) |hk| {
+                    if hk == HeapKind::Record {
+                        if heap.sub_idx.get(val) |rsub| {
+                            if heap.records.at(rsub) |rv| {
+                                if spec.records.at(rv.record_idx) |rd| {
+                                    out.append_bytes(var r, rd.name.as_bytes());
+                                    out.append_bytes(var r, " { ");
+                                    var fi: i64 = 0;
+                                    while rd.fields.at(fi) |fd| {
+                                        if fi > 0 {
+                                            out.append_bytes(var r, ", ");
+                                        }
+                                        out.append_bytes(var r, fd.name.as_bytes());
+                                        out.append_bytes(var r, ": ");
+                                        var fv: i64 = 0;
+                                        if rv.fields.get(fi) |v| { fv = v; }
+                                        let fs = format_typed_val_heap_rec(var r, spec, heap, fd.ty, fd.type_idx, fv, depth + 1);
+                                        out.append_bytes(var r, fs.as_bytes());
+                                        fi = fi + 1;
+                                    }
+                                    out.append_bytes(var r, " }");
+                                    return move out;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out.append_bytes(var r, "<record>");
+        },
+        Tuple => {
+            if val >= 0 and val < heap.kinds.len() {
+                if heap.kinds.get(val) |hk| {
+                    if hk == HeapKind::Tuple {
+                        if heap.sub_idx.get(val) |tsub| {
+                            if heap.tuples.at(tsub) |tv| {
+                                out.append_byte(var r, 40);
+                                var i: i64 = 0;
+                                while tv.elems.get(i) |ev| {
+                                    if i > 0 {
+                                        out.append_bytes(var r, ", ");
+                                    }
+                                    var ety = ast::ValType::Int;
+                                    var etidx: i64 = -1;
+                                    if type_idx >= 0 {
+                                        if spec.type_descs.at(type_idx) |td| {
+                                            if i < td.elem_len {
+                                                if spec.type_args.at(td.elem_start + i) |ta| {
+                                                    ety = ta.ty;
+                                                    etidx = ta.type_idx;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let es = format_typed_val_heap_rec(var r, spec, heap, ety, etidx, ev, depth + 1);
+                                    out.append_bytes(var r, es.as_bytes());
+                                    i = i + 1;
+                                }
+                                out.append_byte(var r, 41);
+                                return move out;
+                            }
+                        }
+                    }
+                }
+            }
+            out.append_bytes(var r, "<tuple>");
+        },
+        List => {
+            if val >= 0 and val < heap.kinds.len() {
+                if heap.kinds.get(val) |hk| {
+                    if hk == HeapKind::List {
+                        if heap.sub_idx.get(val) |lsub| {
+                            if heap.lists.at(lsub) |lv| {
+                                let et = ast::list_elem_type(spec, type_idx);
+                                out.append_byte(var r, 91);
+                                var i: i64 = 0;
+                                while lv.elems.get(i) |ev| {
+                                    if i > 0 {
+                                        out.append_bytes(var r, ", ");
+                                    }
+                                    let es = format_typed_val_heap_rec(var r, spec, heap, et.ty, et.type_idx, ev, depth + 1);
+                                    out.append_bytes(var r, es.as_bytes());
+                                    i = i + 1;
+                                }
+                                out.append_byte(var r, 93);
+                                return move out;
+                            }
+                        }
+                    }
+                }
+            }
+            out.append_bytes(var r, "[]");
+        },
         MapInt => {
             if val >= 0 and val < heap.kinds.len() {
                 var hk = HeapKind::Data;
@@ -1327,22 +2561,29 @@ fn format_typed_val_heap_rec(
                     var msub: i64 = -1;
                     if heap.sub_idx.get(val) |si| { msub = si; }
                     if heap.maps.at(msub) |mv| {
+                        let kt = ast::map_key_type(spec, type_idx);
+                        let vt = ast::map_val_type(spec, type_idx);
                         out.append_byte(var r, 123);
                         var i: i64 = 0;
                         while mv.entries.get(i) |ent| {
                             if i > 0 {
                                 out.append_bytes(var r, ", ");
                             }
-                            fmt::append_i64(var r, var out, ent.key);
+                            let ks = format_typed_val_heap_rec(var r, spec, heap, kt.ty, kt.type_idx, ent.key, depth + 1);
+                            let vs = format_typed_val_heap_rec(var r, spec, heap, vt.ty, vt.type_idx, ent.val, depth + 1);
+                            out.append_bytes(var r, ks.as_bytes());
                             out.append_bytes(var r, ": ");
-                            fmt::append_i64(var r, var out, ent.val);
+                            out.append_bytes(var r, vs.as_bytes());
                             i = i + 1;
                         }
-                        if mv.entries.len() > 0 {
-                            out.append_bytes(var r, ", ");
+                        if !mv.partial {
+                            if mv.entries.len() > 0 {
+                                out.append_bytes(var r, ", ");
+                            }
+                            out.append_bytes(var r, "_: ");
+                            let ds = format_typed_val_heap_rec(var r, spec, heap, vt.ty, vt.type_idx, mv.default_val, depth + 1);
+                            out.append_bytes(var r, ds.as_bytes());
                         }
-                        out.append_bytes(var r, "_: ");
-                        fmt::append_i64(var r, var out, mv.default_val);
                         out.append_byte(var r, 125);
                         return move out;
                     }
@@ -1358,13 +2599,15 @@ fn format_typed_val_heap_rec(
                     var ssub: i64 = -1;
                     if heap.sub_idx.get(val) |si| { ssub = si; }
                     if heap.sets.at(ssub) |sv| {
+                        let et = ast::set_elem_type(spec, type_idx);
                         out.append_byte(var r, 123);
                         var i: i64 = 0;
                         while sv.elems.get(i) |ev| {
                             if i > 0 {
                                 out.append_bytes(var r, ", ");
                             }
-                            fmt::append_i64(var r, var out, ev);
+                            let es = format_typed_val_heap_rec(var r, spec, heap, et.ty, et.type_idx, ev, depth + 1);
+                            out.append_bytes(var r, es.as_bytes());
                             i = i + 1;
                         }
                         out.append_byte(var r, 125);
@@ -1535,6 +2778,63 @@ fn eval_init_all(
     return true;
 }
 
+fn default_val_for_type_in_heap(
+    var heap_r: mem::Region,
+    var sr: mem::Region,
+    spec: ast::Spec,
+    ty: ast::ValType,
+    type_idx: i64,
+    var heap: ValHeap in heap_r,
+    depth: i64,
+) -> i64 {
+    if depth > 8 {
+        return 0;
+    }
+    match ty {
+        Int => return 0,
+        Bool => return 0,
+        Enum => return 0,
+        Str => return heap_intern_str(var heap_r, var sr, var heap, ""),
+        List => return heap_list_empty(var heap_r, var sr, var heap),
+        SetInt => return heap_set_empty(var heap_r, var sr, var heap),
+        MapInt => {
+            if type_idx >= 0 {
+                return heap_map_partial_empty(var heap_r, var sr, var heap);
+            }
+            return heap_map_empty(var heap_r, var sr, var heap, 0);
+        },
+        Data => return default_data_val_in_heap(var heap_r, var sr, spec, type_idx, var heap, depth + 1),
+        Record => {
+            var fvals = array::new<i64>(var sr);
+            if spec.records.at(type_idx) |rd| {
+                var fi: i64 = 0;
+                while rd.fields.at(fi) |fd| {
+                    let fv = default_val_for_type_in_heap(var heap_r, var sr, spec, fd.ty, fd.type_idx, var heap, depth + 1);
+                    fvals.push(var sr, fv);
+                    fi = fi + 1;
+                }
+            }
+            return heap_intern_record(var heap_r, var sr, var heap, type_idx, fvals);
+        },
+        Tuple => {
+            var elems = array::new<i64>(var sr);
+            if type_idx >= 0 {
+                if spec.type_descs.at(type_idx) |td| {
+                    var i: i64 = 0;
+                    while i < td.elem_len {
+                        if spec.type_args.at(td.elem_start + i) |ta| {
+                            let ev = default_val_for_type_in_heap(var heap_r, var sr, spec, ta.ty, ta.type_idx, var heap, depth + 1);
+                            elems.push(var sr, ev);
+                        }
+                        i = i + 1;
+                    }
+                }
+            }
+            return heap_intern_tuple(var heap_r, var sr, var heap, elems);
+        },
+    }
+}
+
 fn default_data_val_in_heap(
     var heap_r: mem::Region,
     var sr: mem::Region,
@@ -1559,14 +2859,7 @@ fn default_data_val_in_heap(
             var fvals = array::new<i64>(var sr);
             var fi: i64 = 0;
             while ct0.fields.at(fi) |fd| {
-                let fv = match fd.ty {
-                    Int => 0,
-                    Bool => 0,
-                    Enum => 0,
-                    MapInt => heap_map_empty(var heap_r, var sr, var heap, 0),
-                    SetInt => heap_set_empty(var heap_r, var sr, var heap),
-                    Data => default_data_val_in_heap(var heap_r, var sr, spec, fd.type_idx, var heap, depth + 1),
-                };
+                let fv = default_val_for_type_in_heap(var heap_r, var sr, spec, fd.ty, fd.type_idx, var heap, depth + 1);
                 fvals.push(var sr, fv);
                 fi = fi + 1;
             }
@@ -1576,60 +2869,105 @@ fn default_data_val_in_heap(
     return 0;
 }
 
-/// Resolves constant bindings into heap for concrete exploration and simulation.
-pub fn resolve_consts_in_heap(var r: mem::Region, spec: ast::Spec, var heap: ValHeap) -> array::Array<i64> {
-    var const_vals = array::with_capacity<i64>(var r, spec.consts.len());
+pub fn default_state_vals_in_heap(
+    var r: mem::Region,
+    spec: ast::Spec,
+    var heap: ValHeap,
+) -> array::Array<i64> {
+    let total_slots = ast::total_state_slots(spec);
+    var vals = array::with_capacity<i64>(var r, total_slots);
     region sr(mem::page_backing()) {
+        var vi: i64 = 0;
+        while spec.vars.at(vi) |vd| {
+            let count = ast::var_slot_count(vd);
+            let dv = default_val_for_type_in_heap(var r, var sr, spec, vd.ty, vd.enum_idx, var heap, 0);
+            var k: i64 = 0;
+            while k < count {
+                vals.push(var r, dv);
+                k = k + 1;
+            }
+            vi = vi + 1;
+        }
+    }
+    return move vals;
+}
+
+fn find_mutant_const_override(spec: ast::Spec, mutant_idx: i64, name: []u8) -> i64 {
+    if mutant_idx < 0 {
+        return -1;
+    }
+    if spec.mutants.at(mutant_idx) |mut_decl| {
+        var i: i64 = 0;
+        while mut_decl.override_consts.at(i) |co| {
+            if mem::equal_bytes(co.name.as_bytes(), name) {
+                return co.expr_id;
+            }
+            i = i + 1;
+        }
+    }
+    return -1;
+}
+
+pub fn resolve_consts_for_mutant_in_heap(
+    var r: mem::Region,
+    spec: ast::Spec,
+    mutant_idx: i64,
+    var heap: ValHeap,
+) -> array::Array<i64> {
+    var const_vals = array::with_capacity<i64>(var r, spec.consts.len());
+    var pre_i: i64 = 0;
+    while pre_i < spec.consts.len() {
+        const_vals.push(var r, 0);
+        pre_i = pre_i + 1;
+    }
+    region sr(mem::page_backing()) {
+        let cache = build_eval_cache(var sr, spec);
+        let empty_state = array::new<i64>(var sr);
+        var locals = array::new<LocalVal>(var sr);
+        var eval_err = false;
         var ci: i64 = 0;
         while spec.consts.at(ci) |c| {
             let bi = find_bind_idx(spec, c.name.as_bytes());
+            var init_eid: i64 = -1;
+            if spec.const_init_exprs.get(ci) |ie| { init_eid = ie; }
+            let mut_eid = find_mutant_const_override(spec, mutant_idx, c.name.as_bytes());
             var cval: i64 = 0;
-            match c.ty {
-                Int => {
-                    cval = 10;
-                    if bi >= 0 {
-                        if spec.explore_binds.at(bi) |b| {
-                            cval = b.lo;
-                        }
-                    }
-                },
-                Bool => {
-                    cval = 0;
-                    if bi >= 0 {
-                        if spec.explore_binds.at(bi) |b| {
-                            cval = if b.lo != 0 { 1 } else { 0 };
-                        }
-                    }
-                },
-                Enum => {
-                    cval = 0;
-                    if bi >= 0 {
-                        if spec.explore_binds.at(bi) |b| {
+            if mut_eid >= 0 {
+                var llen: i64 = 0;
+                cval = eval_expr_rec(var r, var sr, spec, cache, mut_eid, const_vals, empty_state, empty_state, var locals, 0, var llen, var heap, 0, var eval_err);
+            } else if bi >= 0 and (c.ty == ast::ValType::Int or c.ty == ast::ValType::Bool or c.ty == ast::ValType::Enum) {
+                if spec.explore_binds.at(bi) |b| {
+                    match c.ty {
+                        Int => { cval = b.lo; },
+                        Bool => { cval = if b.lo != 0 { 1 } else { 0 }; },
+                        Enum => {
                             var nvar: i64 = 1;
-                            if spec.enums.at(c.enum_idx) |ed| {
-                                nvar = ed.variants.len();
-                            }
-                            if b.lo >= 0 and b.lo < nvar {
-                                cval = b.lo;
-                            }
-                        }
+                            if spec.enums.at(c.enum_idx) |ed| { nvar = ed.variants.len(); }
+                            if b.lo >= 0 and b.lo < nvar { cval = b.lo; }
+                        },
+                        _ => {},
                     }
-                },
-                MapInt => {
-                    cval = heap_map_empty(var r, var sr, var heap, 0);
-                },
-                SetInt => {
-                    cval = heap_set_empty(var r, var sr, var heap);
-                },
-                Data => {
-                    cval = default_data_val_in_heap(var r, var sr, spec, c.enum_idx, var heap, 0);
-                },
+                }
+            } else if init_eid >= 0 {
+                var llen: i64 = 0;
+                cval = eval_expr_rec(var r, var sr, spec, cache, init_eid, const_vals, empty_state, empty_state, var locals, 0, var llen, var heap, 0, var eval_err);
+            } else {
+                match c.ty {
+                    Int => { cval = 10; },
+                    _ => { cval = default_val_for_type_in_heap(var r, var sr, spec, c.ty, c.enum_idx, var heap, 0); },
+                }
             }
-            const_vals.push(var r, cval);
+            if const_vals.at_mut(ci) |var slot| {
+                slot = cval;
+            }
             ci = ci + 1;
         }
     }
     return move const_vals;
+}
+
+pub fn resolve_consts_in_heap(var r: mem::Region, spec: ast::Spec, var heap: ValHeap) -> array::Array<i64> {
+    return resolve_consts_for_mutant_in_heap(var r, spec, -1, var heap);
 }
 
 /// Resolves constant bindings for concrete exploration and simulation.
@@ -1747,8 +3085,10 @@ fn expr_uses_state_var_rec(
         match node.kind {
             IntLit => return false,
             BoolLit => return false,
+            StrLit => return false,
             EnumLit => return false,
             SetEmpty => return false,
+            MapPartialEmpty => return false,
             VarRef => {
                 if eval_locals_has(locals, node.name.as_bytes()) {
                     return false;
@@ -1831,6 +3171,115 @@ fn expr_uses_state_var_rec(
                     if expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth) { return true; }
                     if expr_uses_state_var_rec(var r, spec, node.b, locals, var visited_defs, depth) { return true; }
                 }
+                let sub_locals = eval_locals_extend(var r, locals, node.name.as_bytes());
+                return expr_uses_state_var_rec(var r, spec, node.c, sub_locals, var visited_defs, depth);
+            },
+            RecordLit => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.field_assigns.at(node.a + k) |fa| {
+                        if expr_uses_state_var_rec(var r, spec, fa.expr_id, locals, var visited_defs, depth) {
+                            return true;
+                        }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            RecordUpdate => {
+                if expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth) {
+                    return true;
+                }
+                var k: i64 = 0;
+                while k < node.c {
+                    if spec.field_assigns.at(node.b + k) |fa| {
+                        if expr_uses_state_var_rec(var r, spec, fa.expr_id, locals, var visited_defs, depth) {
+                            return true;
+                        }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            TupleLit => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_uses_state_var_rec(var r, spec, aid, locals, var visited_defs, depth) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            ListLit => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_uses_state_var_rec(var r, spec, aid, locals, var visited_defs, depth) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            SetOf => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_uses_state_var_rec(var r, spec, aid, locals, var visited_defs, depth) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            SetTuples => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_uses_state_var_rec(var r, spec, aid, locals, var visited_defs, depth) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            MapOf => {
+                var k: i64 = 0;
+                while k < node.b * 2 {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_uses_state_var_rec(var r, spec, aid, locals, var visited_defs, depth) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            ForallColl => {
+                if expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth) { return true; }
+                let sub_locals = eval_locals_extend(var r, locals, node.name.as_bytes());
+                return expr_uses_state_var_rec(var r, spec, node.c, sub_locals, var visited_defs, depth);
+            },
+            ExistsColl => {
+                if expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth) { return true; }
+                let sub_locals = eval_locals_extend(var r, locals, node.name.as_bytes());
+                return expr_uses_state_var_rec(var r, spec, node.c, sub_locals, var visited_defs, depth);
+            },
+            CollFold => {
+                if expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth) { return true; }
+                if expr_uses_state_var_rec(var r, spec, node.b, locals, var visited_defs, depth) { return true; }
+                let sub1 = eval_locals_extend(var r, locals, node.name.as_bytes());
+                let sub2 = eval_locals_extend(var r, sub1, node.enum_variant.as_bytes());
+                return expr_uses_state_var_rec(var r, spec, node.c, sub2, var visited_defs, depth);
+            },
+            CollMap => {
+                if expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth) { return true; }
+                let sub_locals = eval_locals_extend(var r, locals, node.name.as_bytes());
+                return expr_uses_state_var_rec(var r, spec, node.c, sub_locals, var visited_defs, depth);
+            },
+            CollFilter => {
+                if expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth) { return true; }
+                let sub_locals = eval_locals_extend(var r, locals, node.name.as_bytes());
+                return expr_uses_state_var_rec(var r, spec, node.c, sub_locals, var visited_defs, depth);
+            },
+            MapBy => {
+                if expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth) { return true; }
                 let sub_locals = eval_locals_extend(var r, locals, node.name.as_bytes());
                 return expr_uses_state_var_rec(var r, spec, node.c, sub_locals, var visited_defs, depth);
             },
@@ -2165,6 +3614,22 @@ fn enumerate_type_domain(
         SetInt => {
             let sid = heap_set_empty(var heap_r, var sr, var heap);
             dom.push(var sr, sid);
+        },
+        Str => {
+            let sid = heap_intern_str(var heap_r, var sr, var heap, "");
+            dom.push(var sr, sid);
+        },
+        List => {
+            let lid = heap_list_empty(var heap_r, var sr, var heap);
+            dom.push(var sr, lid);
+        },
+        Record => {
+            let rid = default_val_for_type_in_heap(var heap_r, var sr, spec, ty, type_idx, var heap, 0);
+            dom.push(var sr, rid);
+        },
+        Tuple => {
+            let tid = default_val_for_type_in_heap(var heap_r, var sr, spec, ty, type_idx, var heap, 0);
+            dom.push(var sr, tid);
         },
         Data => {
             if spec.datas.at(type_idx) |dd| {
@@ -2517,9 +3982,565 @@ fn exec_stmt(
                 locals_len = saved;
                 return ok;
             },
+            Assert => {
+                let v = eval_expr_rec(var heap_r, var sr, spec, cache, st.expr_id, const_vals, pre, post, var locals, 0, var locals_len, var heap, 0, var eval_err);
+                return !eval_err and v != 0;
+            },
+            Nondet => return false,
+            AnyChoice => return false,
+            CallAction => {
+                var args_vals = array::with_capacity<i64>(var sr, st.then_len);
+                var k: i64 = 0;
+                while k < st.then_len {
+                    var av: i64 = 0;
+                    if spec.expr_lists.get(st.then_start + k) |aid| {
+                        av = eval_expr_rec(var heap_r, var sr, spec, cache, aid, const_vals, pre, post, var locals, 0, var locals_len, var heap, 0, var eval_err);
+                    }
+                    if eval_err { return false; }
+                    args_vals.push(var sr, av);
+                    k = k + 1;
+                }
+                let aidx = ast::find_action(spec, st.target_var.as_bytes());
+                if aidx >= 0 {
+                    if spec.actions.at(aidx) |act| {
+                        let saved = locals_len;
+                        k = 0;
+                        while act.params.at(k) |pm| {
+                            var av: i64 = 0;
+                            if args_vals.get(k) |v| { av = v; }
+                            push_local(var sr, var locals, var locals_len, pm.name.as_bytes(), av);
+                            k = k + 1;
+                        }
+                        let ok = exec_stmt_slice(var heap_r, var sr, spec, cache, act.stmt_ids, const_vals, pre, var post, var post_dirty, var locals, var locals_len, var heap, var eval_err);
+                        locals_len = saved;
+                        return ok;
+                    }
+                }
+                let iidx = ast::find_init_action(spec, st.target_var.as_bytes());
+                if iidx >= 0 {
+                    if spec.init_actions.at(iidx) |ia| {
+                        let saved = locals_len;
+                        let ok = exec_stmt_slice(var heap_r, var sr, spec, cache, ia.stmt_ids, const_vals, pre, var post, var post_dirty, var locals, var locals_len, var heap, var eval_err);
+                        locals_len = saved;
+                        return ok;
+                    }
+                }
+                return false;
+            },
         }
     }
     return true;
+}
+
+fn eval_next_rand(var state: u64) -> u64 {
+    var x = state;
+    if x == 0 {
+        x = 0x9e3779b97f4a7c15;
+    }
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    state = x;
+    return x;
+}
+
+fn find_mutant_action_override(spec: ast::Spec, mutant_idx: i64, name: []u8) -> i64 {
+    if mutant_idx < 0 {
+        return -1;
+    }
+    if spec.mutants.at(mutant_idx) |mut_decl| {
+        var i: i64 = 0;
+        while mut_decl.override_actions.at(i) |oa| {
+            if mem::equal_bytes(oa.name.as_bytes(), name) {
+                return i;
+            }
+            i = i + 1;
+        }
+    }
+    return -1;
+}
+
+fn exec_stmt_slice_lazy(
+    var heap_r: mem::Region,
+    var sr: mem::Region,
+    spec: ast::Spec,
+    cache: EvalCache,
+    stmt_ids: array::Array<i64>,
+    mutant_idx: i64,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+    var post: array::Array<i64> in sr,
+    var locals: array::Array<LocalVal> in sr,
+    locals_base: i64,
+    var locals_len: i64,
+    var heap: ValHeap in heap_r,
+    var rng: u64,
+    act_depth: i64,
+    var eval_err: bool,
+) -> bool {
+    var i: i64 = 0;
+    while stmt_ids.get(i) |sid| {
+        if !exec_stmt_lazy(var heap_r, var sr, spec, cache, sid, mutant_idx, const_vals, pre, var post, var locals, locals_base, var locals_len, var heap, var rng, act_depth, var eval_err) or eval_err {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn exec_stmt_range_lazy(
+    var heap_r: mem::Region,
+    var sr: mem::Region,
+    spec: ast::Spec,
+    cache: EvalCache,
+    start: i64,
+    len: i64,
+    mutant_idx: i64,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+    var post: array::Array<i64> in sr,
+    var locals: array::Array<LocalVal> in sr,
+    locals_base: i64,
+    var locals_len: i64,
+    var heap: ValHeap in heap_r,
+    var rng: u64,
+    act_depth: i64,
+    var eval_err: bool,
+) -> bool {
+    var i: i64 = 0;
+    while i < len {
+        if spec.stmt_lists.get(start + i) |sid| {
+            if !exec_stmt_lazy(var heap_r, var sr, spec, cache, sid, mutant_idx, const_vals, pre, var post, var locals, locals_base, var locals_len, var heap, var rng, act_depth, var eval_err) or eval_err {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn exec_stmt_lazy(
+    var heap_r: mem::Region,
+    var sr: mem::Region,
+    spec: ast::Spec,
+    cache: EvalCache,
+    sid: i64,
+    mutant_idx: i64,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+    var post: array::Array<i64> in sr,
+    var locals: array::Array<LocalVal> in sr,
+    locals_base: i64,
+    var locals_len: i64,
+    var heap: ValHeap in heap_r,
+    var rng: u64,
+    act_depth: i64,
+    var eval_err: bool,
+) -> bool {
+    if act_depth > 64 {
+        eval_err = true;
+        return false;
+    }
+    if spec.stmts.at(sid) |st| {
+        match st.kind {
+            Require => {
+                let v = eval_expr_rec(var heap_r, var sr, spec, cache, st.expr_id, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, 0, var eval_err);
+                return !eval_err and v != 0;
+            },
+            Assert => {
+                let v = eval_expr_rec(var heap_r, var sr, spec, cache, st.expr_id, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, 0, var eval_err);
+                return !eval_err and v != 0;
+            },
+            LetBind => {
+                let val = eval_expr_rec(var heap_r, var sr, spec, cache, st.expr_id, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, 0, var eval_err);
+                if eval_err { return false; }
+                push_local(var sr, var locals, var locals_len, st.target_var.as_bytes(), val);
+                return true;
+            },
+            Assign => {
+                let val = eval_expr_rec(var heap_r, var sr, spec, cache, st.expr_id, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, 0, var eval_err);
+                if eval_err { return false; }
+                if cache.stmt_var_slot.get(sid) |off| {
+                    if off >= 0 {
+                        if post.at_mut(off) |var slot| {
+                            slot = val;
+                        }
+                    }
+                }
+                return true;
+            },
+            AssignIndex => {
+                let idx = eval_expr_rec(var heap_r, var sr, spec, cache, st.index_expr, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, 0, var eval_err);
+                let val = eval_expr_rec(var heap_r, var sr, spec, cache, st.expr_id, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, 0, var eval_err);
+                if eval_err { return false; }
+                var off: i64 = -1;
+                var alen: i64 = 0;
+                if cache.stmt_var_slot.get(sid) |vo| { off = vo; }
+                if cache.stmt_var_len.get(sid) |vl| { alen = vl; }
+                if off >= 0 {
+                    if idx < 0 or idx >= alen {
+                        return false;
+                    }
+                    if post.at_mut(off + idx) |var slot| {
+                        slot = val;
+                    }
+                }
+                return true;
+            },
+            IfBranch => {
+                let cond = eval_expr_rec(var heap_r, var sr, spec, cache, st.expr_id, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, 0, var eval_err);
+                if eval_err { return false; }
+                let saved = locals_len;
+                let ok = if cond != 0 {
+                    exec_stmt_range_lazy(var heap_r, var sr, spec, cache, st.then_start, st.then_len, mutant_idx, const_vals, pre, var post, var locals, locals_base, var locals_len, var heap, var rng, act_depth, var eval_err)
+                } else {
+                    exec_stmt_range_lazy(var heap_r, var sr, spec, cache, st.else_start, st.else_len, mutant_idx, const_vals, pre, var post, var locals, locals_base, var locals_len, var heap, var rng, act_depth, var eval_err)
+                };
+                locals_len = saved;
+                return ok;
+            },
+            Nondet => {
+                if st.index_expr >= 0 {
+                    let lo = eval_expr_rec(var heap_r, var sr, spec, cache, st.expr_id, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, 0, var eval_err);
+                    let hi = eval_expr_rec(var heap_r, var sr, spec, cache, st.index_expr, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, 0, var eval_err);
+                    if eval_err or lo > hi {
+                        return false;
+                    }
+                    let span = cast<u64>(hi - lo) + 1;
+                    let picked = lo + cast<i64>(eval_next_rand(var rng) % span);
+                    if !mem::equal_bytes(st.target_var.as_bytes(), "_") {
+                        push_local(var sr, var locals, var locals_len, st.target_var.as_bytes(), picked);
+                    }
+                    return true;
+                }
+                let cid = eval_expr_rec(var heap_r, var sr, spec, cache, st.expr_id, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, 0, var eval_err);
+                if eval_err { return false; }
+                var is_l = false;
+                let elems = heap_get_coll_elems(var sr, heap, cid, var is_l);
+                if elems.len() == 0 {
+                    return false;
+                }
+                let idx = cast<i64>(eval_next_rand(var rng) % cast<u64>(elems.len()));
+                var picked: i64 = 0;
+                if elems.get(idx) |v| { picked = v; }
+                if !mem::equal_bytes(st.target_var.as_bytes(), "_") {
+                    push_local(var sr, var locals, var locals_len, st.target_var.as_bytes(), picked);
+                }
+                return true;
+            },
+            AnyChoice => {
+                let nb = st.then_len;
+                if nb <= 0 {
+                    return false;
+                }
+                var order = array::with_capacity<i64>(var sr, nb);
+                var bi: i64 = 0;
+                while bi < nb {
+                    order.push(var sr, bi);
+                    bi = bi + 1;
+                }
+                var si = nb - 1;
+                while si > 0 {
+                    let j = cast<i64>(eval_next_rand(var rng) % cast<u64>(si + 1));
+                    var vi: i64 = 0;
+                    var vj: i64 = 0;
+                    if order.get(si) |v| { vi = v; }
+                    if order.get(j) |v| { vj = v; }
+                    if order.at_mut(si) |var slot| { slot = vj; }
+                    if order.at_mut(j) |var slot| { slot = vi; }
+                    si = si - 1;
+                }
+                let snap_post = copy_vals(var sr, post);
+                let saved_llen = locals_len;
+                var oi: i64 = 0;
+                while order.get(oi) |bidx| {
+                    if spec.choice_branches.at(st.then_start + bidx) |br| {
+                        copy_into_vals(snap_post, var post);
+                        locals_len = saved_llen;
+                        if exec_stmt_range_lazy(var heap_r, var sr, spec, cache, br.stmt_start, br.stmt_len, mutant_idx, const_vals, pre, var post, var locals, locals_base, var locals_len, var heap, var rng, act_depth, var eval_err) {
+                            locals_len = saved_llen;
+                            return !eval_err;
+                        }
+                        if eval_err {
+                            locals_len = saved_llen;
+                            return false;
+                        }
+                    }
+                    oi = oi + 1;
+                }
+                copy_into_vals(snap_post, var post);
+                locals_len = saved_llen;
+                return false;
+            },
+            CallAction => {
+                var args_vals = array::with_capacity<i64>(var sr, st.then_len);
+                var k: i64 = 0;
+                while k < st.then_len {
+                    var av: i64 = 0;
+                    if spec.expr_lists.get(st.then_start + k) |aid| {
+                        av = eval_expr_rec(var heap_r, var sr, spec, cache, aid, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, 0, var eval_err);
+                    }
+                    if eval_err { return false; }
+                    args_vals.push(var sr, av);
+                    k = k + 1;
+                }
+                let ov_pos = find_mutant_action_override(spec, mutant_idx, st.target_var.as_bytes());
+                if ov_pos >= 0 and mutant_idx >= 0 {
+                    if spec.mutants.at(mutant_idx) |mut_decl| {
+                        if mut_decl.override_actions.at(ov_pos) |oa| {
+                            let saved = locals_len;
+                            k = 0;
+                            while oa.params.at(k) |pm| {
+                                var av: i64 = 0;
+                                if args_vals.get(k) |v| { av = v; }
+                                push_local(var sr, var locals, var locals_len, pm.name.as_bytes(), av);
+                                k = k + 1;
+                            }
+                            let ok = exec_stmt_slice_lazy(var heap_r, var sr, spec, cache, oa.stmt_ids, mutant_idx, const_vals, pre, var post, var locals, saved, var locals_len, var heap, var rng, act_depth + 1, var eval_err);
+                            locals_len = saved;
+                            return ok;
+                        }
+                    }
+                }
+                let aidx = ast::find_action(spec, st.target_var.as_bytes());
+                if aidx >= 0 {
+                    if spec.actions.at(aidx) |act| {
+                        let saved = locals_len;
+                        k = 0;
+                        while act.params.at(k) |pm| {
+                            var av: i64 = 0;
+                            if args_vals.get(k) |v| { av = v; }
+                            push_local(var sr, var locals, var locals_len, pm.name.as_bytes(), av);
+                            k = k + 1;
+                        }
+                        let ok = exec_stmt_slice_lazy(var heap_r, var sr, spec, cache, act.stmt_ids, mutant_idx, const_vals, pre, var post, var locals, saved, var locals_len, var heap, var rng, act_depth + 1, var eval_err);
+                        locals_len = saved;
+                        return ok;
+                    }
+                }
+                let iidx = ast::find_init_action(spec, st.target_var.as_bytes());
+                if iidx >= 0 {
+                    if spec.init_actions.at(iidx) |ia| {
+                        let saved = locals_len;
+                        let ok = exec_stmt_slice_lazy(var heap_r, var sr, spec, cache, ia.stmt_ids, mutant_idx, const_vals, pre, var post, var locals, saved, var locals_len, var heap, var rng, act_depth + 1, var eval_err);
+                        locals_len = saved;
+                        return ok;
+                    }
+                }
+                return false;
+            },
+        }
+    }
+    return true;
+}
+
+pub fn eval_prop_cached_in_heap(
+    var heap_r: mem::Region,
+    var sr: mem::Region,
+    spec: ast::Spec,
+    cache: EvalCache,
+    expr_id: i64,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+    post: array::Array<i64>,
+    var heap: ValHeap in heap_r,
+    var eval_err: bool,
+) -> bool {
+    var locals = array::new<LocalVal>(var sr);
+    var locals_len: i64 = 0;
+    let res = eval_expr_rec(var heap_r, var sr, spec, cache, expr_id, const_vals, pre, post, var locals, 0, var locals_len, var heap, 0, var eval_err);
+    return !eval_err and res != 0;
+}
+
+pub fn run_init_action_lazy(
+    var heap_r: mem::Region,
+    var sr: mem::Region,
+    spec: ast::Spec,
+    cache: EvalCache,
+    init_idx: i64,
+    mutant_idx: i64,
+    const_vals: array::Array<i64>,
+    var state_out: array::Array<i64> in sr,
+    var heap: ValHeap in heap_r,
+    var rng: u64,
+    var eval_err: bool,
+) -> bool {
+    if spec.init_actions.at(init_idx) |ia| {
+        let pre = copy_vals(var sr, state_out);
+        var locals = array::new<LocalVal>(var sr);
+        var locals_len: i64 = 0;
+        return exec_stmt_slice_lazy(var heap_r, var sr, spec, cache, ia.stmt_ids, mutant_idx, const_vals, pre, var state_out, var locals, 0, var locals_len, var heap, var rng, 0, var eval_err);
+    }
+    return false;
+}
+
+pub fn run_action_lazy(
+    var heap_r: mem::Region,
+    var sr: mem::Region,
+    spec: ast::Spec,
+    cache: EvalCache,
+    act_idx: i64,
+    mutant_idx: i64,
+    const_vals: array::Array<i64>,
+    pre: array::Array<i64>,
+    var post_out: array::Array<i64> in sr,
+    var heap: ValHeap in heap_r,
+    var rng: u64,
+    var eval_err: bool,
+) -> bool {
+    if spec.actions.at(act_idx) |act| {
+        copy_into_vals(pre, var post_out);
+        let ov_pos = find_mutant_action_override(spec, mutant_idx, act.name.as_bytes());
+        var locals = array::new<LocalVal>(var sr);
+        var locals_len: i64 = 0;
+        if ov_pos >= 0 and mutant_idx >= 0 {
+            if spec.mutants.at(mutant_idx) |mut_decl| {
+                if mut_decl.override_actions.at(ov_pos) |oa| {
+                    return exec_stmt_slice_lazy(var heap_r, var sr, spec, cache, oa.stmt_ids, mutant_idx, const_vals, pre, var post_out, var locals, 0, var locals_len, var heap, var rng, 0, var eval_err);
+                }
+            }
+        }
+        return exec_stmt_slice_lazy(var heap_r, var sr, spec, cache, act.stmt_ids, mutant_idx, const_vals, pre, var post_out, var locals, 0, var locals_len, var heap, var rng, 0, var eval_err);
+    }
+    return false;
+}
+
+pub fn spec_has_lazy_constructs(spec: ast::Spec) -> bool {
+    if spec.init_actions.len() > 0 {
+        return true;
+    }
+    var si: i64 = 0;
+    while spec.stmts.at(si) |st| {
+        if st.kind == ast::StmtKind::Nondet or st.kind == ast::StmtKind::AnyChoice or st.kind == ast::StmtKind::CallAction {
+            return true;
+        }
+        si = si + 1;
+    }
+    return false;
+}
+
+pub struct TestCaseResult {
+    pub name: string::String,
+    pub passed: bool,
+    pub error_msg: string::String,
+}
+
+pub struct TestReport {
+    pub ok: bool,
+    pub passed: i64,
+    pub failed: i64,
+    pub results: array::Array<TestCaseResult>,
+}
+
+pub fn run_spec_tests(
+    var r: mem::Region,
+    spec: ast::Spec,
+    filter: []u8,
+) -> TestReport {
+    var results = array::new<TestCaseResult>(var r);
+    var passed_cnt: i64 = 0;
+    var failed_cnt: i64 = 0;
+    let has_filter = mem::len(filter) > 0;
+
+    var ti: i64 = 0;
+    while spec.tests.at(ti) |td| {
+        var run_it = true;
+        if has_filter {
+            if mem::index_of(td.name.as_bytes(), filter) |_| {
+                run_it = true;
+            } else {
+                run_it = false;
+            }
+        }
+        if run_it {
+            var case_ok = true;
+            var err_msg = string::new(var r);
+            region hr(mem::page_backing()) {
+                var heap = new_val_heap(var hr);
+                let cache = build_eval_cache(var hr, spec);
+                let const_vals = resolve_consts_in_heap(var hr, spec, var heap);
+                let default_st = default_state_vals_in_heap(var hr, spec, var heap);
+                region sr(mem::page_backing()) {
+                    var cur = copy_vals(var sr, default_st);
+                    var post = copy_vals(var sr, cur);
+                    var locals = array::new<LocalVal>(var sr);
+                    var locals_len: i64 = 0;
+                    var rng: u64 = 1;
+                    var eval_err = false;
+
+                    var si: i64 = 0;
+                    while td.stmt_ids.get(si) |sid| {
+                        if case_ok {
+                            var is_decl_init_call = false;
+                            var is_assert = false;
+                            if spec.stmts.at(sid) |st| {
+                                if st.kind == ast::StmtKind::Assert {
+                                    is_assert = true;
+                                } else if st.kind == ast::StmtKind::CallAction and mem::equal_bytes(st.target_var.as_bytes(), "init") {
+                                    if ast::find_init_action(spec, "init") < 0 and ast::find_action(spec, "init") < 0 and spec.init_exprs.len() > 0 {
+                                        is_decl_init_call = true;
+                                    }
+                                }
+                            }
+                            if is_decl_init_call {
+                                var init_trunc = false;
+                                let istates = enumerate_init_states_core(var sr, var hr, spec, cache, const_vals, var heap, var init_trunc, var eval_err);
+                                if eval_err or istates.len() == 0 {
+                                    case_ok = false;
+                                    err_msg.append_bytes(var r, "step ");
+                                    fmt::append_i64(var r, var err_msg, si + 1);
+                                    err_msg.append_bytes(var r, ": init produced no states");
+                                } else if istates.at(0) |st0| {
+                                    copy_into_vals(st0, var cur);
+                                    copy_into_vals(st0, var post);
+                                }
+                            } else {
+                                copy_into_vals(cur, var post);
+                                let step_ok = exec_stmt_lazy(var hr, var sr, spec, cache, sid, -1, const_vals, cur, var post, var locals, 0, var locals_len, var heap, var rng, 0, var eval_err);
+                                if eval_err {
+                                    case_ok = false;
+                                    err_msg.append_bytes(var r, "step ");
+                                    fmt::append_i64(var r, var err_msg, si + 1);
+                                    err_msg.append_bytes(var r, ": evaluation error (depth limit)");
+                                } else if !step_ok {
+                                    case_ok = false;
+                                    err_msg.append_bytes(var r, "step ");
+                                    fmt::append_i64(var r, var err_msg, si + 1);
+                                    if is_assert {
+                                        err_msg.append_bytes(var r, ": assertion failed");
+                                    } else {
+                                        err_msg.append_bytes(var r, ": action disabled or guard failed");
+                                    }
+                                } else {
+                                    copy_into_vals(post, var cur);
+                                }
+                            }
+                        }
+                        si = si + 1;
+                    }
+                }
+            }
+            if case_ok {
+                passed_cnt = passed_cnt + 1;
+            } else {
+                failed_cnt = failed_cnt + 1;
+            }
+            let res = TestCaseResult {
+                name: string::from_bytes(var r, td.name.as_bytes()),
+                passed: case_ok,
+                error_msg: move err_msg,
+            };
+            results.push(var r, move res);
+        }
+        ti = ti + 1;
+    }
+
+    return TestReport {
+        ok: failed_cnt == 0,
+        passed: passed_cnt,
+        failed: failed_cnt,
+        results: move results,
+    };
 }
 
 /// One enabled concrete transition produced by executing an action with arguments.
@@ -3571,6 +5592,54 @@ fn all_stop_invs_failed(
     return true;
 }
 
+fn check_no_deadlock_fast(
+    var out_r: mem::Region,
+    nodes: array::Array<StateNode>,
+    has_any_enabled_step: array::Array<bool>,
+    truncated: bool,
+    lv: ast::LivenessDecl,
+) -> LivenessResult in out_r {
+    let n = nodes.len();
+    var u: i64 = 0;
+    while u < n {
+        var has_step = false;
+        if has_any_enabled_step.get(u) |hs| { has_step = hs; }
+        if !has_step {
+            let tr = build_trace(var out_r, nodes, u);
+            return LivenessResult {
+                name: string::from_bytes(var out_r, lv.name.as_bytes()),
+                passed: false,
+                incomplete: false,
+                is_deadlock: true,
+                loop_start: -1,
+                trace: move tr,
+                reason: string::from_bytes(var out_r, "deadlock"),
+            };
+        }
+        u = u + 1;
+    }
+    if truncated {
+        return LivenessResult {
+            name: string::from_bytes(var out_r, lv.name.as_bytes()),
+            passed: false,
+            incomplete: true,
+            is_deadlock: false,
+            loop_start: -1,
+            trace: array::new<TraceStep>(var out_r),
+            reason: string::from_bytes(var out_r, "incomplete: state space truncated"),
+        };
+    }
+    return LivenessResult {
+        name: string::from_bytes(var out_r, lv.name.as_bytes()),
+        passed: true,
+        incomplete: false,
+        is_deadlock: false,
+        loop_start: -1,
+        trace: array::new<TraceStep>(var out_r),
+        reason: string::new(var out_r),
+    };
+}
+
 fn run_bfs_core(
     var r: mem::Region,
     spec: ast::Spec,
@@ -3579,7 +5648,7 @@ fn run_bfs_core(
     stop_on_fail_invs: array::Array<string::String>,
 ) -> ExploreReport {
     var heap = new_val_heap(var r);
-    var const_vals = resolve_consts_in_heap(var r, spec, var heap);
+    var const_vals = resolve_consts_for_mutant_in_heap(var r, spec, mutant_idx, var heap);
     var init_truncated = false;
     var eval_err = false;
     let total_slots = ast::total_state_slots(spec);
@@ -3619,31 +5688,19 @@ fn run_bfs_core(
 
     region bfs_tmp(mem::page_backing()) {
         let cache = build_eval_cache(var bfs_tmp, spec);
-
-        if mutant_idx >= 0 {
-            let empty_state = array::new<i64>(var bfs_tmp);
-            var const_locals = array::new<LocalVal>(var bfs_tmp);
-            var const_locals_len: i64 = 0;
-            if spec.mutants.at(mutant_idx) |mut_decl| {
-                var coi: i64 = 0;
-                while mut_decl.override_consts.at(coi) |co| {
-                    let cidx = ast::find_const(spec, co.name.as_bytes());
-                    if cidx >= 0 {
-                        const_locals_len = 0;
-                        let cval = eval_expr_rec(var r, var bfs_tmp, spec, cache, co.expr_id, const_vals, empty_state, empty_state, var const_locals, 0, var const_locals_len, var heap, 0, var eval_err);
-                        if const_vals.at_mut(cidx) |var slot| {
-                            slot = cval;
-                        }
-                    }
-                    coi = coi + 1;
-                }
-            }
-        }
-
         let init_states = enumerate_init_states_core(var bfs_tmp, var r, spec, cache, const_vals, var heap, var init_truncated, var eval_err);
         truncated = init_truncated;
 
-        let need_liveness = spec.liveness.len() > 0;
+        var need_deadlock_check = false;
+        var need_liveness_graph = false;
+        var lvi: i64 = 0;
+        while spec.liveness.at(lvi) |lv| {
+            need_deadlock_check = true;
+            if lv.kind != ast::LivenessKind::NoDeadlock {
+                need_liveness_graph = true;
+            }
+            lvi = lvi + 1;
+        }
         var action_ov_idx = array::with_capacity<i64>(var bfs_tmp, spec.actions.len());
         var action_is_fair = array::with_capacity<bool>(var bfs_tmp, spec.actions.len());
         var action_pdoms = array::with_capacity<ActionParamDomains>(var bfs_tmp, spec.actions.len());
@@ -3713,10 +5770,12 @@ fn run_bfs_core(
                         is_init: true,
                     };
                     nodes.push(var r, move sn);
-                    if need_liveness {
+                    if need_deadlock_check {
+                        has_any_enabled_step.push(var bfs_tmp, false);
+                    }
+                    if need_liveness_graph {
                         let empty_en = array::new<i64>(var bfs_tmp);
                         node_en_lists.push(var bfs_tmp, move empty_en);
-                        has_any_enabled_step.push(var bfs_tmp, false);
                     }
                     queue.push(var bfs_tmp, nid);
                 } else {
@@ -3838,7 +5897,7 @@ fn run_bfs_core(
                             stop_now = true;
                         }
 
-                        if need_liveness and !stop_now and steps.len() > 0 {
+                        if need_deadlock_check and !stop_now and steps.len() > 0 {
                             if has_any_enabled_step.at_mut(cur_id) |var slot| {
                                 slot = true;
                             }
@@ -3851,7 +5910,7 @@ fn run_bfs_core(
                         while steps.at(sti) |cand| {
                             if !stop_now {
                                 var edge_fair_id: i64 = -1;
-                                if need_liveness and is_fair_act and !vals_equal(cand.post, cur_vals) {
+                                if need_liveness_graph and is_fair_act and !vals_equal(cand.post, cur_vals) {
                                     let fkey = fair_inst_key(var sr, ai, cand.param_vals);
                                     if fair_inst_map.get(fkey.as_bytes()) |existing_fid| {
                                         edge_fair_id = existing_fid;
@@ -3945,10 +6004,12 @@ fn run_bfs_core(
                                             is_init: false,
                                         };
                                         nodes.push(var r, move sn);
-                                        if need_liveness {
+                                        if need_deadlock_check {
+                                            has_any_enabled_step.push(var bfs_tmp, false);
+                                        }
+                                        if need_liveness_graph {
                                             let empty_en = array::new<i64>(var bfs_tmp);
                                             node_en_lists.push(var bfs_tmp, move empty_en);
-                                            has_any_enabled_step.push(var bfs_tmp, false);
                                         }
                                         queue.push(var bfs_tmp, to_id);
                                     } else {
@@ -3958,7 +6019,7 @@ fn run_bfs_core(
                                 if to_id >= 0 {
                                     total_edges = total_edges + 1;
                                     let want_vis_edge = record_edges and edges.len() < 4000;
-                                    let can_add_live_edge = need_liveness
+                                    let can_add_live_edge = need_liveness_graph
                                         and all_from.len() < liveness_edge_cap
                                         and (spec.explore_max_liveness_edges > 0 or bfs_tmp.bytes_reserved() < liveness_mem_cap);
                                     if (want_vis_edge or can_add_live_edge) and !has_label {
@@ -3981,7 +6042,7 @@ fn run_bfs_core(
                                         };
                                         edges.push(var r, move ed);
                                     }
-                                    if need_liveness {
+                                    if need_liveness_graph {
                                         if can_add_live_edge {
                                             all_from.push(var bfs_tmp, cur_id);
                                             all_to.push(var bfs_tmp, to_id);
@@ -4011,7 +6072,14 @@ fn run_bfs_core(
             }
         }
 
-        if need_liveness and !stop_now and !eval_err {
+        if need_deadlock_check and !need_liveness_graph and !stop_now and !eval_err {
+            var li: i64 = 0;
+            while spec.liveness.at(li) |lv| {
+                let lres = check_no_deadlock_fast(var r, nodes, has_any_enabled_step, truncated, lv);
+                liveness_results.push(var r, move lres);
+                li = li + 1;
+            }
+        } else if need_liveness_graph and !stop_now and !eval_err {
             var fair_actions = array::with_capacity<i64>(var bfs_tmp, num_fair_inst);
             var fidx: i64 = 0;
             while fidx < num_fair_inst {

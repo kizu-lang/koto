@@ -6,8 +6,12 @@ import std::string;
 pub enum ValType {
     Int,
     Bool,
+    Str,
     Enum,
     Data,
+    Record,
+    Tuple,
+    List,
     MapInt,
     SetInt,
 }
@@ -35,6 +39,46 @@ pub struct CtorDecl {
 pub struct DataDecl {
     pub name: string::String,
     pub ctors: array::Array<CtorDecl>,
+}
+
+pub struct RecordDecl {
+    pub name: string::String,
+    pub fields: array::Array<FieldDecl>,
+}
+
+pub struct TypeArg {
+    pub ty: ValType,
+    pub type_idx: i64,
+}
+
+pub struct TypeDesc {
+    pub kind: ValType,
+    pub ty_a: ValType,
+    pub idx_a: i64,
+    pub ty_b: ValType,
+    pub idx_b: i64,
+    pub elem_start: i64,
+    pub elem_len: i64,
+}
+
+pub struct FieldAssign {
+    pub name: string::String,
+    pub expr_id: i64,
+}
+
+pub struct ChoiceBranch {
+    pub stmt_start: i64,
+    pub stmt_len: i64,
+}
+
+pub struct InitActionDecl {
+    pub name: string::String,
+    pub stmt_ids: array::Array<i64>,
+}
+
+pub struct TestDecl {
+    pub name: string::String,
+    pub stmt_ids: array::Array<i64>,
 }
 
 /// Constant, state variable, or parameter declaration. array_len == 0 means non-array.
@@ -72,8 +116,22 @@ pub struct MatchArm {
 pub enum ExprKind {
     IntLit,
     BoolLit,
+    StrLit,
     EnumLit,
     CtorApp,
+    RecordLit,
+    RecordUpdate,
+    FieldAccess,
+    TupleLit,
+    TupleIndex,
+    ListLit,
+    ListRange,
+    ListLen,
+    ListGet,
+    ListAppend,
+    ListConcat,
+    ListSlice,
+    ListSet,
     VarRef,
     PrimeRef,
     Index,
@@ -81,14 +139,25 @@ pub enum ExprKind {
     Sum,
     Call,
     MapEmpty,
+    MapPartialEmpty,
+    MapOf,
     MapGet,
     MapSet,
+    MapHas,
+    MapKeys,
     SetEmpty,
+    SetOf,
+    SetRange,
     SetHas,
     SetAdd,
     SetRemove,
     SetSize,
     SetSubset,
+    SetUnion,
+    SetDiff,
+    SetInter,
+    SetPowerset,
+    SetTuples,
     LetExpr,
     Not,
     Neg,
@@ -110,6 +179,12 @@ pub enum ExprKind {
     Forall,
     Exists,
     Count,
+    ForallColl,
+    ExistsColl,
+    CollFold,
+    CollMap,
+    CollFilter,
+    MapBy,
     Match,
 }
 
@@ -131,6 +206,10 @@ pub enum StmtKind {
     AssignIndex,
     LetBind,
     IfBranch,
+    Nondet,
+    AnyChoice,
+    CallAction,
+    Assert,
 }
 
 /// Arena-allocated action statement node.
@@ -251,11 +330,17 @@ pub struct Spec {
     pub includes: array::Array<string::String>,
     pub enums: array::Array<EnumDecl>,
     pub datas: array::Array<DataDecl>,
+    pub records: array::Array<RecordDecl>,
+    pub type_descs: array::Array<TypeDesc>,
+    pub type_args: array::Array<TypeArg>,
     pub consts: array::Array<VarDecl>,
+    pub const_init_exprs: array::Array<i64>,
     pub vars: array::Array<VarDecl>,
     pub defs: array::Array<DefDecl>,
     pub init_exprs: array::Array<i64>,
+    pub init_actions: array::Array<InitActionDecl>,
     pub actions: array::Array<ActionDecl>,
+    pub tests: array::Array<TestDecl>,
     pub invariants: array::Array<PropDecl>,
     pub reaches: array::Array<PropDecl>,
     pub liveness: array::Array<LivenessDecl>,
@@ -267,10 +352,12 @@ pub struct Spec {
     pub mutants: array::Array<MutantDecl>,
     pub exprs: array::Array<ExprNode>,
     pub expr_lists: array::Array<i64>,
+    pub field_assigns: array::Array<FieldAssign>,
     pub name_lists: array::Array<string::String>,
     pub match_arms: array::Array<MatchArm>,
     pub stmts: array::Array<StmtNode>,
     pub stmt_lists: array::Array<i64>,
+    pub choice_branches: array::Array<ChoiceBranch>,
     pub proof_steps: array::Array<ProofStep>,
     pub proof_step_lists: array::Array<i64>,
     pub proof_branches: array::Array<ProofBranch>,
@@ -283,11 +370,17 @@ pub fn new_spec(var r: mem::Region) -> Spec {
         includes: array::new<string::String>(var r),
         enums: array::new<EnumDecl>(var r),
         datas: array::new<DataDecl>(var r),
+        records: array::new<RecordDecl>(var r),
+        type_descs: array::new<TypeDesc>(var r),
+        type_args: array::new<TypeArg>(var r),
         consts: array::new<VarDecl>(var r),
+        const_init_exprs: array::new<i64>(var r),
         vars: array::new<VarDecl>(var r),
         defs: array::new<DefDecl>(var r),
         init_exprs: array::new<i64>(var r),
+        init_actions: array::new<InitActionDecl>(var r),
         actions: array::new<ActionDecl>(var r),
+        tests: array::new<TestDecl>(var r),
         invariants: array::new<PropDecl>(var r),
         reaches: array::new<PropDecl>(var r),
         liveness: array::new<LivenessDecl>(var r),
@@ -299,10 +392,12 @@ pub fn new_spec(var r: mem::Region) -> Spec {
         mutants: array::new<MutantDecl>(var r),
         exprs: array::new<ExprNode>(var r),
         expr_lists: array::new<i64>(var r),
+        field_assigns: array::new<FieldAssign>(var r),
         name_lists: array::new<string::String>(var r),
         match_arms: array::new<MatchArm>(var r),
         stmts: array::new<StmtNode>(var r),
         stmt_lists: array::new<i64>(var r),
+        choice_branches: array::new<ChoiceBranch>(var r),
         proof_steps: array::new<ProofStep>(var r),
         proof_step_lists: array::new<i64>(var r),
         proof_branches: array::new<ProofBranch>(var r),
@@ -359,6 +454,235 @@ pub fn find_data_ctor(spec: Spec, data_idx: i64, ctor_name: []u8) -> i64 {
         }
     }
     return -1;
+}
+
+pub fn find_record(spec: Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.records.at(i) |rec| {
+        if mem::equal_bytes(rec.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn find_record_field(spec: Spec, record_idx: i64, field_name: []u8) -> i64 {
+    if spec.records.at(record_idx) |rec| {
+        var i: i64 = 0;
+        while rec.fields.at(i) |f| {
+            if mem::equal_bytes(f.name.as_bytes(), field_name) {
+                return i;
+            }
+            i = i + 1;
+        }
+    }
+    return -1;
+}
+
+pub fn find_action(spec: Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.actions.at(i) |act| {
+        if mem::equal_bytes(act.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn find_init_action(spec: Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.init_actions.at(i) |ia| {
+        if mem::equal_bytes(ia.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn find_reach(spec: Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.reaches.at(i) |rc| {
+        if mem::equal_bytes(rc.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn find_mutant(spec: Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.mutants.at(i) |mt| {
+        if mem::equal_bytes(mt.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn intern_list_type(var r: mem::Region, var spec: Spec, elem_ty: ValType, elem_idx: i64) -> i64 {
+    var i: i64 = 0;
+    while spec.type_descs.get(i) |td| {
+        if td.kind == ValType::List and td.ty_a == elem_ty and td.idx_a == elem_idx {
+            return i;
+        }
+        i = i + 1;
+    }
+    let id = spec.type_descs.len();
+    spec.type_descs.push(var r, TypeDesc {
+        kind: ValType::List,
+        ty_a: elem_ty,
+        idx_a: elem_idx,
+        ty_b: ValType::Int,
+        idx_b: -1,
+        elem_start: 0,
+        elem_len: 0,
+    });
+    return id;
+}
+
+pub fn intern_set_type(var r: mem::Region, var spec: Spec, elem_ty: ValType, elem_idx: i64) -> i64 {
+    if elem_ty == ValType::Int and elem_idx == -1 {
+        return -1;
+    }
+    var i: i64 = 0;
+    while spec.type_descs.get(i) |td| {
+        if td.kind == ValType::SetInt and td.ty_a == elem_ty and td.idx_a == elem_idx {
+            return i;
+        }
+        i = i + 1;
+    }
+    let id = spec.type_descs.len();
+    spec.type_descs.push(var r, TypeDesc {
+        kind: ValType::SetInt,
+        ty_a: elem_ty,
+        idx_a: elem_idx,
+        ty_b: ValType::Int,
+        idx_b: -1,
+        elem_start: 0,
+        elem_len: 0,
+    });
+    return id;
+}
+
+pub fn intern_map_type(
+    var r: mem::Region,
+    var spec: Spec,
+    key_ty: ValType,
+    key_idx: i64,
+    val_ty: ValType,
+    val_idx: i64,
+) -> i64 {
+    if key_ty == ValType::Int and key_idx == -1 and val_ty == ValType::Int and val_idx == -1 {
+        return -1;
+    }
+    var i: i64 = 0;
+    while spec.type_descs.get(i) |td| {
+        if td.kind == ValType::MapInt
+            and td.ty_a == key_ty and td.idx_a == key_idx
+            and td.ty_b == val_ty and td.idx_b == val_idx
+        {
+            return i;
+        }
+        i = i + 1;
+    }
+    let id = spec.type_descs.len();
+    spec.type_descs.push(var r, TypeDesc {
+        kind: ValType::MapInt,
+        ty_a: key_ty,
+        idx_a: key_idx,
+        ty_b: val_ty,
+        idx_b: val_idx,
+        elem_start: 0,
+        elem_len: 0,
+    });
+    return id;
+}
+
+pub fn intern_tuple_type(var r: mem::Region, var spec: Spec, elems: array::Array<TypeArg>) -> i64 {
+    let n = elems.len();
+    var i: i64 = 0;
+    while spec.type_descs.get(i) |td| {
+        if td.kind == ValType::Tuple and td.elem_len == n {
+            var same = true;
+            var k: i64 = 0;
+            while k < n and same {
+                var a = TypeArg { ty: ValType::Int, type_idx: -1 };
+                var b = TypeArg { ty: ValType::Int, type_idx: -1 };
+                if spec.type_args.get(td.elem_start + k) |ta| { a = ta; }
+                if elems.get(k) |tb| { b = tb; }
+                if a.ty != b.ty or a.type_idx != b.type_idx {
+                    same = false;
+                }
+                k = k + 1;
+            }
+            if same {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    let start = spec.type_args.len();
+    var k: i64 = 0;
+    while elems.get(k) |el| {
+        spec.type_args.push(var r, el);
+        k = k + 1;
+    }
+    let id = spec.type_descs.len();
+    spec.type_descs.push(var r, TypeDesc {
+        kind: ValType::Tuple,
+        ty_a: ValType::Int,
+        idx_a: -1,
+        ty_b: ValType::Int,
+        idx_b: -1,
+        elem_start: start,
+        elem_len: n,
+    });
+    return id;
+}
+
+pub fn set_elem_type(spec: Spec, set_type_idx: i64) -> TypeArg {
+    if set_type_idx < 0 {
+        return TypeArg { ty: ValType::Int, type_idx: -1 };
+    }
+    if spec.type_descs.get(set_type_idx) |td| {
+        return TypeArg { ty: td.ty_a, type_idx: td.idx_a };
+    }
+    return TypeArg { ty: ValType::Int, type_idx: -1 };
+}
+
+pub fn list_elem_type(spec: Spec, list_type_idx: i64) -> TypeArg {
+    if list_type_idx < 0 {
+        return TypeArg { ty: ValType::Int, type_idx: -1 };
+    }
+    if spec.type_descs.get(list_type_idx) |td| {
+        return TypeArg { ty: td.ty_a, type_idx: td.idx_a };
+    }
+    return TypeArg { ty: ValType::Int, type_idx: -1 };
+}
+
+pub fn map_key_type(spec: Spec, map_type_idx: i64) -> TypeArg {
+    if map_type_idx < 0 {
+        return TypeArg { ty: ValType::Int, type_idx: -1 };
+    }
+    if spec.type_descs.get(map_type_idx) |td| {
+        return TypeArg { ty: td.ty_a, type_idx: td.idx_a };
+    }
+    return TypeArg { ty: ValType::Int, type_idx: -1 };
+}
+
+pub fn map_val_type(spec: Spec, map_type_idx: i64) -> TypeArg {
+    if map_type_idx < 0 {
+        return TypeArg { ty: ValType::Int, type_idx: -1 };
+    }
+    if spec.type_descs.get(map_type_idx) |td| {
+        return TypeArg { ty: td.ty_b, type_idx: td.idx_b };
+    }
+    return TypeArg { ty: ValType::Int, type_idx: -1 };
 }
 
 /// Looks up a state variable index by name.
@@ -494,14 +818,109 @@ pub fn expr_has_prime(spec: Spec, expr_id: i64) -> bool {
                 return false;
             },
             MapEmpty => return expr_has_prime(spec, node.a),
+            MapPartialEmpty => return false,
+            MapOf => {
+                var k: i64 = 0;
+                while k < node.b * 2 {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_has_prime(spec, aid) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
             SetEmpty => return false,
+            SetOf => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_has_prime(spec, aid) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            SetRange => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            RecordLit => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.field_assigns.at(node.a + k) |fa| {
+                        if expr_has_prime(spec, fa.expr_id) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            RecordUpdate => {
+                if expr_has_prime(spec, node.a) { return true; }
+                var k: i64 = 0;
+                while k < node.c {
+                    if spec.field_assigns.at(node.b + k) |fa| {
+                        if expr_has_prime(spec, fa.expr_id) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            FieldAccess => return expr_has_prime(spec, node.a),
+            TupleLit => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_has_prime(spec, aid) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            TupleIndex => return expr_has_prime(spec, node.a),
+            ListLit => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_has_prime(spec, aid) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            ListRange => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            ListLen => return expr_has_prime(spec, node.a),
+            ListGet => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            ListAppend => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            ListConcat => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            ListSlice => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b) or expr_has_prime(spec, node.c),
+            ListSet => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b) or expr_has_prime(spec, node.c),
             MapGet => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             MapSet => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b) or expr_has_prime(spec, node.c),
+            MapHas => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            MapKeys => return expr_has_prime(spec, node.a),
             SetHas => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             SetAdd => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             SetRemove => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             SetSize => return expr_has_prime(spec, node.a),
             SetSubset => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            SetUnion => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            SetDiff => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            SetInter => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
+            SetPowerset => return expr_has_prime(spec, node.a),
+            SetTuples => {
+                var k: i64 = 0;
+                while k < node.b {
+                    if spec.expr_lists.get(node.a + k) |aid| {
+                        if expr_has_prime(spec, aid) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            ForallColl => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.c),
+            ExistsColl => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.c),
+            CollFold => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b) or expr_has_prime(spec, node.c),
+            CollMap => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.c),
+            CollFilter => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.c),
+            MapBy => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.c),
+            StrLit => return false,
             LetExpr => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             Add => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             Sub => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),

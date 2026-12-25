@@ -126,13 +126,100 @@ fn append_state_brief(
     out.append_bytes(var r, " }");
 }
 
+fn parse_seed_u64(bytes: []u8) -> ?u64 {
+    let n = mem::len(bytes);
+    if n == 0 {
+        return null;
+    }
+    if n > 2 and bytes[0] == 48 and (bytes[1] == 120 or bytes[1] == 88) {
+        if n > 18 {
+            return null;
+        }
+        var val: u64 = 0;
+        var i: i64 = 2;
+        while i < n {
+            let ch = bytes[i];
+            var d: u64 = 0;
+            if ch >= 48 and ch <= 57 {
+                d = cast<u64>(ch - 48);
+            } else if ch >= 97 and ch <= 102 {
+                d = cast<u64>(ch - 87);
+            } else if ch >= 65 and ch <= 70 {
+                d = cast<u64>(ch - 55);
+            } else {
+                return null;
+            }
+            val = val * 16 + d;
+            i = i + 1;
+        }
+        return val;
+    }
+    if n > 19 {
+        return null;
+    }
+    var val: u64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        let ch = bytes[i];
+        if ch < 48 or ch > 57 {
+            return null;
+        }
+        val = val * 10 + cast<u64>(ch - 48);
+        i = i + 1;
+    }
+    return val;
+}
+
+fn expand_itf_path(var r: mem::Region, pattern: []u8, seq: i64, total: i64) -> string::String {
+    if mem::index_of(pattern, "{seq}") |pos| {
+        var out = string::new(var r);
+        if mem::slice(pattern, 0, pos) |pre| {
+            out.append_bytes(var r, pre);
+        }
+        fmt::append_i64(var r, var out, seq);
+        if mem::slice(pattern, pos + 5, mem::len(pattern)) |suf| {
+            out.append_bytes(var r, suf);
+        }
+        return move out;
+    }
+    if total <= 1 {
+        return string::from_bytes(var r, pattern);
+    }
+    var out = string::new(var r);
+    if mem::ends_with(pattern, ".itf.json") {
+        let stem_len = mem::len(pattern) - 9;
+        if mem::slice(pattern, 0, stem_len) |stem| {
+            out.append_bytes(var r, stem);
+        }
+        out.append_byte(var r, 95);
+        fmt::append_i64(var r, var out, seq);
+        out.append_bytes(var r, ".itf.json");
+        return move out;
+    }
+    if mem::ends_with(pattern, ".json") {
+        let stem_len = mem::len(pattern) - 5;
+        if mem::slice(pattern, 0, stem_len) |stem| {
+            out.append_bytes(var r, stem);
+        }
+        out.append_byte(var r, 95);
+        fmt::append_i64(var r, var out, seq);
+        out.append_bytes(var r, ".json");
+        return move out;
+    }
+    out.append_bytes(var r, pattern);
+    out.append_byte(var r, 95);
+    fmt::append_i64(var r, var out, seq);
+    return move out;
+}
+
 fn print_usage(handle: Io) -> io::Error!void {
     try io::write_stdout_line(handle, "Usage:");
     try io::write_stdout_line(handle, "  koto check          <file.koto> [--jobs N] [--max-liveness-edges N] [--html <out.html>] [--cert <out.json>] [--mermaid] [--allow-truncated]");
+    try io::write_stdout_line(handle, "  koto test           <file.koto> [--filter <substr>]");
     try io::write_stdout_line(handle, "  koto suite          <manifest.txt> [--target <name>]... [--max-liveness-edges N] [--allow-truncated] [target...]");
     try io::write_stdout_line(handle, "  koto discover       <file.koto> [--jobs N] [--cert <out.json>] [--emit-num <out.koto>]");
-    try io::write_stdout_line(handle, "  koto sim            <file.koto> [--seed N] [--count N] [--steps N]");
-    try io::write_stdout_line(handle, "  koto trace          <file.koto> [--seed N] [--count N] [--steps N] [-o <out.json>]");
+    try io::write_stdout_line(handle, "  koto sim            <file.koto> [--init <name>] [--step <name>] [--mutant <name>] [--invariant <name|none>] [--witnesses <w>...] [--seed N|0xH] [--max-samples N] [--max-steps N] [--n-traces N] [--out-itf <path>] [--out-json <path>] [--json]");
+    try io::write_stdout_line(handle, "  koto trace          <file.koto> [--init <name>] [--step <name>] [--mutant <name>] [--seed N|0xH] [--count N] [--steps N] [--itf] [-o <out.json>]");
     try io::write_stdout_line(handle, "  koto smt2           <file.koto> [-o <out.smt2>]");
     try io::write_stdout_line(handle, "  koto export-cert    <file.koto> [--jobs N] [-o <out.json>]");
     try io::write_stdout_line(handle, "  koto import-machine [--check] [--module] <table.json|-> <out1.koto> [<out2.koto> ...]");
@@ -447,13 +534,14 @@ fn main() -> io::Error!process::ExitStatus {
         }
 
         let is_check = mem::equal_bytes(cmd_bytes, "check");
+        let is_test = mem::equal_bytes(cmd_bytes, "test");
         let is_discover = mem::equal_bytes(cmd_bytes, "discover");
         let is_trace = mem::equal_bytes(cmd_bytes, "trace");
         let is_sim = mem::equal_bytes(cmd_bytes, "sim");
         let is_smt2 = mem::equal_bytes(cmd_bytes, "smt2");
         let is_cert = mem::equal_bytes(cmd_bytes, "export-cert");
         var start_idx: i64 = 0;
-        if is_check or is_discover or is_trace or is_sim or is_smt2 or is_cert {
+        if is_check or is_test or is_discover or is_trace or is_sim or is_smt2 or is_cert {
             start_idx = 1;
         } else if !mem::ends_with(cmd_bytes, ".koto") and !mem::ends_with(cmd_bytes, ".kspec") {
             try io::write_stderr(handle, "error: unknown subcommand ");
@@ -467,12 +555,23 @@ fn main() -> io::Error!process::ExitStatus {
         var cert_path = string::new(var r);
         var emit_num_path = string::new(var r);
         var out_path = string::new(var r);
+        var out_itf_path = string::new(var r);
+        var out_json_path = string::new(var r);
+        var sim_init_name = string::new(var r);
+        var sim_step_name = string::new(var r);
+        var sim_mutant_name = string::new(var r);
+        var sim_inv_name = string::new(var r);
+        var sim_witnesses = array::new<string::String>(var r);
+        var test_filter = string::new(var r);
         var emit_mermaid = false;
+        var emit_json = false;
+        var emit_itf = false;
         var allow_truncated = false;
         var max_liveness_edges: i64 = 0;
-        var seed: i64 = 1;
+        var seed_u64: u64 = 1;
         var count: i64 = 100;
         var steps: i64 = 25;
+        var n_traces: i64 = 0;
         var jobs: i64 = 1;
 
         var i = start_idx;
@@ -531,11 +630,97 @@ fn main() -> io::Error!process::ExitStatus {
                     try io::write_stderr_line(handle, "error: missing argument for -o");
                     return process::ExitStatus::Specific(2);
                 }
+            } else if mem::equal_bytes(s, "--out-itf") {
+                i = i + 1;
+                if argv.at(i) |op| {
+                    out_itf_path.clear();
+                    out_itf_path.append_bytes(var r, op.as_bytes());
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --out-itf");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--out-json") {
+                i = i + 1;
+                if argv.at(i) |op| {
+                    out_json_path.clear();
+                    out_json_path.append_bytes(var r, op.as_bytes());
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --out-json");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--init") {
+                i = i + 1;
+                if argv.at(i) |iv| {
+                    sim_init_name.clear();
+                    sim_init_name.append_bytes(var r, iv.as_bytes());
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --init");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--step") {
+                i = i + 1;
+                if argv.at(i) |sv| {
+                    sim_step_name.clear();
+                    sim_step_name.append_bytes(var r, sv.as_bytes());
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --step");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--mutant") {
+                i = i + 1;
+                if argv.at(i) |mv| {
+                    sim_mutant_name.clear();
+                    sim_mutant_name.append_bytes(var r, mv.as_bytes());
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --mutant");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--invariant") or mem::equal_bytes(s, "--inv") {
+                i = i + 1;
+                if argv.at(i) |iv| {
+                    sim_inv_name.clear();
+                    sim_inv_name.append_bytes(var r, iv.as_bytes());
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --invariant");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--filter") {
+                i = i + 1;
+                if argv.at(i) |fv| {
+                    test_filter.clear();
+                    test_filter.append_bytes(var r, fv.as_bytes());
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --filter");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--witnesses") or mem::equal_bytes(s, "--witness") {
+                var added_w: i64 = 0;
+                while argv.at(i + 1) |nxt| {
+                    let nb = nxt.as_bytes();
+                    if (mem::len(nb) > 0 and nb[0] == 45)
+                        or (spec_path.len() == 0 and (mem::ends_with(nb, ".koto") or mem::ends_with(nb, ".kspec")))
+                    {
+                        break;
+                    }
+                    i = i + 1;
+                    let parts = split_comma_names(var r, nb);
+                    var pi: i64 = 0;
+                    while parts.at(pi) |pt| {
+                        let cp = string::from_bytes(var r, pt.as_bytes());
+                        sim_witnesses.push(var r, move cp);
+                        added_w = added_w + 1;
+                        pi = pi + 1;
+                    }
+                }
+                if added_w == 0 {
+                    try io::write_stderr_line(handle, "error: missing argument for --witnesses");
+                    return process::ExitStatus::Specific(2);
+                }
             } else if mem::equal_bytes(s, "--seed") {
                 i = i + 1;
                 if argv.at(i) |sv| {
-                    if parse_strict_i64(sv.as_bytes()) |v| {
-                        seed = v;
+                    if parse_seed_u64(sv.as_bytes()) |v| {
+                        seed_u64 = v;
                     } else {
                         try io::write_stderr_line(handle, "error: invalid integer for --seed");
                         return process::ExitStatus::Specific(2);
@@ -544,32 +729,49 @@ fn main() -> io::Error!process::ExitStatus {
                     try io::write_stderr_line(handle, "error: missing argument for --seed");
                     return process::ExitStatus::Specific(2);
                 }
-            } else if mem::equal_bytes(s, "--count") {
+            } else if mem::equal_bytes(s, "--count") or mem::equal_bytes(s, "--max-samples") {
                 i = i + 1;
                 if argv.at(i) |cv| {
                     if parse_strict_i64(cv.as_bytes()) |v| {
                         count = v;
                     } else {
-                        try io::write_stderr_line(handle, "error: invalid integer for --count");
+                        try io::write_stderr_line(handle, "error: invalid integer for --max-samples");
                         return process::ExitStatus::Specific(2);
                     }
                 } else {
-                    try io::write_stderr_line(handle, "error: missing argument for --count");
+                    try io::write_stderr_line(handle, "error: missing argument for --max-samples");
                     return process::ExitStatus::Specific(2);
                 }
-            } else if mem::equal_bytes(s, "--steps") {
+            } else if mem::equal_bytes(s, "--steps") or mem::equal_bytes(s, "--max-steps") {
                 i = i + 1;
                 if argv.at(i) |sv| {
                     if parse_strict_i64(sv.as_bytes()) |v| {
                         steps = v;
                     } else {
-                        try io::write_stderr_line(handle, "error: invalid integer for --steps");
+                        try io::write_stderr_line(handle, "error: invalid integer for --max-steps");
                         return process::ExitStatus::Specific(2);
                     }
                 } else {
-                    try io::write_stderr_line(handle, "error: missing argument for --steps");
+                    try io::write_stderr_line(handle, "error: missing argument for --max-steps");
                     return process::ExitStatus::Specific(2);
                 }
+            } else if mem::equal_bytes(s, "--n-traces") {
+                i = i + 1;
+                if argv.at(i) |nv| {
+                    if parse_strict_i64(nv.as_bytes()) |v| {
+                        n_traces = v;
+                    } else {
+                        try io::write_stderr_line(handle, "error: invalid integer for --n-traces");
+                        return process::ExitStatus::Specific(2);
+                    }
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --n-traces");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--json") {
+                emit_json = true;
+            } else if mem::equal_bytes(s, "--itf") {
+                emit_itf = true;
             } else if mem::equal_bytes(s, "--mermaid") {
                 emit_mermaid = true;
             } else if mem::equal_bytes(s, "--allow-truncated") {
@@ -843,9 +1045,158 @@ fn main() -> io::Error!process::ExitStatus {
             return process::ExitStatus::Specific(2);
         }
 
-        if is_sim {
+        if is_test {
             let t0 = time::monotonic_millis(handle);
-            let cov = sim::run_guided_sim(var r, parsed.spec, cast<u64>(seed), count, steps);
+            let trep = eval::run_spec_tests(var r, parsed.spec, test_filter.as_bytes());
+            let elapsed = time::monotonic_millis(handle) - t0;
+            var summary = string::new(var r);
+            summary.append_bytes(var r, "test ");
+            summary.append_bytes(var r, parsed.spec.name.as_bytes());
+            summary.append_bytes(var r, " (");
+            fmt::append_i64(var r, var summary, trep.passed);
+            summary.append_bytes(var r, " passed, ");
+            fmt::append_i64(var r, var summary, trep.failed);
+            summary.append_bytes(var r, " failed, ");
+            fmt::append_i64(var r, var summary, elapsed);
+            summary.append_bytes(var r, "ms)\n");
+            var ti: i64 = 0;
+            while trep.results.at(ti) |tr| {
+                summary.append_bytes(var r, if tr.passed { "  PASS  " } else { "  FAIL  " });
+                summary.append_bytes(var r, tr.name.as_bytes());
+                if !tr.passed and tr.error_msg.len() > 0 {
+                    summary.append_bytes(var r, "  (");
+                    summary.append_bytes(var r, tr.error_msg.as_bytes());
+                    summary.append_byte(var r, 41);
+                }
+                summary.append_byte(var r, 10);
+                ti = ti + 1;
+            }
+            try io::write_stdout(handle, summary.as_bytes());
+            if trep.ok {
+                return process::ExitStatus::Specific(0);
+            }
+            return process::ExitStatus::Specific(1);
+        }
+
+        if is_sim {
+            let use_lazy = eval::spec_has_lazy_constructs(parsed.spec)
+                or sim_init_name.len() > 0
+                or sim_step_name.len() > 0
+                or sim_mutant_name.len() > 0
+                or sim_inv_name.len() > 0
+                or sim_witnesses.len() > 0
+                or out_itf_path.len() > 0
+                or out_json_path.len() > 0
+                or emit_json
+                or n_traces > 0;
+            if use_lazy {
+                var want_traces = n_traces;
+                if want_traces <= 0 and (out_itf_path.len() > 0 or out_json_path.len() > 0 or emit_json) {
+                    want_traces = 1;
+                }
+                let lcfg = sim::LazySimConfig {
+                    seed: seed_u64,
+                    max_samples: count,
+                    max_steps: steps,
+                    init_name: move sim_init_name,
+                    step_name: move sim_step_name,
+                    mutant_name: move sim_mutant_name,
+                    inv_name: move sim_inv_name,
+                    witness_names: move sim_witnesses,
+                    n_traces: want_traces,
+                    capture_itf: out_itf_path.len() > 0,
+                    capture_json_traces: out_json_path.len() > 0 or emit_json or out_path.len() > 0,
+                };
+                let t0 = time::monotonic_millis(handle);
+                let lres = sim::run_lazy_sim(var r, parsed.spec, lcfg);
+                let elapsed = time::monotonic_millis(handle) - t0;
+
+                if out_itf_path.len() > 0 {
+                    let n_itf = lres.itf_traces.len();
+                    var ti: i64 = 0;
+                    while lres.itf_traces.at(ti) |itf| {
+                        let fpath = expand_itf_path(var r, out_itf_path.as_bytes(), ti, n_itf);
+                        if fs::write_file(handle, fpath.as_bytes(), itf.as_bytes()) {
+                        } else |_| {
+                            try io::write_stderr(handle, "error: failed to write ITF trace: ");
+                            try io::write_stderr_line(handle, fpath.as_bytes());
+                            return process::ExitStatus::Specific(2);
+                        }
+                        ti = ti + 1;
+                    }
+                }
+
+                let out_json_b = out_json_path.as_bytes();
+                let out_path_b = out_path.as_bytes();
+                let json_dest = if out_json_path.len() > 0 { out_json_b } else { out_path_b };
+                if mem::len(json_dest) > 0 or emit_json {
+                    let jout = sim::lazy_sim_to_json(var r, parsed.spec, lres, elapsed);
+                    if mem::len(json_dest) > 0 {
+                        if fs::write_file(handle, json_dest, jout.as_bytes()) {
+                        } else |_| {
+                            try io::write_stderr_line(handle, "error: failed to write JSON sim output");
+                            return process::ExitStatus::Specific(2);
+                        }
+                    }
+                    if emit_json {
+                        try io::write_stdout(handle, jout.as_bytes());
+                        if lres.ok { return process::ExitStatus::Specific(0); }
+                        return process::ExitStatus::Specific(1);
+                    }
+                }
+
+                var summary = string::new(var r);
+                summary.append_bytes(var r, "sim ");
+                summary.append_bytes(var r, parsed.spec.name.as_bytes());
+                summary.append_bytes(var r, " (");
+                fmt::append_i64(var r, var summary, lres.samples_run);
+                summary.append_bytes(var r, " samples, ");
+                fmt::append_i64(var r, var summary, lres.total_steps);
+                summary.append_bytes(var r, " steps, ");
+                fmt::append_i64(var r, var summary, elapsed);
+                summary.append_bytes(var r, "ms)\n");
+                if lres.error_msg.len() > 0 {
+                    summary.append_bytes(var r, "  error     ");
+                    summary.append_bytes(var r, lres.error_msg.as_bytes());
+                    summary.append_byte(var r, 10);
+                }
+                var wi: i64 = 0;
+                while lres.witness_hits.at(wi) |wh| {
+                    summary.append_bytes(var r, "  witness   ");
+                    summary.append_bytes(var r, wh.name.as_bytes());
+                    summary.append_bytes(var r, "  hits=");
+                    fmt::append_i64(var r, var summary, wh.hits);
+                    summary.append_byte(var r, 10);
+                    wi = wi + 1;
+                }
+                summary.append_bytes(var r, "  violations ");
+                fmt::append_i64(var r, var summary, lres.inv_violations);
+                summary.append_byte(var r, 10);
+                if lres.inv_violations > 0 {
+                    summary.append_bytes(var r, "  first_violation  ");
+                    summary.append_bytes(var r, lres.first_violation_inv.as_bytes());
+                    summary.append_byte(var r, 10);
+                    var ti: i64 = 0;
+                    while lres.first_violation_trace.at(ti) |ts| {
+                        summary.append_bytes(var r, "    [");
+                        fmt::append_i64(var r, var summary, ti);
+                        summary.append_bytes(var r, "] ");
+                        summary.append_bytes(var r, ts.action_label.as_bytes());
+                        summary.append_bytes(var r, " -> ");
+                        append_state_brief(var r, var summary, parsed.spec, lres.first_violation_heap, ts.vals);
+                        summary.append_byte(var r, 10);
+                        ti = ti + 1;
+                    }
+                }
+                try io::write_stdout(handle, summary.as_bytes());
+                if lres.ok {
+                    return process::ExitStatus::Specific(0);
+                }
+                return process::ExitStatus::Specific(1);
+            }
+
+            let t0 = time::monotonic_millis(handle);
+            let cov = sim::run_guided_sim(var r, parsed.spec, seed_u64, count, steps);
             let elapsed = time::monotonic_millis(handle) - t0;
             var summary = string::new(var r);
             summary.append_bytes(var r, "sim ");
@@ -912,7 +1263,63 @@ fn main() -> io::Error!process::ExitStatus {
         }
 
         if is_trace {
-            let suite = sim::generate_traces(var r, parsed.spec, cast<u64>(seed), count, steps);
+            if eval::spec_has_lazy_constructs(parsed.spec) or emit_itf or out_itf_path.len() > 0 or sim_init_name.len() > 0 or sim_step_name.len() > 0 or sim_mutant_name.len() > 0 {
+                let want_n = if n_traces > 0 { n_traces } else { count };
+                let lcfg = sim::LazySimConfig {
+                    seed: seed_u64,
+                    max_samples: want_n,
+                    max_steps: steps,
+                    init_name: move sim_init_name,
+                    step_name: move sim_step_name,
+                    mutant_name: move sim_mutant_name,
+                    inv_name: string::from_bytes(var r, "none"),
+                    witness_names: array::new<string::String>(var r),
+                    n_traces: want_n,
+                    capture_itf: emit_itf or out_itf_path.len() > 0,
+                    capture_json_traces: !(emit_itf or out_itf_path.len() > 0),
+                };
+                let lres = sim::run_lazy_sim(var r, parsed.spec, lcfg);
+                if lres.error_msg.len() > 0 {
+                    try io::write_stderr(handle, "error: ");
+                    try io::write_stderr_line(handle, lres.error_msg.as_bytes());
+                    return process::ExitStatus::Specific(1);
+                }
+                if emit_itf or out_itf_path.len() > 0 {
+                    let out_itf_b = out_itf_path.as_bytes();
+                    let out_path_b = out_path.as_bytes();
+                    let dest = if out_itf_path.len() > 0 { out_itf_b } else { out_path_b };
+                    if mem::len(dest) > 0 {
+                        let n_itf = lres.itf_traces.len();
+                        var ti: i64 = 0;
+                        while lres.itf_traces.at(ti) |itf| {
+                            let fpath = expand_itf_path(var r, dest, ti, n_itf);
+                            if fs::write_file(handle, fpath.as_bytes(), itf.as_bytes()) {
+                            } else |_| {
+                                try io::write_stderr_line(handle, "error: failed to write ITF trace");
+                                return process::ExitStatus::Specific(2);
+                            }
+                            ti = ti + 1;
+                        }
+                        return process::ExitStatus::Specific(0);
+                    }
+                    if lres.itf_traces.at(0) |itf0| {
+                        try io::write_stdout(handle, itf0.as_bytes());
+                    }
+                    return process::ExitStatus::Specific(0);
+                }
+                let jout = sim::lazy_sim_to_json(var r, parsed.spec, lres, 0);
+                if out_path.len() > 0 {
+                    if fs::write_file(handle, out_path.as_bytes(), jout.as_bytes()) {
+                        return process::ExitStatus::Specific(0);
+                    } else |_| {
+                        try io::write_stderr_line(handle, "error: failed to write trace file");
+                        return process::ExitStatus::Specific(2);
+                    }
+                }
+                try io::write_stdout(handle, jout.as_bytes());
+                return process::ExitStatus::Specific(0);
+            }
+            let suite = sim::generate_traces(var r, parsed.spec, seed_u64, count, steps);
             let json_out = sim::suite_to_json(var r, parsed.spec, suite);
             if out_path.len() > 0 {
                 if fs::write_file(handle, out_path.as_bytes(), json_out.as_bytes()) {

@@ -1369,6 +1369,7 @@ fn push_sym_name_to_env(
         },
         MapInt => map_names.push(var r, move nm),
         SetInt => set_names.push(var r, move nm),
+        _ => {},
     }
 }
 
@@ -1570,6 +1571,7 @@ fn infer_lowered_expr_type(
                 }
                 return ExprTypeInfo { ty: ast::ValType::Int, type_idx: -1 };
             },
+            _ => return ExprTypeInfo { ty: ast::ValType::Int, type_idx: -1 },
         }
     }
     return ExprTypeInfo { ty: ast::ValType::Int, type_idx: -1 };
@@ -1603,6 +1605,10 @@ fn make_type_default_expr(
                     ci = ci + 1;
                 }
             }
+            lctx.unlowerable = true;
+            return push_sym_node(var r, var exprs, ast::ExprKind::IntLit, 0, -1, -1, -1, "", "");
+        },
+        _ => {
             lctx.unlowerable = true;
             return push_sym_node(var r, var exprs, ast::ExprKind::IntLit, 0, -1, -1, -1, "", "");
         },
@@ -2772,6 +2778,22 @@ fn flatten_stmt_mode(
                     i = i + 1;
                 }
                 return move merged;
+            },
+            _ => {
+                var out = array::new<SymPath>(var r);
+                var i: i64 = 0;
+                while paths.at(i) |pt| {
+                    let np = SymPath {
+                        conds: clone_i64_array(var r, pt.conds),
+                        skipped_conds: clone_i64_array(var r, pt.skipped_conds),
+                        next_slots: clone_i64_array(var r, pt.next_slots),
+                        binds: clone_bindings(var r, pt.binds),
+                        unlowerable: true,
+                    };
+                    out.push(var r, move np);
+                    i = i + 1;
+                }
+                return move out;
             },
         }
     }
@@ -5032,6 +5054,7 @@ fn read_decl_vals(
             Enum => { if out.enum_sol.get(ei) |x| { v = if x >= 0 { x } else { 0 }; } ei = ei + 1; },
             MapInt => { v = 0; },
             SetInt => { v = 0; },
+            _ => { v = 0; },
         }
         dest.push(var r, v);
         k = k + 1;
@@ -5858,6 +5881,22 @@ fn flatten_stmt_sliced(
                     i = i + 1;
                 }
                 return move merged;
+            },
+            _ => {
+                var out = array::new<SymPath>(var r);
+                var i: i64 = 0;
+                while paths.at(i) |pt| {
+                    let np = SymPath {
+                        conds: clone_i64_array(var r, pt.conds),
+                        skipped_conds: clone_i64_array(var r, pt.skipped_conds),
+                        next_slots: clone_i64_array(var r, pt.next_slots),
+                        binds: clone_bindings(var r, pt.binds),
+                        unlowerable: true,
+                    };
+                    out.push(var r, move np);
+                    i = i + 1;
+                }
+                return move out;
             },
         }
     }

@@ -1333,3 +1333,312 @@ test "Phase A: multi-expect_fail, set_subset, and count aggregation without vari
         }
     }
 }
+
+test "phase b: no_deadlock 1-bit fast path" {
+    region r(mem::page_backing()) {
+        let ok_src =
+            \\spec NoDeadlockFastOk
+            \\var x: int
+            \\init { x == 0 }
+            \\action inc {
+            \\    x' = if x < 3 { x + 1 } else { 0 }
+            \\}
+            \\action stay {
+            \\    x' = x
+            \\}
+            \\liveness no_deadlock { no_deadlock }
+        ;
+        var p1 = parser::parse(var r, ok_src);
+        testing::expect(p1.ok);
+        testing::expect(check::check_spec(var r, var p1.spec).ok);
+        p1.spec.explore_max_liveness_edges = 1;
+        let e1 = eval::explore(var r, p1.spec);
+        testing::expect(!e1.eval_error);
+        testing::expect(!e1.truncated);
+        testing::expect_equal<i64>(4, e1.nodes.len());
+        testing::expect(e1.total_edges >= 8);
+        testing::expect_equal<i64>(1, e1.liveness_results.len());
+        if e1.liveness_results.at(0) |lr| {
+            testing::expect(lr.passed);
+            testing::expect(!lr.incomplete);
+            testing::expect(!lr.is_deadlock);
+        }
+
+        let dead_src =
+            \\spec NoDeadlockFastFail
+            \\var x: int
+            \\init { x == 0 }
+            \\action inc {
+            \\    require x < 2
+            \\    x' = x + 1
+            \\}
+            \\liveness no_deadlock { no_deadlock }
+        ;
+        var p2 = parser::parse(var r, dead_src);
+        testing::expect(p2.ok);
+        testing::expect(check::check_spec(var r, var p2.spec).ok);
+        p2.spec.explore_max_liveness_edges = 1;
+        let e2 = eval::explore(var r, p2.spec);
+        testing::expect(!e2.eval_error);
+        testing::expect(!e2.truncated);
+        testing::expect_equal<i64>(1, e2.liveness_results.len());
+        if e2.liveness_results.at(0) |lr| {
+            testing::expect(!lr.passed);
+            testing::expect(lr.is_deadlock);
+            testing::expect_equal<i64>(3, lr.trace.len());
+        }
+    }
+}
+
+test "phase b: functional primitives and koto test runner" {
+    region r(mem::page_backing()) {
+        let src =
+            \\spec FuncPrimitives
+            \\enum Color { Red, Green, Blue }
+            \\data Opt { None, Some(v: int) }
+            \\struct Entry {
+            \\    name: str,
+            \\    score: int,
+            \\    tags: set<str>,
+            \\}
+            \\const BASE: int = 10
+            \\const TAGS: set<str> = set_of("a", "b")
+            \\const ITEMS: list<int> = [1, 2, 3, 4]
+            \\def sum_list(xs: list<int>) -> int {
+            \\    fold(xs, 0, (acc, x) => acc + x)
+            \\}
+            \\def evens(xs: list<int>) -> list<int> {
+            \\    filter(xs, x => x % 2 == 0)
+            \\}
+            \\def doubled(xs: list<int>) -> list<int> {
+            \\    map(xs, x => x * 2)
+            \\}
+            \\var cur: Entry
+            \\var log: list<int>
+            \\var tbl: map<str, int>
+            \\var pair: (str, int)
+            \\init {
+            \\    cur' = Entry { name: "init", score: BASE, tags: TAGS }
+            \\    log' = [BASE]
+            \\    tbl' = map_of("init" => BASE)
+            \\    pair' = ("init", 0)
+            \\}
+            \\action bump(delta: int) {
+            \\    cur' = { ...cur, score: cur.score + delta }
+            \\    log' = list_append(log, cur.score + delta)
+            \\    tbl' = map_set(tbl, "last", cur.score + delta)
+            \\    pair' = (cur.name, pair.1 + 1)
+            \\}
+            \\test pure_collections {
+            \\    expect sum_list(ITEMS) == 10
+            \\    expect list_len(evens(ITEMS)) == 2
+            \\    expect list_get(doubled(ITEMS), 2) == 6
+            \\    expect list_len(list_concat([1, 2], [3])) == 3
+            \\    expect list_len(list_slice(ITEMS, 1, 3)) == 2
+            \\    expect list_get(list_set(ITEMS, 1, 99), 1) == 99
+            \\    expect list_len(list_range(0, 5)) == 5
+            \\    expect set_size(set_union(set_of("a"), set_of("b", "c"))) == 3
+            \\    expect set_size(set_diff(set_of("a", "b"), set_of("b"))) == 1
+            \\    expect set_size(set_inter(set_of("a", "b"), set_of("b", "c"))) == 1
+            \\    expect set_size(set_powerset(set_of(1, 2))) == 4
+            \\    expect set_size(set_tuples(set_of(1, 2), set_of("x", "y"))) == 4
+            \\    let m0 = map_empty<str, int>()
+            \\    let m1 = map_set(m0, "zero", 0)
+            \\    expect map_has(m1, "zero")
+            \\    expect !map_has(m1, "missing")
+            \\    expect set_size(map_keys(m1)) == 1
+            \\    let m2 = map_by(set_range(1, 3), k => k * 10)
+            \\    expect map_get(m2, 2) == 20
+            \\    expect forall x in set_range(1, 4): x > 0
+            \\    expect exists x in ITEMS: x == 3
+            \\}
+            \\test stateful_trace {
+            \\    init
+            \\    expect cur.name == "init"
+            \\    expect cur.score == 10
+            \\    bump(5)
+            \\    expect cur.score == 15
+            \\    expect list_len(log) == 2
+            \\    expect map_get(tbl, "last") == 15
+            \\    expect pair.1 == 1
+            \\}
+            \\test expected_failure_case {
+            \\    init
+            \\    expect cur.score == 999
+            \\}
+        ;
+        var p = parser::parse(var r, src);
+        testing::expect(p.ok);
+        let ck = check::check_spec(var r, var p.spec);
+        testing::expect(ck.ok);
+        let trep = eval::run_spec_tests(var r, p.spec, "");
+        testing::expect(!trep.ok);
+        testing::expect_equal<i64>(2, trep.passed);
+        testing::expect_equal<i64>(1, trep.failed);
+
+        let filt = eval::run_spec_tests(var r, p.spec, "stateful");
+        testing::expect(filt.ok);
+        testing::expect_equal<i64>(1, filt.passed);
+        testing::expect_equal<i64>(0, filt.failed);
+    }
+}
+
+test "phase b: lazy nondet simulator, witnesses, mutants, and ITF JSON" {
+    region r(mem::page_backing()) {
+        let src =
+            \\spec LazyNondetDemo
+            \\enum Mode { Safe, Risky }
+            \\data Tag { Empty, Val(x: int) }
+            \\struct StateRec {
+            \\    mode: Mode,
+            \\    bits: int,
+            \\}
+            \\var st: StateRec
+            \\var tag: Tag
+            \\var seen: set<int>
+            \\var hist: list<int>
+            \\var kv: map<str, int>
+            \\init initSafe {
+            \\    st' = StateRec { mode: Mode::Safe, bits: 0 }
+            \\    tag' = Tag::Empty
+            \\    seen' = set_empty()
+            \\    hist' = []
+            \\    kv' = map_empty()
+            \\}
+            \\init initRisky {
+            \\    st' = StateRec { mode: Mode::Risky, bits: 0 }
+            \\    tag' = Tag::Val(1)
+            \\    seen' = set_of(1)
+            \\    hist' = [1]
+            \\    kv' = map_of("k" => 1)
+            \\}
+            \\action step {
+            \\    nondet b0 in 0..1
+            \\    nondet b1 in 0..1
+            \\    nondet b2 in 0..1
+            \\    nondet b3 in 0..1
+            \\    nondet b4 in 0..1
+            \\    nondet b5 in 0..1
+            \\    nondet b6 in 0..1
+            \\    nondet b7 in 0..1
+            \\    nondet b8 in 0..1
+            \\    nondet b9 in 0..1
+            \\    nondet b10 in 0..1
+            \\    nondet b11 in 0..1
+            \\    nondet b12 in 0..1
+            \\    nondet b13 in 0..1
+            \\    nondet b14 in 0..1
+            \\    nondet b15 in 0..1
+            \\    nondet b16 in 0..1
+            \\    nondet b17 in 0..1
+            \\    nondet b18 in 0..1
+            \\    nondet b19 in 0..1
+            \\    nondet b20 in 0..1
+            \\    nondet b21 in 0..1
+            \\    nondet b22 in 0..1
+            \\    nondet b23 in 0..1
+            \\    nondet b24 in 0..1
+            \\    nondet b25 in 0..1
+            \\    nondet b26 in 0..1
+            \\    nondet b27 in 0..1
+            \\    nondet b28 in 0..1
+            \\    nondet b29 in 0..1
+            \\    nondet b30 in 0..1
+            \\    nondet b31 in 0..1
+            \\    let s = b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+            \\        + b8 + b9 + b10 + b11 + b12 + b13 + b14 + b15
+            \\        + b16 + b17 + b18 + b19 + b20 + b21 + b22 + b23
+            \\        + b24 + b25 + b26 + b27 + b28 + b29 + b30 + b31
+            \\    any {
+            \\        {
+            \\            st' = { ...st, bits: s }
+            \\            tag' = Tag::Val(s)
+            \\            seen' = set_add(seen, s)
+            \\            hist' = list_append(hist, s)
+            \\            kv' = map_set(kv, "last", s)
+            \\        }
+            \\    }
+            \\}
+            \\action badStep {
+            \\    st' = { ...st, bits: -1 }
+            \\}
+            \\invariant soundness { st.bits >= 0 and st.bits <= 32 }
+            \\reach witnessHigh { st.bits >= 18 }
+            \\reach witnessImpossible { st.bits > 100 }
+        ;
+        var p = parser::parse(var r, src);
+        testing::expect(p.ok);
+        testing::expect(check::check_spec(var r, var p.spec).ok);
+
+        var wits = array::new<string::String>(var r);
+        let w1 = string::from_bytes(var r, "witnessHigh");
+        wits.push(var r, move w1);
+        let cfg1 = sim::LazySimConfig {
+            seed: 1,
+            max_samples: 80,
+            max_steps: 4,
+            init_name: string::from_bytes(var r, "initSafe"),
+            step_name: string::from_bytes(var r, "step"),
+            mutant_name: string::new(var r),
+            inv_name: string::from_bytes(var r, "soundness"),
+            witness_names: move wits,
+            n_traces: 2,
+            capture_itf: true,
+            capture_json_traces: true,
+        };
+        let res1 = sim::run_lazy_sim(var r, p.spec, cfg1);
+        testing::expect(res1.ok);
+        testing::expect_equal<i64>(80, res1.samples_run);
+        testing::expect_equal<i64>(0, res1.inv_violations);
+        testing::expect(res1.all_witnesses_hit);
+        testing::expect_equal<i64>(2, res1.itf_traces.len());
+        if res1.itf_traces.at(0) |itf0| {
+            testing::expect(mem::contains(itf0.as_bytes(), "\"format\":\"ITF\""));
+            testing::expect(mem::contains(itf0.as_bytes(), "\"#bigint\":"));
+            testing::expect(mem::contains(itf0.as_bytes(), "\"#set\":"));
+            testing::expect(mem::contains(itf0.as_bytes(), "\"#map\":"));
+            testing::expect(mem::contains(itf0.as_bytes(), "\"tag\":\"Safe\""));
+        }
+        let j1 = sim::lazy_sim_to_json(var r, p.spec, res1, 1);
+        testing::expect(mem::contains(j1.as_bytes(), "\"ok\":true"));
+
+        var wits_imp = array::new<string::String>(var r);
+        let w2 = string::from_bytes(var r, "witnessImpossible");
+        wits_imp.push(var r, move w2);
+        let cfg2 = sim::LazySimConfig {
+            seed: 2,
+            max_samples: 10,
+            max_steps: 2,
+            init_name: string::from_bytes(var r, "initRisky"),
+            step_name: string::from_bytes(var r, "step"),
+            mutant_name: string::new(var r),
+            inv_name: string::from_bytes(var r, "soundness"),
+            witness_names: move wits_imp,
+            n_traces: 0,
+            capture_itf: false,
+            capture_json_traces: false,
+        };
+        let res2 = sim::run_lazy_sim(var r, p.spec, cfg2);
+        testing::expect(!res2.ok);
+        testing::expect(!res2.all_witnesses_hit);
+        testing::expect_equal<i64>(0, res2.inv_violations);
+
+        let cfg3 = sim::LazySimConfig {
+            seed: 2,
+            max_samples: 10,
+            max_steps: 2,
+            init_name: string::from_bytes(var r, "initSafe"),
+            step_name: string::from_bytes(var r, "badStep"),
+            mutant_name: string::new(var r),
+            inv_name: string::from_bytes(var r, "soundness"),
+            witness_names: array::new<string::String>(var r),
+            n_traces: 0,
+            capture_itf: false,
+            capture_json_traces: false,
+        };
+        let res3 = sim::run_lazy_sim(var r, p.spec, cfg3);
+        testing::expect(!res3.ok);
+        testing::expect(res3.inv_violations > 0);
+        testing::expect(mem::equal_bytes(res3.first_violation_inv.as_bytes(), "soundness"));
+    }
+}

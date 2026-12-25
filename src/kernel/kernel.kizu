@@ -417,6 +417,7 @@ fn append_spec_sexpr(var r: mem::Region, spec: ast::Spec, eid: i64, var out: str
                 }
                 out.append_byte(var r, 41);
             },
+            _ => out.append_bytes(var r, "(ext)"),
         }
     }
 }

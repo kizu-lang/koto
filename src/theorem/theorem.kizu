@@ -683,6 +683,7 @@ fn append_sexpr(var r: mem::Region, spec: ast::Spec, wa: WorkArena, eid: i64, va
                 }
                 out.append_byte(var r, 41);
             },
+            _ => out.append_bytes(var r, "(ext)"),
         }
     }
 }
@@ -1157,6 +1158,7 @@ fn typecheck_expr(
                 }
                 return ret_t;
             },
+            _ => return bad_inferred(),
         }
     }
     return bad_inferred();
