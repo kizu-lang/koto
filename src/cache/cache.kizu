@@ -1,12 +1,10 @@
 import koto::loader;
 import std::array;
 import std::crypto;
-import std::fmt;
 import std::fs;
 import std::mem;
 import std::process;
 import std::string;
-import std::time;
 
 const cache_format_tag = "koto-cache-v1";
 const file_deps_tag = "koto-file-deps-v1";
@@ -16,6 +14,7 @@ const max_detail_len: i64 = 96;
 const min_entry_bytes: i64 = 41;
 const max_cache_file_bytes: i64 = 2 * 1024 * 1024;
 const max_bin_read_bytes: i64 = 64 * 1024 * 1024;
+const tick_renorm_threshold: u64 = 18446744073708551615;
 
 pub struct CacheEntry {
     pub digest: [32]u8,
@@ -50,6 +49,38 @@ fn empty_bin_identity() -> BinaryIdentity {
         mtime_ms: 0,
         digest: [32]u8{},
     };
+}
+
+pub fn normalize_jobs(jobs: i64) -> i64 {
+    if jobs < 1 {
+        return 1;
+    }
+    if jobs > 4 {
+        return 4;
+    }
+    return jobs;
+}
+
+pub fn has_output_side_effects(
+    html_path: []u8,
+    cert_path: []u8,
+    emit_num_path: []u8,
+    out_path: []u8,
+    out_itf_path: []u8,
+    out_json_path: []u8,
+    emit_mermaid: bool,
+    emit_json: bool,
+    emit_itf: bool,
+) -> bool {
+    return mem::len(html_path) > 0
+        or mem::len(cert_path) > 0
+        or mem::len(emit_num_path) > 0
+        or mem::len(out_path) > 0
+        or mem::len(out_itf_path) > 0
+        or mem::len(out_json_path) > 0
+        or emit_mermaid
+        or emit_json
+        or emit_itf;
 }
 
 fn absorb_u8(var h: crypto::Blake3, v: u8) -> void {
@@ -221,6 +252,7 @@ pub fn compute_file_deps_digest(var r: mem::Region, loaded: loader::LoadResult) 
 pub fn digest_check_cmd(
     bin_digest: [32]u8,
     subcmd: []u8,
+    jobs: i64,
     cic_fuel: i64,
     max_liveness_edges: i64,
     allow_truncated: bool,
@@ -230,7 +262,9 @@ pub fn digest_check_cmd(
     var h = crypto::new_blake3();
     absorb_len_bytes(var h, cache_format_tag);
     h.absorb(bin_digest.as_bytes());
+    absorb_len_bytes(var h, "check-cmd");
     absorb_len_bytes(var h, subcmd);
+    absorb_i64_le(var h, normalize_jobs(jobs));
     absorb_i64_le(var h, cic_fuel);
     absorb_i64_le(var h, max_liveness_edges);
     absorb_u8(var h, if allow_truncated { 1 } else { 0 });
@@ -316,6 +350,36 @@ pub fn digest_import_machine_check(
     return finish_digest(var h);
 }
 
+fn is_path_sep(b: u8) -> bool {
+    return b == 47 or b == 92;
+}
+
+fn ends_with_path_sep(path: []u8) -> bool {
+    let n = mem::len(path);
+    return n > 0 and is_path_sep(path[n - 1]);
+}
+
+fn preferred_sep(path: []u8) -> u8 {
+    if mem::index_of(path, "\\") |_| {
+        return 92;
+    }
+    return 47;
+}
+
+fn join_cache_subpath(var r: mem::Region, base: []u8, sub1: []u8, sub2: []u8) -> string::String {
+    let sep = preferred_sep(base);
+    var out = string::from_bytes(var r, base);
+    if mem::len(base) > 0 and !ends_with_path_sep(base) {
+        out.append_byte(var r, sep);
+    }
+    out.append_bytes(var r, sub1);
+    if mem::len(sub2) > 0 {
+        out.append_byte(var r, sep);
+        out.append_bytes(var r, sub2);
+    }
+    return move out;
+}
+
 pub fn resolve_cache_dir(var r: mem::Region, override_dir: []u8) -> string::String {
     if mem::len(override_dir) > 0 {
         return string::from_bytes(var r, override_dir);
@@ -327,73 +391,275 @@ pub fn resolve_cache_dir(var r: mem::Region, override_dir: []u8) -> string::Stri
     }
     if process::env("XDG_CACHE_HOME") |v| {
         if mem::len(v) > 0 {
-            var out = string::from_bytes(var r, v);
-            if !mem::ends_with(v, "/") {
-                out.append_byte(var r, 47);
-            }
-            out.append_bytes(var r, "koto");
-            return move out;
+            return join_cache_subpath(var r, v, "koto", "");
+        }
+    }
+    if process::env("LOCALAPPDATA") |v| {
+        if mem::len(v) > 0 {
+            return join_cache_subpath(var r, v, "koto", "");
         }
     }
     if process::env("HOME") |v| {
         if mem::len(v) > 0 {
-            var out = string::from_bytes(var r, v);
-            if !mem::ends_with(v, "/") {
-                out.append_byte(var r, 47);
-            }
-            out.append_bytes(var r, ".cache/koto");
-            return move out;
+            return join_cache_subpath(var r, v, ".cache", "koto");
+        }
+    }
+    if process::env("USERPROFILE") |v| {
+        if mem::len(v) > 0 {
+            return join_cache_subpath(var r, v, ".cache", "koto");
         }
     }
     return string::from_bytes(var r, ".koto-cache");
 }
 
 pub fn cache_file_path(var r: mem::Region, cache_dir: []u8) -> string::String {
+    let sep = preferred_sep(cache_dir);
     var out = string::from_bytes(var r, cache_dir);
-    if !mem::ends_with(cache_dir, "/") {
-        out.append_byte(var r, 47);
+    if mem::len(cache_dir) > 0 and !ends_with_path_sep(cache_dir) {
+        out.append_byte(var r, sep);
     }
     out.append_bytes(var r, "koto-cache-v1.bin");
     return move out;
 }
 
-fn dir_of(path: []u8) -> []u8 {
-    if mem::last_index_of(path, "/") |pos| {
-        if pos == 0 {
-            return "/";
+pub fn parent_dir(path: []u8) -> []u8 {
+    let n = mem::len(path);
+    var pos = n - 1;
+    while pos >= 0 {
+        if is_path_sep(path[pos]) {
+            if pos == 0 {
+                if mem::slice(path, 0, 1) |root| {
+                    return root;
+                }
+            }
+            if pos == 2 and path[1] == 58 {
+                if mem::slice(path, 0, 3) |drive_root| {
+                    return drive_root;
+                }
+            }
+            if mem::slice(path, 0, pos) |d| {
+                return d;
+            }
         }
-        if mem::slice(path, 0, pos) |d| {
-            return d;
-        }
+        pos = pos - 1;
     }
     return ".";
 }
 
-fn ensure_dir_all(io: Io, var r: mem::Region, dir_path: []u8) -> bool {
-    let n = mem::len(dir_path);
-    if n == 0 or mem::equal_bytes(dir_path, ".") or mem::equal_bytes(dir_path, "/") {
-        return true;
+fn digest_hash_slot(d: [32]u8, mask: u64) -> i64 {
+    var acc: u64 = 0;
+    for 0..8 |k| {
+        acc = acc | (cast<u64>(d[k]) << cast<u64>(k * 8));
     }
-    if fs::exists(io, dir_path) |ex| {
-        if ex {
-            return true;
-        }
-    } else |_| {}
-    let parent = dir_of(dir_path);
-    if !mem::equal_bytes(parent, dir_path) and !mem::equal_bytes(parent, ".") and !mem::equal_bytes(parent, "/") {
-        if !ensure_dir_all(io, var r, parent) {
-            return false;
-        }
+    return cast<i64>(acc & mask);
+}
+
+fn entry_order_after(entries: array::Array<CacheEntry>, a_idx: i64, b_idx: i64, descending: bool) -> bool {
+    var la: u64 = 0;
+    var lb: u64 = 0;
+    if entries.at(a_idx) |ea| { la = ea.last_used; }
+    if entries.at(b_idx) |eb| { lb = eb.last_used; }
+    if descending {
+        return la < lb or (la == lb and a_idx > b_idx);
     }
-    if fs::create_dir(io, dir_path) {
-        return true;
-    } else |_| {
-        if fs::exists(io, dir_path) |ex| {
-            return ex;
-        } else |_| {
-            return false;
+    return la > lb or (la == lb and a_idx > b_idx);
+}
+
+fn sift_order(
+    entries: array::Array<CacheEntry>,
+    var order: array::Array<i64>,
+    root: i64,
+    end: i64,
+    descending: bool,
+) -> void {
+    var item: i64 = 0;
+    if order.get(root) |v| { item = v; }
+    var place = root;
+    while place < end / 2 {
+        var child = place * 2 + 1;
+        var c_val: i64 = 0;
+        if order.get(child) |v| { c_val = v; }
+        if child + 1 < end {
+            var r_val: i64 = 0;
+            if order.get(child + 1) |v| { r_val = v; }
+            if entry_order_after(entries, r_val, c_val, descending) {
+                child = child + 1;
+                c_val = r_val;
+            }
         }
+        if !entry_order_after(entries, c_val, item, descending) {
+            break;
+        }
+        if order.at_mut(place) |var slot| { slot = c_val; }
+        place = child;
     }
+    if order.at_mut(place) |var slot| { slot = item; }
+}
+
+fn sort_entry_indices(
+    var r: mem::Region,
+    entries: array::Array<CacheEntry>,
+    descending: bool,
+) -> array::Array<i64> {
+    let n = entries.len();
+    var order = array::with_capacity<i64>(var r, n);
+    var i: i64 = 0;
+    while i < n {
+        order.push(var r, i);
+        i = i + 1;
+    }
+    var root = n / 2;
+    while root > 0 {
+        root = root - 1;
+        sift_order(entries, var order, root, n, descending);
+    }
+    var end = n;
+    while end > 1 {
+        end = end - 1;
+        var top_v: i64 = 0;
+        var end_v: i64 = 0;
+        if order.get(0) |v| { top_v = v; }
+        if order.get(end) |v| { end_v = v; }
+        if order.at_mut(0) |var slot| { slot = end_v; }
+        if order.at_mut(end) |var slot| { slot = top_v; }
+        sift_order(entries, var order, 0, end, descending);
+    }
+    return move order;
+}
+
+fn renormalize_entries_ticks(var r: mem::Region, var entries: array::Array<CacheEntry>) -> u64 {
+    let n = entries.len();
+    if n == 0 {
+        return 1;
+    }
+    let order = sort_entry_indices(var r, entries, false);
+    var rank: i64 = 0;
+    while rank < n {
+        var idx: i64 = 0;
+        if order.get(rank) |v| { idx = v; }
+        if entries.at_mut(idx) |var slot| {
+            slot.last_used = cast<u64>(rank + 1);
+        }
+        rank = rank + 1;
+    }
+    return cast<u64>(n) + 1;
+}
+
+fn max_entry_tick(entries: array::Array<CacheEntry>) -> u64 {
+    var m: u64 = 0;
+    var i: i64 = 0;
+    while entries.at(i) |e| {
+        if e.last_used > m {
+            m = e.last_used;
+        }
+        i = i + 1;
+    }
+    return m;
+}
+
+fn insert_merged_entry(
+    var r: mem::Region,
+    var merged: array::Array<CacheEntry>,
+    var slots: array::Array<i64>,
+    mask: u64,
+    digest: [32]u8,
+    last_used: u64,
+    detail: []u8,
+    prefer_on_tie: bool,
+) -> void {
+    var slot = digest_hash_slot(digest, mask);
+    while true {
+        var existing_idx: i64 = -1;
+        if slots.get(slot) |v| { existing_idx = v; }
+        if existing_idx < 0 {
+            let new_idx = merged.len();
+            let ent = CacheEntry {
+                digest: digest,
+                last_used: last_used,
+                detail: string::from_bytes(var r, detail),
+            };
+            merged.push(var r, move ent);
+            if slots.at_mut(slot) |var s| { s = new_idx; }
+            return;
+        }
+        var same = false;
+        var should_replace = false;
+        if merged.at(existing_idx) |cur| {
+            if digests_equal(cur.digest, digest) {
+                same = true;
+                if last_used > cur.last_used or (prefer_on_tie and last_used == cur.last_used) {
+                    should_replace = true;
+                }
+            }
+        }
+        if same {
+            if should_replace {
+                if merged.at_mut(existing_idx) |var cur_m| {
+                    cur_m.last_used = last_used;
+                    cur_m.detail = string::from_bytes(var r, detail);
+                }
+            }
+            return;
+        }
+        slot = cast<i64>(cast<u64>(slot + 1) & mask);
+    }
+}
+
+pub fn merge_entries(
+    var r: mem::Region,
+    local_entries: array::Array<CacheEntry>,
+    disk_entries: array::Array<CacheEntry>,
+) -> array::Array<CacheEntry> {
+    let total = local_entries.len() + disk_entries.len();
+    var cap: i64 = 64;
+    let min_cap = total * 2 + 16;
+    while cap < min_cap {
+        cap = cap * 2;
+    }
+    let mask = cast<u64>(cap - 1);
+    var slots = array::with_capacity<i64>(var r, cap);
+    var si: i64 = 0;
+    while si < cap {
+        slots.push(var r, -1);
+        si = si + 1;
+    }
+    var merged = array::with_capacity<CacheEntry>(var r, total);
+    var i: i64 = 0;
+    while disk_entries.at(i) |de| {
+        insert_merged_entry(var r, var merged, var slots, mask, de.digest, de.last_used, de.detail.as_bytes(), false);
+        i = i + 1;
+    }
+    i = 0;
+    while local_entries.at(i) |le| {
+        insert_merged_entry(var r, var merged, var slots, mask, le.digest, le.last_used, le.detail.as_bytes(), true);
+        i = i + 1;
+    }
+    if merged.len() <= max_entries {
+        if max_entry_tick(merged) >= tick_renorm_threshold {
+            let _ = renormalize_entries_ticks(var r, var merged);
+        }
+        return move merged;
+    }
+    let order = sort_entry_indices(var r, merged, true);
+    var kept = array::with_capacity<CacheEntry>(var r, max_entries);
+    var ki: i64 = 0;
+    while ki < max_entries {
+        var idx: i64 = 0;
+        if order.get(ki) |v| { idx = v; }
+        if merged.at(idx) |me| {
+            let ent = CacheEntry {
+                digest: me.digest,
+                last_used: me.last_used,
+                detail: string::from_bytes(var r, me.detail.as_bytes()),
+            };
+            kept.push(var r, move ent);
+        }
+        ki = ki + 1;
+    }
+    if max_entry_tick(kept) >= tick_renorm_threshold {
+        let _ = renormalize_entries_ticks(var r, var kept);
+    }
+    return move kept;
 }
 
 pub fn decode_store_bytes(
@@ -490,10 +756,14 @@ pub fn decode_store_bytes(
     return move entries;
 }
 
-pub fn encode_store_bytes(var r: mem::Region, store: CacheStore) -> string::String {
+fn encode_parts(
+    var r: mem::Region,
+    bin: BinaryIdentity,
+    entries: array::Array<CacheEntry>,
+) -> string::String {
     var body = string::new(var r);
     var i: i64 = 0;
-    while store.entries.at(i) |ent| {
+    while entries.at(i) |ent| {
         body.append_bytes(var r, ent.digest.as_bytes());
         append_u64_le(var r, var body, ent.last_used);
         let db = ent.detail.as_bytes();
@@ -515,12 +785,12 @@ pub fn encode_store_bytes(var r: mem::Region, store: CacheStore) -> string::Stri
     hdr_pre.append_byte(var r, 0);
     hdr_pre.append_byte(var r, 0);
     hdr_pre.append_byte(var r, 1);
-    append_u32_le(var r, var hdr_pre, cast<u32>(store.entries.len()));
-    append_u64_le(var r, var hdr_pre, store.bin.dev);
-    append_u64_le(var r, var hdr_pre, store.bin.ino);
-    append_u64_le(var r, var hdr_pre, store.bin.size);
-    append_u64_le(var r, var hdr_pre, cast<u64>(store.bin.mtime_ms));
-    hdr_pre.append_bytes(var r, store.bin.digest.as_bytes());
+    append_u32_le(var r, var hdr_pre, cast<u32>(entries.len()));
+    append_u64_le(var r, var hdr_pre, bin.dev);
+    append_u64_le(var r, var hdr_pre, bin.ino);
+    append_u64_le(var r, var hdr_pre, bin.size);
+    append_u64_le(var r, var hdr_pre, cast<u64>(bin.mtime_ms));
+    hdr_pre.append_bytes(var r, bin.digest.as_bytes());
 
     var mac_h = crypto::new_blake3();
     mac_h.absorb(hdr_pre.as_bytes());
@@ -534,50 +804,40 @@ pub fn encode_store_bytes(var r: mem::Region, store: CacheStore) -> string::Stri
     return move out;
 }
 
-fn resolve_binary_identity(
-    io: Io,
-    var r: mem::Region,
-    cached_bin: BinaryIdentity,
-) -> BinaryIdentity {
-    var exe_path = string::new(var r);
-    if process::executable_path(var r) |ep| {
-        exe_path = move ep;
-    } else |_| {
-        return empty_bin_identity();
-    }
-    var real_exe = string::from_bytes(var r, exe_path.as_bytes());
-    if fs::real_path(io, var r, exe_path.as_bytes()) |rp| {
-        real_exe = move rp;
-    } else |_| {}
-    let real_b = real_exe.as_bytes();
-    if fs::file_metadata(io, real_b) |meta| {
-        if meta.times.modified |mod_t| {
-            let mtime_ms = mod_t.as_millis();
-            if cached_bin.valid
-                and cached_bin.dev == meta.id.device
-                and cached_bin.ino == meta.id.inode
-                and cached_bin.size == meta.size
-                and cached_bin.mtime_ms == mtime_ms
-            {
-                return cached_bin;
-            }
-            if fs::read_file(io, var r, real_b, mem::Limit::Bytes(max_bin_read_bytes)) |bin_raw| {
-                let bd = blake3_bytes(bin_raw.as_bytes());
-                return BinaryIdentity {
-                    valid: true,
-                    dev: meta.id.device,
-                    ino: meta.id.inode,
-                    size: meta.size,
-                    mtime_ms: mtime_ms,
-                    digest: bd,
-                };
-            } else |_| {
+pub fn encode_store_bytes(var r: mem::Region, store: CacheStore) -> string::String {
+    return encode_parts(var r, store.bin, store.entries);
+}
+
+fn resolve_binary_identity(io: Io) -> BinaryIdentity {
+    region scratch(mem::page_backing()) {
+        var exe_path = string::new(var scratch);
+        if process::executable_path(var scratch) |ep| {
+            exe_path = move ep;
+        } else |_| {
+            return empty_bin_identity();
+        }
+        var real_exe = string::new(var scratch);
+        if fs::real_path(io, var scratch, exe_path.as_bytes()) |rp| {
+            real_exe = move rp;
+        } else |_| {
+            return empty_bin_identity();
+        }
+        if fs::read_file(io, var scratch, real_exe.as_bytes(), mem::Limit::Bytes(max_bin_read_bytes)) |bin_raw| {
+            if bin_raw.len() == 0 {
                 return empty_bin_identity();
             }
+            let bd = blake3_bytes(bin_raw.as_bytes());
+            return BinaryIdentity {
+                valid: true,
+                dev: 0,
+                ino: 0,
+                size: cast<u64>(bin_raw.len()),
+                mtime_ms: 0,
+                digest: bd,
+            };
+        } else |_| {
+            return empty_bin_identity();
         }
-        return empty_bin_identity();
-    } else |_| {
-        return empty_bin_identity();
     }
 }
 
@@ -599,12 +859,7 @@ pub fn open_store(
     }
     let cdir = resolve_cache_dir(var r, override_dir);
     let cpath = cache_file_path(var r, cdir.as_bytes());
-    var header_bin = empty_bin_identity();
-    var entries = array::new<CacheEntry>(var r);
-    if fs::read_file(io, var r, cpath.as_bytes(), mem::Limit::Bytes(max_cache_file_bytes)) |raw| {
-        entries = decode_store_bytes(var r, raw.as_bytes(), var header_bin);
-    } else |_| {}
-    let bin = resolve_binary_identity(io, var r, header_bin);
+    let bin = resolve_binary_identity(io);
     if !bin.valid {
         return CacheStore {
             enabled: false,
@@ -615,22 +870,36 @@ pub fn open_store(
             dirty: false,
         };
     }
-    var max_tick: u64 = 0;
-    var i: i64 = 0;
-    while entries.at(i) |e| {
-        if e.last_used > max_tick {
-            max_tick = e.last_used;
+    var header_bin = empty_bin_identity();
+    var entries = array::new<CacheEntry>(var r);
+    if fs::read_file(io, var r, cpath.as_bytes(), mem::Limit::Bytes(max_cache_file_bytes)) |raw| {
+        let decoded = decode_store_bytes(var r, raw.as_bytes(), var header_bin);
+        if header_bin.valid and digests_equal(header_bin.digest, bin.digest) {
+            entries = move decoded;
         }
-        i = i + 1;
+    } else |_| {}
+    let max_tick = max_entry_tick(entries);
+    var next_t: u64 = 1;
+    if max_tick >= tick_renorm_threshold {
+        next_t = renormalize_entries_ticks(var r, var entries);
+    } else {
+        next_t = max_tick + 1;
     }
     return CacheStore {
         enabled: true,
         cache_path: move cpath,
         bin: bin,
         entries: move entries,
-        next_tick: max_tick + 1,
+        next_tick: next_t,
         dirty: false,
     };
+}
+
+pub fn (var self: CacheStore) normalize_ticks_if_needed(var r: mem::Region) -> void {
+    if self.next_tick >= tick_renorm_threshold {
+        self.next_tick = renormalize_entries_ticks(var r, var self.entries);
+        self.dirty = true;
+    }
 }
 
 pub fn (var self: CacheStore) lookup(var r: mem::Region, digest: [32]u8) -> ?string::String {
@@ -646,10 +915,12 @@ pub fn (var self: CacheStore) lookup(var r: mem::Region, digest: [32]u8) -> ?str
             }
         }
         if matched {
+            self.normalize_ticks_if_needed(var r);
+            let tick = self.next_tick;
             self.next_tick = self.next_tick + 1;
             var out = string::new(var r);
             if self.entries.at_mut(i) |var slot| {
-                slot.last_used = self.next_tick;
+                slot.last_used = tick;
                 out.append_bytes(var r, slot.detail.as_bytes());
             }
             if self.entries.len() >= max_entries / 2 {
@@ -676,6 +947,8 @@ pub fn (var self: CacheStore) record_pass(var r: mem::Region, digest: [32]u8, de
             clipped.append_bytes(var r, ds);
         }
     }
+    self.normalize_ticks_if_needed(var r);
+    let tick = self.next_tick;
     self.next_tick = self.next_tick + 1;
     var i: i64 = 0;
     while i < self.entries.len() {
@@ -687,7 +960,7 @@ pub fn (var self: CacheStore) record_pass(var r: mem::Region, digest: [32]u8, de
         }
         if matched {
             if self.entries.at_mut(i) |var slot| {
-                slot.last_used = self.next_tick;
+                slot.last_used = tick;
                 slot.detail = move clipped;
             }
             self.dirty = true;
@@ -698,7 +971,7 @@ pub fn (var self: CacheStore) record_pass(var r: mem::Region, digest: [32]u8, de
     if self.entries.len() < max_entries {
         let ent = CacheEntry {
             digest: digest,
-            last_used: self.next_tick,
+            last_used: tick,
             detail: move clipped,
         };
         self.entries.push(var r, move ent);
@@ -707,7 +980,10 @@ pub fn (var self: CacheStore) record_pass(var r: mem::Region, digest: [32]u8, de
     }
     var evict_idx: i64 = 0;
     var min_used: u64 = 18446744073709551615;
-    i = 0;
+    if self.entries.at(0) |e0| {
+        min_used = e0.last_used;
+    }
+    i = 1;
     while self.entries.at(i) |e| {
         if e.last_used < min_used {
             min_used = e.last_used;
@@ -717,7 +993,7 @@ pub fn (var self: CacheStore) record_pass(var r: mem::Region, digest: [32]u8, de
     }
     if self.entries.at_mut(evict_idx) |var slot| {
         slot.digest = digest;
-        slot.last_used = self.next_tick;
+        slot.last_used = tick;
         slot.detail = move clipped;
     }
     self.dirty = true;
@@ -731,23 +1007,30 @@ pub fn save_store(io: Io, var r: mem::Region, store: CacheStore) -> void {
     if mem::len(cpath) == 0 {
         return;
     }
-    let parent = dir_of(cpath);
-    if !ensure_dir_all(io, var r, parent) {
-        return;
-    }
-    let encoded = encode_store_bytes(var r, store);
-    var tmp_path = string::from_bytes(var r, cpath);
-    tmp_path.append_byte(var r, 46);
-    fmt::append_i64(var r, var tmp_path, time::monotonic_nanos(io));
-    tmp_path.append_bytes(var r, ".tmp");
-    if fs::write_file(io, tmp_path.as_bytes(), encoded.as_bytes()) {
-        if fs::rename(io, tmp_path.as_bytes(), cpath) {
+    let parent = parent_dir(cpath);
+    if !mem::equal_bytes(parent, ".") {
+        if fs::create_dir_all(io, parent) {
         } else |_| {
-            if fs::remove_file(io, tmp_path.as_bytes()) {
-            } else |_| {}
+            return;
         }
-    } else |_| {
-        if fs::remove_file(io, tmp_path.as_bytes()) {
+    }
+    region save_r(r) {
+        var use_merged = false;
+        var merged_entries = array::new<CacheEntry>(var save_r);
+        if fs::read_file(io, var save_r, cpath, mem::Limit::Bytes(max_cache_file_bytes)) |raw| {
+            var disk_bin = empty_bin_identity();
+            let disk_entries = decode_store_bytes(var save_r, raw.as_bytes(), var disk_bin);
+            if disk_bin.valid and digests_equal(disk_bin.digest, store.bin.digest) and disk_entries.len() > 0 {
+                merged_entries = merge_entries(var save_r, store.entries, disk_entries);
+                use_merged = true;
+            }
+        } else |_| {}
+        let encoded = if use_merged {
+            encode_parts(var save_r, store.bin, merged_entries)
+        } else {
+            encode_parts(var save_r, store.bin, store.entries)
+        };
+        if fs::write_file_atomic(io, var save_r, cpath, encoded.as_bytes()) {
         } else |_| {}
     }
 }

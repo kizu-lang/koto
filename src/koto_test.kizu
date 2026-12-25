@@ -1919,15 +1919,25 @@ test "cache: digest sensitivity for binary, flags, suite entry, and transitive i
         let bin1 = cache::blake3_bytes("koto-bin-v1");
         let bin2 = cache::blake3_bytes("koto-bin-v2");
 
-        let d_check_1 = cache::digest_check_cmd(bin1, "check", 0, 0, false, "", f1);
-        let d_check_bin2 = cache::digest_check_cmd(bin2, "check", 0, 0, false, "", f1);
-        let d_prove_1 = cache::digest_check_cmd(bin1, "prove", 0, 0, false, "", f1);
-        let d_fuel = cache::digest_check_cmd(bin1, "check", 500, 0, false, "", f1);
-        let d_edges = cache::digest_check_cmd(bin1, "check", 0, 1000, false, "", f1);
-        let d_trunc = cache::digest_check_cmd(bin1, "check", 0, 0, true, "", f1);
-        let d_mut = cache::digest_check_cmd(bin1, "check", 0, 0, false, "m1", f1);
+        let d_check_1 = cache::digest_check_cmd(bin1, "check", 1, 0, 0, false, "", f1);
+        let d_check_bin2 = cache::digest_check_cmd(bin2, "check", 1, 0, 0, false, "", f1);
+        let d_prove_1 = cache::digest_check_cmd(bin1, "prove", 1, 0, 0, false, "", f1);
+        let d_jobs_2 = cache::digest_check_cmd(bin1, "check", 2, 0, 0, false, "", f1);
+        let d_jobs_4 = cache::digest_check_cmd(bin1, "check", 4, 0, 0, false, "", f1);
+        let d_jobs_8 = cache::digest_check_cmd(bin1, "check", 8, 0, 0, false, "", f1);
+        let d_jobs_0 = cache::digest_check_cmd(bin1, "check", 0, 0, 0, false, "", f1);
+        let d_fuel = cache::digest_check_cmd(bin1, "check", 1, 500, 0, false, "", f1);
+        let d_edges = cache::digest_check_cmd(bin1, "check", 1, 0, 1000, false, "", f1);
+        let d_trunc = cache::digest_check_cmd(bin1, "check", 1, 0, 0, true, "", f1);
+        let d_mut = cache::digest_check_cmd(bin1, "check", 1, 0, 0, false, "m1", f1);
+        let d_sub_test = cache::digest_check_cmd(bin1, "test", 1, 0, 0, false, "", f1);
         testing::expect(!cache::digests_equal(d_check_1, d_check_bin2));
         testing::expect(!cache::digests_equal(d_check_1, d_prove_1));
+        testing::expect(!cache::digests_equal(d_check_1, d_jobs_2));
+        testing::expect(!cache::digests_equal(d_check_1, d_jobs_4));
+        testing::expect(!cache::digests_equal(d_jobs_2, d_jobs_4));
+        testing::expect(cache::digests_equal(d_jobs_4, d_jobs_8));
+        testing::expect(cache::digests_equal(d_check_1, d_jobs_0));
         testing::expect(!cache::digests_equal(d_check_1, d_fuel));
         testing::expect(!cache::digests_equal(d_check_1, d_edges));
         testing::expect(!cache::digests_equal(d_check_1, d_trunc));
@@ -1939,6 +1949,7 @@ test "cache: digest sensitivity for binary, flags, suite entry, and transitive i
         testing::expect(!cache::digests_equal(t1, t2));
         testing::expect(!cache::digests_equal(t1, t_bin2));
         testing::expect(!cache::digests_equal(t1, d_check_1));
+        testing::expect(!cache::digests_equal(t1, d_sub_test));
 
         let s1 = cache::digest_suite_entry(bin1, "breaks", "ab", "c", false, 0, f1);
         let s2 = cache::digest_suite_entry(bin1, "breaks", "a", "bc", false, 0, f1);
@@ -2189,5 +2200,325 @@ test "cache: suite selective caching, failure non-caching, and transitive import
         if fs::remove_file(io_h, spec_a_path.as_bytes()) {} else |_| {}
         if fs::remove_file(io_h, spec_b_path.as_bytes()) {} else |_| {}
         if fs::remove_dir(io_h, base_b) {} else |_| {}
+    }
+}
+
+fn synthetic_digest(id: i64) -> [32]u8 {
+    var d = [32]u8{};
+    let v = cast<u64>(id);
+    d[0] = cast<u8>(v & 255);
+    d[1] = cast<u8>((v >> 8) & 255);
+    d[2] = cast<u8>((v >> 16) & 255);
+    d[3] = cast<u8>((v >> 24) & 255);
+    d[4] = cast<u8>((v * 131 + 17) & 255);
+    d[5] = cast<u8>((v * 17 + 73) & 255);
+    return d;
+}
+
+test "cache: LRU eviction past 8192 entries and next_tick renormalization" {
+    region r(mem::page_backing()) {
+        let bin_id = cache::BinaryIdentity {
+            valid: true,
+            dev: 0,
+            ino: 0,
+            size: 12345,
+            mtime_ms: 0,
+            digest: cache::blake3_bytes("lru-bin"),
+        };
+        var entries = array::with_capacity<cache::CacheEntry>(var r, 8192);
+        var i: i64 = 0;
+        while i < 8192 {
+            let ent = cache::CacheEntry {
+                digest: synthetic_digest(i),
+                last_used: cast<u64>(i + 1),
+                detail: string::from_bytes(var r, "ok"),
+            };
+            entries.push(var r, move ent);
+            i = i + 1;
+        }
+        var store = cache::CacheStore {
+            enabled: true,
+            cache_path: string::new(var r),
+            bin: bin_id,
+            entries: move entries,
+            next_tick: 8193,
+            dirty: false,
+        };
+
+        let k0 = synthetic_digest(0);
+        let k1 = synthetic_digest(1);
+        let k2 = synthetic_digest(2);
+        let k_new1 = synthetic_digest(9000);
+        let k_new2 = synthetic_digest(9001);
+
+        if store.lookup(var r, k0) |_| {} else { testing::expect(false); }
+        store.record_pass(var r, k_new1, "new1");
+        testing::expect_equal<i64>(8192, store.entries.len());
+        if store.lookup(var r, k1) |_| { testing::expect(false); }
+        if store.lookup(var r, k0) |_| {} else { testing::expect(false); }
+        if store.lookup(var r, k_new1) |_| {} else { testing::expect(false); }
+
+        store.record_pass(var r, k_new2, "new2");
+        testing::expect_equal<i64>(8192, store.entries.len());
+        if store.lookup(var r, k2) |_| { testing::expect(false); }
+        if store.lookup(var r, k_new2) |_| {} else { testing::expect(false); }
+
+        var local_a = array::with_capacity<cache::CacheEntry>(var r, 5000);
+        var disk_b = array::with_capacity<cache::CacheEntry>(var r, 5000);
+        i = 0;
+        while i < 5000 {
+            let ea = cache::CacheEntry {
+                digest: synthetic_digest(10000 + i),
+                last_used: cast<u64>(5001 + i),
+                detail: string::from_bytes(var r, "a"),
+            };
+            local_a.push(var r, move ea);
+            let eb = cache::CacheEntry {
+                digest: synthetic_digest(20000 + i),
+                last_used: cast<u64>(1 + i),
+                detail: string::from_bytes(var r, "b"),
+            };
+            disk_b.push(var r, move eb);
+            i = i + 1;
+        }
+        let merged_cap = cache::merge_entries(var r, local_a, disk_b);
+        testing::expect_equal<i64>(8192, merged_cap.len());
+        var min_lu: u64 = 18446744073709551615;
+        i = 0;
+        while merged_cap.at(i) |me| {
+            if me.last_used < min_lu { min_lu = me.last_used; }
+            i = i + 1;
+        }
+        testing::expect_equal<u64>(1809, min_lu);
+
+        var renorm_entries = array::new<cache::CacheEntry>(var r);
+        let rk_mid = cache::blake3_bytes("rk-mid");
+        let rk_old = cache::blake3_bytes("rk-old");
+        let rk_new = cache::blake3_bytes("rk-new");
+        let re1 = cache::CacheEntry {
+            digest: rk_mid,
+            last_used: 18446744073707551615,
+            detail: string::from_bytes(var r, "mid"),
+        };
+        let re2 = cache::CacheEntry {
+            digest: rk_old,
+            last_used: 18446744073706551615,
+            detail: string::from_bytes(var r, "old"),
+        };
+        let re3 = cache::CacheEntry {
+            digest: rk_new,
+            last_used: 18446744073708051615,
+            detail: string::from_bytes(var r, "new"),
+        };
+        renorm_entries.push(var r, move re1);
+        renorm_entries.push(var r, move re2);
+        renorm_entries.push(var r, move re3);
+        var rstore = cache::CacheStore {
+            enabled: true,
+            cache_path: string::new(var r),
+            bin: bin_id,
+            entries: move renorm_entries,
+            next_tick: 18446744073708551615,
+            dirty: false,
+        };
+        rstore.normalize_ticks_if_needed(var r);
+        testing::expect_equal<u64>(4, rstore.next_tick);
+        if rstore.entries.at(0) |e0| { testing::expect_equal<u64>(2, e0.last_used); }
+        if rstore.entries.at(1) |e1| { testing::expect_equal<u64>(1, e1.last_used); }
+        if rstore.entries.at(2) |e2| { testing::expect_equal<u64>(3, e2.last_used); }
+    }
+}
+
+test "cache: merge-on-save prevents concurrent lost updates and isolates binary fingerprints" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        var base_dir = string::from_bytes(var r, "/tmp/koto_cache_merge_ut_");
+        fmt::append_i64(var r, var base_dir, time::monotonic_nanos(io_h));
+        let base_b = base_dir.as_bytes();
+        var cdir = string::from_bytes(var r, base_b);
+        cdir.append_bytes(var r, "/nested/cache");
+        let cfile = cache::cache_file_path(var r, cdir.as_bytes());
+
+        let bin1 = cache::BinaryIdentity {
+            valid: true,
+            dev: 0,
+            ino: 0,
+            size: 4096,
+            mtime_ms: 0,
+            digest: cache::blake3_bytes("bin-digest-A"),
+        };
+        let k1 = cache::blake3_bytes("proc1-only");
+        let k2 = cache::blake3_bytes("proc2-only");
+        let k_shared = cache::blake3_bytes("shared-key");
+
+        var s1 = cache::CacheStore {
+            enabled: true,
+            cache_path: string::from_bytes(var r, cfile.as_bytes()),
+            bin: bin1,
+            entries: array::new<cache::CacheEntry>(var r),
+            next_tick: 10,
+            dirty: false,
+        };
+        s1.record_pass(var r, k1, "from-p1");
+        s1.record_pass(var r, k_shared, "older-detail");
+        cache::save_store(io_h, var r, s1);
+
+        var s2 = cache::CacheStore {
+            enabled: true,
+            cache_path: string::from_bytes(var r, cfile.as_bytes()),
+            bin: bin1,
+            entries: array::new<cache::CacheEntry>(var r),
+            next_tick: 50,
+            dirty: false,
+        };
+        s2.record_pass(var r, k2, "from-p2");
+        s2.record_pass(var r, k_shared, "newer-detail");
+        cache::save_store(io_h, var r, s2);
+
+        if fs::read_file(io_h, var r, cfile.as_bytes(), mem::Limit::Bytes(2 * 1024 * 1024)) |raw| {
+            var dec_bin = cache::BinaryIdentity {
+                valid: false,
+                dev: 0,
+                ino: 0,
+                size: 0,
+                mtime_ms: 0,
+                digest: [32]u8{},
+            };
+            let decoded = cache::decode_store_bytes(var r, raw.as_bytes(), var dec_bin);
+            testing::expect(dec_bin.valid);
+            testing::expect_equal<i64>(3, decoded.len());
+            var check_s = cache::CacheStore {
+                enabled: true,
+                cache_path: string::new(var r),
+                bin: dec_bin,
+                entries: move decoded,
+                next_tick: 100,
+                dirty: false,
+            };
+            if check_s.lookup(var r, k1) |d1| {
+                testing::expect(mem::equal_bytes(d1.as_bytes(), "from-p1"));
+            } else {
+                testing::expect(false);
+            }
+            if check_s.lookup(var r, k2) |d2| {
+                testing::expect(mem::equal_bytes(d2.as_bytes(), "from-p2"));
+            } else {
+                testing::expect(false);
+            }
+            if check_s.lookup(var r, k_shared) |ds| {
+                testing::expect(mem::equal_bytes(ds.as_bytes(), "newer-detail"));
+            } else {
+                testing::expect(false);
+            }
+        } else |_| {
+            testing::expect(false);
+        }
+
+        let live_store = cache::open_store(io_h, var r, true, cdir.as_bytes());
+        testing::expect(live_store.enabled);
+        testing::expect(live_store.bin.valid);
+        testing::expect(!cache::digests_equal(live_store.bin.digest, bin1.digest));
+        testing::expect_equal<i64>(0, live_store.entries.len());
+
+        let win_fp = cache::cache_file_path(var r, "C:\\Users\\alice\\AppData\\Local\\koto");
+        let win_fp_b = win_fp.as_bytes();
+        testing::expect(mem::equal_bytes(win_fp_b, "C:\\Users\\alice\\AppData\\Local\\koto\\koto-cache-v1.bin"));
+        testing::expect(mem::equal_bytes(cache::parent_dir(win_fp_b), "C:\\Users\\alice\\AppData\\Local\\koto"));
+        testing::expect(mem::equal_bytes(cache::parent_dir("C:\\koto-cache-v1.bin"), "C:\\"));
+
+        if fs::remove_dir_all(io_h, var r, base_b) {} else |_| {}
+    }
+}
+
+test "cache: import-machine --check cache hit, invalidation, and side-effect exclusion" {
+    region r(mem::page_backing()) {
+        testing::expect(!cache::has_output_side_effects("", "", "", "", "", "", false, false, false));
+        testing::expect(cache::has_output_side_effects("", "out.json", "", "", "", "", false, false, false));
+        testing::expect(cache::has_output_side_effects("out.html", "", "", "", "", "", false, false, false));
+        testing::expect(cache::has_output_side_effects("", "", "gen.koto", "", "", "", false, false, false));
+        testing::expect(cache::has_output_side_effects("", "", "", "", "", "", true, false, false));
+
+        let io_h = io::blocking();
+        var base_dir = string::from_bytes(var r, "/tmp/koto_im_cache_ut_");
+        fmt::append_i64(var r, var base_dir, time::monotonic_nanos(io_h));
+        let base_b = base_dir.as_bytes();
+        var cdir = string::from_bytes(var r, base_b);
+        cdir.append_bytes(var r, "/cache");
+        var jfile = string::from_bytes(var r, base_b);
+        jfile.append_bytes(var r, "/table.json");
+        var ofile = string::from_bytes(var r, base_b);
+        ofile.append_bytes(var r, "/mini.koto");
+
+        let mk_ok = if fs::create_dir(io_h, base_b) { true } else |_| { false };
+        testing::expect(mk_ok);
+
+        let sample_json =
+            \\{"states":["Open","Closed"],"events":["Ping","Close"],"outcomes":["Applied","Refused"],"start":"Open","ends":["Closed"],"moves":[{"from":"Open","event":"Ping","outcome":"Applied","to":"Open"},{"from":"Open","event":"Close","outcome":"Applied","to":"Closed"},{"from":"Closed","event":"Ping","outcome":"Refused","to":"Closed"},{"from":"Closed","event":"Close","outcome":"Refused","to":"Closed"}]}
+        ;
+        let sample_json_v2 =
+            \\{"states":["Open","Closed"],"events":["Ping","Close"],"outcomes":["Applied","Refused"],"start":"Open","ends":["Closed"],"moves":[{"from":"Open","event":"Ping","outcome":"Refused","to":"Open"},{"from":"Open","event":"Close","outcome":"Applied","to":"Closed"},{"from":"Closed","event":"Ping","outcome":"Refused","to":"Closed"},{"from":"Closed","event":"Close","outcome":"Refused","to":"Closed"}]}
+        ;
+        let wj = if fs::write_file(io_h, jfile.as_bytes(), sample_json) { true } else |_| { false };
+        testing::expect(wj);
+
+        var spec_names = array::new<string::String>(var r);
+        let sn = string::from_bytes(var r, "Mini");
+        spec_names.push(var r, move sn);
+        let applied_names = array::new<string::String>(var r);
+        var final_outs = array::new<string::String>(var r);
+        let fo = string::from_bytes(var r, ofile.as_bytes());
+        final_outs.push(var r, move fo);
+
+        let batch = machine::table_json_to_kspec_all(var r, spec_names, sample_json, false);
+        testing::expect(batch.ok);
+        var rendered_good = string::new(var r);
+        if batch.rendered.at(0) |ks| {
+            rendered_good.append_bytes(var r, ks.as_bytes());
+        }
+        let wo = if fs::write_file(io_h, ofile.as_bytes(), rendered_good.as_bytes()) { true } else |_| { false };
+        testing::expect(wo);
+
+        let r1 = machine::check_import_machine_cached(
+            io_h, var r, false, false, applied_names, spec_names, jfile.as_bytes(), sample_json, final_outs, true, cdir.as_bytes()
+        );
+        testing::expect_equal<i64>(0, r1.exit_code);
+        testing::expect(!r1.cached);
+
+        let r2 = machine::check_import_machine_cached(
+            io_h, var r, false, false, applied_names, spec_names, jfile.as_bytes(), sample_json, final_outs, true, cdir.as_bytes()
+        );
+        testing::expect_equal<i64>(0, r2.exit_code);
+        testing::expect(r2.cached);
+
+        let r_nc = machine::check_import_machine_cached(
+            io_h, var r, false, false, applied_names, spec_names, jfile.as_bytes(), sample_json, final_outs, false, cdir.as_bytes()
+        );
+        testing::expect_equal<i64>(0, r_nc.exit_code);
+        testing::expect(!r_nc.cached);
+
+        let w_stale = if fs::write_file(io_h, ofile.as_bytes(), "stale content") { true } else |_| { false };
+        testing::expect(w_stale);
+        let r_stale = machine::check_import_machine_cached(
+            io_h, var r, false, false, applied_names, spec_names, jfile.as_bytes(), sample_json, final_outs, true, cdir.as_bytes()
+        );
+        testing::expect_equal<i64>(1, r_stale.exit_code);
+        testing::expect(!r_stale.cached);
+        testing::expect_equal<i64>(1, r_stale.stale_messages.len());
+
+        let w_restored = if fs::write_file(io_h, ofile.as_bytes(), rendered_good.as_bytes()) { true } else |_| { false };
+        testing::expect(w_restored);
+        let r_v2 = machine::check_import_machine_cached(
+            io_h, var r, false, false, applied_names, spec_names, jfile.as_bytes(), sample_json_v2, final_outs, true, cdir.as_bytes()
+        );
+        testing::expect_equal<i64>(1, r_v2.exit_code);
+        testing::expect(!r_v2.cached);
+
+        let r_back = machine::check_import_machine_cached(
+            io_h, var r, false, false, applied_names, spec_names, jfile.as_bytes(), sample_json, final_outs, true, cdir.as_bytes()
+        );
+        testing::expect_equal<i64>(0, r_back.exit_code);
+        testing::expect(r_back.cached);
+
+        if fs::remove_dir_all(io_h, var r, base_b) {} else |_| {}
     }
 }

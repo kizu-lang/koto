@@ -451,56 +451,36 @@ fn main() -> io::Error!process::ExitStatus {
                 }
             }
 
-            var im_store = cache::open_store(
-                handle,
-                var r,
-                check_mode and !im_no_cache and !mem::equal_bytes(jpath.as_bytes(), "-"),
-                "",
-            );
-            var im_cache_active = false;
-            var im_digest = [32]u8{};
-            if im_store.enabled and im_store.bin.valid {
-                var out_deps = array::new<loader::LoadedDep>(var r);
-                var all_readable = true;
-                var oi: i64 = 0;
-                while final_outs.at(oi) |op| {
-                    if fs::read_file(handle, var r, op.as_bytes(), mem::Limit::Bytes(16 * 1024 * 1024)) |existing| {
-                        let od = cache::blake3_bytes(existing.as_bytes());
-                        var rp_str = string::from_bytes(var r, op.as_bytes());
-                        if fs::real_path(handle, var r, op.as_bytes()) |rp| {
-                            rp_str = move rp;
-                        } else |_| {}
-                        let dep = loader::LoadedDep {
-                            path: move rp_str,
-                            digest: od,
-                        };
-                        out_deps.push(var r, move dep);
-                    } else |_| {
-                        all_readable = false;
-                    }
-                    oi = oi + 1;
+            if check_mode {
+                let ck = machine::check_import_machine_cached(
+                    handle,
+                    var r,
+                    cic_format,
+                    module_only,
+                    applied_names,
+                    spec_names,
+                    jpath.as_bytes(),
+                    raw_json.as_bytes(),
+                    final_outs,
+                    !im_no_cache and !mem::equal_bytes(jpath.as_bytes(), "-"),
+                    "",
+                );
+                if ck.error_msg.len() > 0 {
+                    try io::write_stderr(handle, "error: ");
+                    try io::write_stderr_line(handle, ck.error_msg.as_bytes());
                 }
-                if all_readable {
-                    var j_real = string::from_bytes(var r, jpath.as_bytes());
-                    if fs::real_path(handle, var r, jpath.as_bytes()) |jrp| {
-                        j_real = move jrp;
-                    } else |_| {}
-                    im_digest = cache::digest_import_machine_check(
-                        im_store.bin.digest,
-                        cic_format,
-                        module_only,
-                        applied_names,
-                        spec_names,
-                        j_real.as_bytes(),
-                        raw_json.as_bytes(),
-                        out_deps,
-                    );
-                    im_cache_active = true;
-                    if im_store.lookup(var r, im_digest) |_| {
-                        cache::save_store(handle, var r, im_store);
-                        return process::ExitStatus::Specific(0);
-                    }
+                var si: i64 = 0;
+                while ck.stale_messages.at(si) |sm| {
+                    try io::write_stderr_line(handle, sm.as_bytes());
+                    si = si + 1;
                 }
+                if ck.exit_code == 0 {
+                    return process::ExitStatus::Specific(0);
+                }
+                if ck.exit_code == 1 {
+                    return process::ExitStatus::Specific(1);
+                }
+                return process::ExitStatus::Specific(2);
             }
 
             let batch = if cic_format {
@@ -519,36 +499,6 @@ fn main() -> io::Error!process::ExitStatus {
                 while batch.rendered.at(ri) |ks| {
                     try io::write_stdout(handle, ks.as_bytes());
                     ri = ri + 1;
-                }
-                return process::ExitStatus::Specific(0);
-            }
-
-            if check_mode {
-                var stale = false;
-                var oi: i64 = 0;
-                while final_outs.at(oi) |op| {
-                    if batch.rendered.at(oi) |ks| {
-                        let expected_b = ks.as_bytes();
-                        if fs::read_file(handle, var r, op.as_bytes(), mem::Limit::Bytes(16 * 1024 * 1024)) |existing| {
-                            if !mem::equal_bytes(existing.as_bytes(), expected_b) {
-                                try io::write_stderr(handle, "import-machine: stale output: ");
-                                try io::write_stderr_line(handle, op.as_bytes());
-                                stale = true;
-                            }
-                        } else |_| {
-                            try io::write_stderr(handle, "import-machine: missing output: ");
-                            try io::write_stderr_line(handle, op.as_bytes());
-                            stale = true;
-                        }
-                    }
-                    oi = oi + 1;
-                }
-                if stale {
-                    return process::ExitStatus::Specific(1);
-                }
-                if im_cache_active {
-                    im_store.record_pass(var r, im_digest, "import-machine-check");
-                    cache::save_store(handle, var r, im_store);
                 }
                 return process::ExitStatus::Specific(0);
             }
@@ -1006,15 +956,17 @@ fn main() -> io::Error!process::ExitStatus {
         }
 
         let is_check_or_prove = is_check or (!is_eval_cic and !is_test and !is_discover and !is_trace and !is_sim and !is_smt2 and !is_cert);
-        let has_side_effects = html_path.len() > 0
-            or cert_path.len() > 0
-            or emit_num_path.len() > 0
-            or out_path.len() > 0
-            or out_itf_path.len() > 0
-            or out_json_path.len() > 0
-            or emit_mermaid
-            or emit_json
-            or emit_itf;
+        let has_side_effects = cache::has_output_side_effects(
+            html_path.as_bytes(),
+            cert_path.as_bytes(),
+            emit_num_path.as_bytes(),
+            out_path.as_bytes(),
+            out_itf_path.as_bytes(),
+            out_json_path.as_bytes(),
+            emit_mermaid,
+            emit_json,
+            emit_itf,
+        );
         let is_non_spec_src = cic::is_cic_source(src_bytes) or search::is_discover_source(src_bytes) or num::is_num_source(src_bytes);
         let check_cacheable = is_check_or_prove and !no_cache and !has_side_effects;
         let test_cacheable = is_test and !is_non_spec_src and !no_cache and !has_side_effects;
@@ -1036,6 +988,7 @@ fn main() -> io::Error!process::ExitStatus {
                 job_digest = cache::digest_check_cmd(
                     cache_store.bin.digest,
                     subcmd_tag,
+                    cache::normalize_jobs(jobs),
                     cic_fuel,
                     max_liveness_edges,
                     allow_truncated,

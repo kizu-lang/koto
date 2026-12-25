@@ -1,5 +1,8 @@
+import koto::cache;
+import koto::loader;
 import std::array;
 import std::fmt;
+import std::fs;
 import std::json;
 import std::mem;
 import std::string;
@@ -683,5 +686,158 @@ pub fn table_json_to_cic_all(
         ok: true,
         rendered: move rendered,
         error_msg: string::new(var r),
+    };
+}
+
+pub struct ImportMachineCheckResult {
+    pub exit_code: i64,
+    pub cached: bool,
+    pub error_msg: string::String,
+    pub stale_messages: array::Array<string::String>,
+}
+
+pub fn check_import_machine_cached(
+    io: Io,
+    var r: mem::Region,
+    cic_format: bool,
+    module_only: bool,
+    applied_names: array::Array<string::String>,
+    spec_names: array::Array<string::String>,
+    jpath: []u8,
+    raw_json: []u8,
+    final_outs: array::Array<string::String>,
+    use_cache: bool,
+    cache_dir_override: []u8,
+) -> ImportMachineCheckResult {
+    var existing_outs = array::with_capacity<string::String>(var r, final_outs.len());
+    var existing_ok = array::with_capacity<bool>(var r, final_outs.len());
+    var all_readable = true;
+    var oi: i64 = 0;
+    while final_outs.at(oi) |op| {
+        if fs::read_file(io, var r, op.as_bytes(), mem::Limit::Bytes(16 * 1024 * 1024)) |existing| {
+            existing_outs.push(var r, move existing);
+            existing_ok.push(var r, true);
+        } else |_| {
+            let empty_s = string::new(var r);
+            existing_outs.push(var r, move empty_s);
+            existing_ok.push(var r, false);
+            all_readable = false;
+        }
+        oi = oi + 1;
+    }
+
+    var im_store = cache::open_store(
+        io,
+        var r,
+        use_cache and !mem::equal_bytes(jpath, "-"),
+        cache_dir_override,
+    );
+    var im_cache_active = false;
+    var im_digest = [32]u8{};
+    if im_store.enabled and im_store.bin.valid and all_readable {
+        var out_deps = array::with_capacity<loader::LoadedDep>(var r, final_outs.len());
+        var paths_ok = true;
+        oi = 0;
+        while final_outs.at(oi) |op| {
+            if fs::real_path(io, var r, op.as_bytes()) |rp| {
+                var od = [32]u8{};
+                if existing_outs.at(oi) |ebuf| {
+                    od = cache::blake3_bytes(ebuf.as_bytes());
+                }
+                let dep = loader::LoadedDep {
+                    path: move rp,
+                    digest: od,
+                };
+                out_deps.push(var r, move dep);
+            } else |_| {
+                paths_ok = false;
+            }
+            oi = oi + 1;
+        }
+        if paths_ok {
+            if fs::real_path(io, var r, jpath) |j_real| {
+                im_digest = cache::digest_import_machine_check(
+                    im_store.bin.digest,
+                    cic_format,
+                    module_only,
+                    applied_names,
+                    spec_names,
+                    j_real.as_bytes(),
+                    raw_json,
+                    out_deps,
+                );
+                im_cache_active = true;
+                if im_store.lookup(var r, im_digest) |_| {
+                    cache::save_store(io, var r, im_store);
+                    return ImportMachineCheckResult {
+                        exit_code: 0,
+                        cached: true,
+                        error_msg: string::new(var r),
+                        stale_messages: array::new<string::String>(var r),
+                    };
+                }
+            } else |_| {}
+        }
+    }
+
+    let batch = if cic_format {
+        table_json_to_cic_all(var r, spec_names, applied_names, raw_json)
+    } else {
+        table_json_to_kspec_all(var r, spec_names, raw_json, module_only)
+    };
+    if !batch.ok {
+        return ImportMachineCheckResult {
+            exit_code: 2,
+            cached: false,
+            error_msg: string::from_bytes(var r, batch.error_msg.as_bytes()),
+            stale_messages: array::new<string::String>(var r),
+        };
+    }
+
+    var stale = false;
+    var stale_messages = array::new<string::String>(var r);
+    oi = 0;
+    while final_outs.at(oi) |op| {
+        if batch.rendered.at(oi) |ks| {
+            let expected_b = ks.as_bytes();
+            var has_existing = false;
+            if existing_ok.get(oi) |ok_v| { has_existing = ok_v; }
+            if has_existing {
+                var matched = false;
+                if existing_outs.at(oi) |existing| {
+                    matched = mem::equal_bytes(existing.as_bytes(), expected_b);
+                }
+                if !matched {
+                    var msg = string::from_bytes(var r, "import-machine: stale output: ");
+                    msg.append_bytes(var r, op.as_bytes());
+                    stale_messages.push(var r, move msg);
+                    stale = true;
+                }
+            } else {
+                var msg = string::from_bytes(var r, "import-machine: missing output: ");
+                msg.append_bytes(var r, op.as_bytes());
+                stale_messages.push(var r, move msg);
+                stale = true;
+            }
+        }
+        oi = oi + 1;
+    }
+    if stale {
+        return ImportMachineCheckResult {
+            exit_code: 1,
+            cached: false,
+            error_msg: string::new(var r),
+            stale_messages: move stale_messages,
+        };
+    }
+    if im_cache_active {
+        im_store.record_pass(var r, im_digest, "import-machine-check");
+        cache::save_store(io, var r, im_store);
+    }
+    return ImportMachineCheckResult {
+        exit_code: 0,
+        cached: false,
+        error_msg: string::new(var r),
+        stale_messages: move stale_messages,
     };
 }
