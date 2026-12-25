@@ -316,6 +316,7 @@ fn append_spec_sexpr(var r: mem::Region, spec: ast::Spec, eid: i64, var out: str
                 append_spec_sexpr(var r, spec, nd.a, var out);
                 out.append_byte(var r, 41);
             },
+            SetSubset => append_spec_bin_sexpr(var r, spec, "set_subset", nd.a, nd.b, var out),
             LetExpr => {
                 out.append_bytes(var r, "(let ");
                 out.append_bytes(var r, nd.name.as_bytes());
@@ -329,9 +330,15 @@ fn append_spec_sexpr(var r: mem::Region, spec: ast::Spec, eid: i64, var out: str
                 out.append_bytes(var r, "(forall ");
                 out.append_bytes(var r, nd.name.as_bytes());
                 out.append_byte(var r, 32);
-                fmt::append_i64(var r, var out, nd.a);
-                out.append_byte(var r, 32);
-                fmt::append_i64(var r, var out, nd.b);
+                if nd.int_val != 0 {
+                    append_spec_sexpr(var r, spec, nd.a, var out);
+                    out.append_byte(var r, 32);
+                    append_spec_sexpr(var r, spec, nd.b, var out);
+                } else {
+                    fmt::append_i64(var r, var out, nd.a);
+                    out.append_byte(var r, 32);
+                    fmt::append_i64(var r, var out, nd.b);
+                }
                 out.append_byte(var r, 32);
                 append_spec_sexpr(var r, spec, nd.c, var out);
                 out.append_byte(var r, 41);
@@ -340,9 +347,32 @@ fn append_spec_sexpr(var r: mem::Region, spec: ast::Spec, eid: i64, var out: str
                 out.append_bytes(var r, "(exists ");
                 out.append_bytes(var r, nd.name.as_bytes());
                 out.append_byte(var r, 32);
-                fmt::append_i64(var r, var out, nd.a);
+                if nd.int_val != 0 {
+                    append_spec_sexpr(var r, spec, nd.a, var out);
+                    out.append_byte(var r, 32);
+                    append_spec_sexpr(var r, spec, nd.b, var out);
+                } else {
+                    fmt::append_i64(var r, var out, nd.a);
+                    out.append_byte(var r, 32);
+                    fmt::append_i64(var r, var out, nd.b);
+                }
                 out.append_byte(var r, 32);
-                fmt::append_i64(var r, var out, nd.b);
+                append_spec_sexpr(var r, spec, nd.c, var out);
+                out.append_byte(var r, 41);
+            },
+            Count => {
+                out.append_bytes(var r, "(count ");
+                out.append_bytes(var r, nd.name.as_bytes());
+                out.append_byte(var r, 32);
+                if nd.int_val != 0 {
+                    append_spec_sexpr(var r, spec, nd.a, var out);
+                    out.append_byte(var r, 32);
+                    append_spec_sexpr(var r, spec, nd.b, var out);
+                } else {
+                    fmt::append_i64(var r, var out, nd.a);
+                    out.append_byte(var r, 32);
+                    fmt::append_i64(var r, var out, nd.b);
+                }
                 out.append_byte(var r, 32);
                 append_spec_sexpr(var r, spec, nd.c, var out);
                 out.append_byte(var r, 41);
@@ -1603,8 +1633,27 @@ fn expr_collect_other_calls(
                 }
             },
             MapEmpty => expr_collect_other_calls(var r, spec, nd.a, self_idx, allow_self, var out_callees),
-            Forall => expr_collect_other_calls(var r, spec, nd.c, self_idx, allow_self, var out_callees),
-            Exists => expr_collect_other_calls(var r, spec, nd.c, self_idx, allow_self, var out_callees),
+            Forall => {
+                if nd.int_val != 0 {
+                    expr_collect_other_calls(var r, spec, nd.a, self_idx, allow_self, var out_callees);
+                    expr_collect_other_calls(var r, spec, nd.b, self_idx, allow_self, var out_callees);
+                }
+                expr_collect_other_calls(var r, spec, nd.c, self_idx, allow_self, var out_callees);
+            },
+            Exists => {
+                if nd.int_val != 0 {
+                    expr_collect_other_calls(var r, spec, nd.a, self_idx, allow_self, var out_callees);
+                    expr_collect_other_calls(var r, spec, nd.b, self_idx, allow_self, var out_callees);
+                }
+                expr_collect_other_calls(var r, spec, nd.c, self_idx, allow_self, var out_callees);
+            },
+            Count => {
+                if nd.int_val != 0 {
+                    expr_collect_other_calls(var r, spec, nd.a, self_idx, allow_self, var out_callees);
+                    expr_collect_other_calls(var r, spec, nd.b, self_idx, allow_self, var out_callees);
+                }
+                expr_collect_other_calls(var r, spec, nd.c, self_idx, allow_self, var out_callees);
+            },
             IntLit => return,
             BoolLit => return,
             EnumLit => return,

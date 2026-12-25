@@ -88,6 +88,7 @@ pub enum ExprKind {
     SetAdd,
     SetRemove,
     SetSize,
+    SetSubset,
     LetExpr,
     Not,
     Neg,
@@ -108,6 +109,7 @@ pub enum ExprKind {
     Ite,
     Forall,
     Exists,
+    Count,
     Match,
 }
 
@@ -192,6 +194,7 @@ pub struct MutantDecl {
     pub override_consts: array::Array<ConstOverride>,
     pub override_actions: array::Array<ActionDecl>,
     pub expect_fail: string::String,
+    pub expect_fails: array::Array<string::String>,
 }
 
 /// Proof tactic kind inside a `theorem` proof block.
@@ -259,6 +262,7 @@ pub struct Spec {
     pub theorems: array::Array<TheoremDecl>,
     pub explore_binds: array::Array<DomainBind>,
     pub explore_max_states: i64,
+    pub explore_max_liveness_edges: i64,
     pub prove_invariants: array::Array<string::String>,
     pub mutants: array::Array<MutantDecl>,
     pub exprs: array::Array<ExprNode>,
@@ -290,6 +294,7 @@ pub fn new_spec(var r: mem::Region) -> Spec {
         theorems: array::new<TheoremDecl>(var r),
         explore_binds: array::new<DomainBind>(var r),
         explore_max_states: 50000,
+        explore_max_liveness_edges: 0,
         prove_invariants: array::new<string::String>(var r),
         mutants: array::new<MutantDecl>(var r),
         exprs: array::new<ExprNode>(var r),
@@ -496,6 +501,7 @@ pub fn expr_has_prime(spec: Spec, expr_id: i64) -> bool {
             SetAdd => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             SetRemove => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             SetSize => return expr_has_prime(spec, node.a),
+            SetSubset => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             LetExpr => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             Add => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             Sub => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
@@ -512,8 +518,9 @@ pub fn expr_has_prime(spec: Spec, expr_id: i64) -> bool {
             Or => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             Implies => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b),
             Ite => return expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b) or expr_has_prime(spec, node.c),
-            Forall => return expr_has_prime(spec, node.c),
-            Exists => return expr_has_prime(spec, node.c),
+            Forall => return (node.int_val != 0 and (expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b))) or expr_has_prime(spec, node.c),
+            Exists => return (node.int_val != 0 and (expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b))) or expr_has_prime(spec, node.c),
+            Count => return (node.int_val != 0 and (expr_has_prime(spec, node.a) or expr_has_prime(spec, node.b))) or expr_has_prime(spec, node.c),
             Match => {
                 if expr_has_prime(spec, node.a) {
                     return true;

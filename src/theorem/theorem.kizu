@@ -421,8 +421,18 @@ fn expr_eq(wa: WorkArena, a: i64, b: i64) -> bool {
                     }
                     return true;
                 },
-                Forall => return na.a == nb.a and na.b == nb.b and mem::equal_bytes(na.name.as_bytes(), nb.name.as_bytes()) and expr_eq(wa, na.c, nb.c),
-                Exists => return na.a == nb.a and na.b == nb.b and mem::equal_bytes(na.name.as_bytes(), nb.name.as_bytes()) and expr_eq(wa, na.c, nb.c),
+                Forall => return na.int_val == nb.int_val
+                    and mem::equal_bytes(na.name.as_bytes(), nb.name.as_bytes())
+                    and (if na.int_val != 0 { expr_eq(wa, na.a, nb.a) and expr_eq(wa, na.b, nb.b) } else { na.a == nb.a and na.b == nb.b })
+                    and expr_eq(wa, na.c, nb.c),
+                Exists => return na.int_val == nb.int_val
+                    and mem::equal_bytes(na.name.as_bytes(), nb.name.as_bytes())
+                    and (if na.int_val != 0 { expr_eq(wa, na.a, nb.a) and expr_eq(wa, na.b, nb.b) } else { na.a == nb.a and na.b == nb.b })
+                    and expr_eq(wa, na.c, nb.c),
+                Count => return na.int_val == nb.int_val
+                    and mem::equal_bytes(na.name.as_bytes(), nb.name.as_bytes())
+                    and (if na.int_val != 0 { expr_eq(wa, na.a, nb.a) and expr_eq(wa, na.b, nb.b) } else { na.a == nb.a and na.b == nb.b })
+                    and expr_eq(wa, na.c, nb.c),
                 LetExpr => return mem::equal_bytes(na.name.as_bytes(), nb.name.as_bytes()) and expr_eq(wa, na.a, nb.a) and expr_eq(wa, na.b, nb.b),
                 Index => return mem::equal_bytes(na.name.as_bytes(), nb.name.as_bytes()) and expr_eq(wa, na.a, nb.a),
                 PrimeIndex => return mem::equal_bytes(na.name.as_bytes(), nb.name.as_bytes()) and expr_eq(wa, na.a, nb.a),
@@ -572,6 +582,7 @@ fn append_sexpr(var r: mem::Region, spec: ast::Spec, wa: WorkArena, eid: i64, va
                 append_sexpr(var r, spec, wa, nd.a, var out);
                 out.append_byte(var r, 41);
             },
+            SetSubset => append_bin_sexpr(var r, spec, wa, "set_subset", nd.a, nd.b, var out),
             LetExpr => {
                 out.append_bytes(var r, "(let ");
                 out.append_bytes(var r, nd.name.as_bytes());
@@ -585,9 +596,15 @@ fn append_sexpr(var r: mem::Region, spec: ast::Spec, wa: WorkArena, eid: i64, va
                 out.append_bytes(var r, "(forall ");
                 out.append_bytes(var r, nd.name.as_bytes());
                 out.append_byte(var r, 32);
-                fmt::append_i64(var r, var out, nd.a);
-                out.append_byte(var r, 32);
-                fmt::append_i64(var r, var out, nd.b);
+                if nd.int_val != 0 {
+                    append_sexpr(var r, spec, wa, nd.a, var out);
+                    out.append_byte(var r, 32);
+                    append_sexpr(var r, spec, wa, nd.b, var out);
+                } else {
+                    fmt::append_i64(var r, var out, nd.a);
+                    out.append_byte(var r, 32);
+                    fmt::append_i64(var r, var out, nd.b);
+                }
                 out.append_byte(var r, 32);
                 append_sexpr(var r, spec, wa, nd.c, var out);
                 out.append_byte(var r, 41);
@@ -596,9 +613,32 @@ fn append_sexpr(var r: mem::Region, spec: ast::Spec, wa: WorkArena, eid: i64, va
                 out.append_bytes(var r, "(exists ");
                 out.append_bytes(var r, nd.name.as_bytes());
                 out.append_byte(var r, 32);
-                fmt::append_i64(var r, var out, nd.a);
+                if nd.int_val != 0 {
+                    append_sexpr(var r, spec, wa, nd.a, var out);
+                    out.append_byte(var r, 32);
+                    append_sexpr(var r, spec, wa, nd.b, var out);
+                } else {
+                    fmt::append_i64(var r, var out, nd.a);
+                    out.append_byte(var r, 32);
+                    fmt::append_i64(var r, var out, nd.b);
+                }
                 out.append_byte(var r, 32);
-                fmt::append_i64(var r, var out, nd.b);
+                append_sexpr(var r, spec, wa, nd.c, var out);
+                out.append_byte(var r, 41);
+            },
+            Count => {
+                out.append_bytes(var r, "(count ");
+                out.append_bytes(var r, nd.name.as_bytes());
+                out.append_byte(var r, 32);
+                if nd.int_val != 0 {
+                    append_sexpr(var r, spec, wa, nd.a, var out);
+                    out.append_byte(var r, 32);
+                    append_sexpr(var r, spec, wa, nd.b, var out);
+                } else {
+                    fmt::append_i64(var r, var out, nd.a);
+                    out.append_byte(var r, 32);
+                    fmt::append_i64(var r, var out, nd.b);
+                }
                 out.append_byte(var r, 32);
                 append_sexpr(var r, spec, wa, nd.c, var out);
                 out.append_byte(var r, 41);
@@ -899,6 +939,14 @@ fn typecheck_expr(
                 }
                 return ok_inferred(ast::ValType::Int, -1);
             },
+            SetSubset => {
+                let sa = typecheck_expr(var r, spec, wa, params, nd.a);
+                let sb = typecheck_expr(var r, spec, wa, params, nd.b);
+                if !sa.valid or sa.ty != ast::ValType::SetInt or !sb.valid or sb.ty != ast::ValType::SetInt {
+                    return bad_inferred();
+                }
+                return ok_inferred(ast::ValType::Bool, -1);
+            },
             LetExpr => {
                 let ta = typecheck_expr(var r, spec, wa, params, nd.a);
                 if !ta.valid { return bad_inferred(); }
@@ -1010,6 +1058,13 @@ fn typecheck_expr(
                 return tt;
             },
             Forall => {
+                if nd.int_val != 0 {
+                    let ta = typecheck_expr(var r, spec, wa, params, nd.a);
+                    let tb_hi = typecheck_expr(var r, spec, wa, params, nd.b);
+                    if !ta.valid or ta.ty != ast::ValType::Int or !tb_hi.valid or tb_hi.ty != ast::ValType::Int {
+                        return bad_inferred();
+                    }
+                }
                 var sub = clone_params(var r, params);
                 let qd = ast::VarDecl { name: string::from_bytes(var r, nd.name.as_bytes()), ty: ast::ValType::Int, enum_idx: -1, array_len: 0 };
                 sub.push(var r, move qd);
@@ -1018,12 +1073,34 @@ fn typecheck_expr(
                 return ok_inferred(ast::ValType::Bool, -1);
             },
             Exists => {
+                if nd.int_val != 0 {
+                    let ta = typecheck_expr(var r, spec, wa, params, nd.a);
+                    let tb_hi = typecheck_expr(var r, spec, wa, params, nd.b);
+                    if !ta.valid or ta.ty != ast::ValType::Int or !tb_hi.valid or tb_hi.ty != ast::ValType::Int {
+                        return bad_inferred();
+                    }
+                }
                 var sub = clone_params(var r, params);
                 let qd = ast::VarDecl { name: string::from_bytes(var r, nd.name.as_bytes()), ty: ast::ValType::Int, enum_idx: -1, array_len: 0 };
                 sub.push(var r, move qd);
                 let tb = typecheck_expr(var r, spec, wa, sub, nd.c);
                 if !tb.valid or tb.ty != ast::ValType::Bool { return bad_inferred(); }
                 return ok_inferred(ast::ValType::Bool, -1);
+            },
+            Count => {
+                if nd.int_val != 0 {
+                    let ta = typecheck_expr(var r, spec, wa, params, nd.a);
+                    let tb_hi = typecheck_expr(var r, spec, wa, params, nd.b);
+                    if !ta.valid or ta.ty != ast::ValType::Int or !tb_hi.valid or tb_hi.ty != ast::ValType::Int {
+                        return bad_inferred();
+                    }
+                }
+                var sub = clone_params(var r, params);
+                let qd = ast::VarDecl { name: string::from_bytes(var r, nd.name.as_bytes()), ty: ast::ValType::Int, enum_idx: -1, array_len: 0 };
+                sub.push(var r, move qd);
+                let tb = typecheck_expr(var r, spec, wa, sub, nd.c);
+                if !tb.valid or tb.ty != ast::ValType::Bool { return bad_inferred(); }
+                return ok_inferred(ast::ValType::Int, -1);
             },
             Match => {
                 if nd.c <= 0 { return bad_inferred(); }
@@ -1199,10 +1276,17 @@ fn expr_mentions_var(wa: WorkArena, eid: i64, vname: []u8) -> bool {
                 return false;
             },
             Forall => {
+                if nd.int_val != 0 and (expr_mentions_var(wa, nd.a, vname) or expr_mentions_var(wa, nd.b, vname)) { return true; }
                 if mem::equal_bytes(nd.name.as_bytes(), vname) { return false; }
                 return expr_mentions_var(wa, nd.c, vname);
             },
             Exists => {
+                if nd.int_val != 0 and (expr_mentions_var(wa, nd.a, vname) or expr_mentions_var(wa, nd.b, vname)) { return true; }
+                if mem::equal_bytes(nd.name.as_bytes(), vname) { return false; }
+                return expr_mentions_var(wa, nd.c, vname);
+            },
+            Count => {
+                if nd.int_val != 0 and (expr_mentions_var(wa, nd.a, vname) or expr_mentions_var(wa, nd.b, vname)) { return true; }
                 if mem::equal_bytes(nd.name.as_bytes(), vname) { return false; }
                 return expr_mentions_var(wa, nd.c, vname);
             },
@@ -1276,10 +1360,17 @@ fn expr_contains_any_name(wa: WorkArena, eid: i64, cand: []u8) -> bool {
             },
             Forall => {
                 if mem::equal_bytes(nd.name.as_bytes(), cand) { return true; }
+                if nd.int_val != 0 and (expr_contains_any_name(wa, nd.a, cand) or expr_contains_any_name(wa, nd.b, cand)) { return true; }
                 return expr_contains_any_name(wa, nd.c, cand);
             },
             Exists => {
                 if mem::equal_bytes(nd.name.as_bytes(), cand) { return true; }
+                if nd.int_val != 0 and (expr_contains_any_name(wa, nd.a, cand) or expr_contains_any_name(wa, nd.b, cand)) { return true; }
+                return expr_contains_any_name(wa, nd.c, cand);
+            },
+            Count => {
+                if mem::equal_bytes(nd.name.as_bytes(), cand) { return true; }
+                if nd.int_val != 0 and (expr_contains_any_name(wa, nd.a, cand) or expr_contains_any_name(wa, nd.b, cand)) { return true; }
                 return expr_contains_any_name(wa, nd.c, cand);
             },
             LetExpr => {
@@ -1504,8 +1595,13 @@ fn subst_expr(var r: mem::Region, var wa: WorkArena, eid: i64, subs: array::Arra
             return mk_node(var r, var wa, ast::ExprKind::Match, 0, nscrut, astart, new_arms.len(), "", "");
         },
         Forall => {
+            let na = if iv != 0 { subst_expr(var r, var wa, a, subs) } else { a };
+            let nb = if iv != 0 { subst_expr(var r, var wa, b, subs) } else { b };
             let sub_s = filter_subst_name(var r, subs, nm.as_bytes());
-            if sub_s.len() == 0 { return eid; }
+            if sub_s.len() == 0 {
+                if na == a and nb == b { return eid; }
+                return mk_node(var r, var wa, ast::ExprKind::Forall, iv, na, nb, c, nm.as_bytes(), "");
+            }
             var qname = string::from_bytes(var r, nm.as_bytes());
             var body_in = c;
             if subs_capture_binder(wa, c, sub_s, nm.as_bytes()) {
@@ -1518,12 +1614,17 @@ fn subst_expr(var r: mem::Region, var wa: WorkArena, eid: i64, subs: array::Arra
                 qname = move fnm;
             }
             let nc = subst_expr(var r, var wa, body_in, sub_s);
-            if nc == c and mem::equal_bytes(qname.as_bytes(), nm.as_bytes()) { return eid; }
-            return mk_node(var r, var wa, ast::ExprKind::Forall, 0, a, b, nc, qname.as_bytes(), "");
+            if na == a and nb == b and nc == c and mem::equal_bytes(qname.as_bytes(), nm.as_bytes()) { return eid; }
+            return mk_node(var r, var wa, ast::ExprKind::Forall, iv, na, nb, nc, qname.as_bytes(), "");
         },
         Exists => {
+            let na = if iv != 0 { subst_expr(var r, var wa, a, subs) } else { a };
+            let nb = if iv != 0 { subst_expr(var r, var wa, b, subs) } else { b };
             let sub_s = filter_subst_name(var r, subs, nm.as_bytes());
-            if sub_s.len() == 0 { return eid; }
+            if sub_s.len() == 0 {
+                if na == a and nb == b { return eid; }
+                return mk_node(var r, var wa, ast::ExprKind::Exists, iv, na, nb, c, nm.as_bytes(), "");
+            }
             var qname = string::from_bytes(var r, nm.as_bytes());
             var body_in = c;
             if subs_capture_binder(wa, c, sub_s, nm.as_bytes()) {
@@ -1536,8 +1637,31 @@ fn subst_expr(var r: mem::Region, var wa: WorkArena, eid: i64, subs: array::Arra
                 qname = move fnm;
             }
             let nc = subst_expr(var r, var wa, body_in, sub_s);
-            if nc == c and mem::equal_bytes(qname.as_bytes(), nm.as_bytes()) { return eid; }
-            return mk_node(var r, var wa, ast::ExprKind::Exists, 0, a, b, nc, qname.as_bytes(), "");
+            if na == a and nb == b and nc == c and mem::equal_bytes(qname.as_bytes(), nm.as_bytes()) { return eid; }
+            return mk_node(var r, var wa, ast::ExprKind::Exists, iv, na, nb, nc, qname.as_bytes(), "");
+        },
+        Count => {
+            let na = if iv != 0 { subst_expr(var r, var wa, a, subs) } else { a };
+            let nb = if iv != 0 { subst_expr(var r, var wa, b, subs) } else { b };
+            let sub_s = filter_subst_name(var r, subs, nm.as_bytes());
+            if sub_s.len() == 0 {
+                if na == a and nb == b { return eid; }
+                return mk_node(var r, var wa, ast::ExprKind::Count, iv, na, nb, c, nm.as_bytes(), "");
+            }
+            var qname = string::from_bytes(var r, nm.as_bytes());
+            var body_in = c;
+            if subs_capture_binder(wa, c, sub_s, nm.as_bytes()) {
+                var extra = array::new<string::String>(var r);
+                let qcp = string::from_bytes(var r, nm.as_bytes());
+                extra.push(var r, move qcp);
+                let fnm = pick_fresh_alpha(var r, wa, c, sub_s, extra);
+                let fv = mk_var(var r, var wa, fnm.as_bytes());
+                body_in = subst_single(var r, var wa, c, nm.as_bytes(), fv);
+                qname = move fnm;
+            }
+            let nc = subst_expr(var r, var wa, body_in, sub_s);
+            if na == a and nb == b and nc == c and mem::equal_bytes(qname.as_bytes(), nm.as_bytes()) { return eid; }
+            return mk_node(var r, var wa, ast::ExprKind::Count, iv, na, nb, nc, qname.as_bytes(), "");
         },
         LetExpr => {
             let na = subst_expr(var r, var wa, a, subs);
@@ -1630,20 +1754,34 @@ fn replace_subexpr(
             return mk_node(var r, var wa, ast::ExprKind::MapEmpty, iv, na, -1, -1, "", "");
         },
         Forall => {
-            if expr_mentions_var(wa, from_e, nm.as_bytes()) or expr_mentions_var(wa, to_e, nm.as_bytes()) {
-                return root;
+            let na = if iv != 0 { replace_subexpr(var r, var wa, a, from_e, to_e, var replaced) } else { a };
+            let nb = if iv != 0 { replace_subexpr(var r, var wa, b, from_e, to_e, var replaced) } else { b };
+            var nc = c;
+            if !expr_mentions_var(wa, from_e, nm.as_bytes()) and !expr_mentions_var(wa, to_e, nm.as_bytes()) {
+                nc = replace_subexpr(var r, var wa, c, from_e, to_e, var replaced);
             }
-            let nc = replace_subexpr(var r, var wa, c, from_e, to_e, var replaced);
-            if nc == c { return root; }
-            return mk_node(var r, var wa, ast::ExprKind::Forall, 0, a, b, nc, nm.as_bytes(), "");
+            if na == a and nb == b and nc == c { return root; }
+            return mk_node(var r, var wa, ast::ExprKind::Forall, iv, na, nb, nc, nm.as_bytes(), "");
         },
         Exists => {
-            if expr_mentions_var(wa, from_e, nm.as_bytes()) or expr_mentions_var(wa, to_e, nm.as_bytes()) {
-                return root;
+            let na = if iv != 0 { replace_subexpr(var r, var wa, a, from_e, to_e, var replaced) } else { a };
+            let nb = if iv != 0 { replace_subexpr(var r, var wa, b, from_e, to_e, var replaced) } else { b };
+            var nc = c;
+            if !expr_mentions_var(wa, from_e, nm.as_bytes()) and !expr_mentions_var(wa, to_e, nm.as_bytes()) {
+                nc = replace_subexpr(var r, var wa, c, from_e, to_e, var replaced);
             }
-            let nc = replace_subexpr(var r, var wa, c, from_e, to_e, var replaced);
-            if nc == c { return root; }
-            return mk_node(var r, var wa, ast::ExprKind::Exists, 0, a, b, nc, nm.as_bytes(), "");
+            if na == a and nb == b and nc == c { return root; }
+            return mk_node(var r, var wa, ast::ExprKind::Exists, iv, na, nb, nc, nm.as_bytes(), "");
+        },
+        Count => {
+            let na = if iv != 0 { replace_subexpr(var r, var wa, a, from_e, to_e, var replaced) } else { a };
+            let nb = if iv != 0 { replace_subexpr(var r, var wa, b, from_e, to_e, var replaced) } else { b };
+            var nc = c;
+            if !expr_mentions_var(wa, from_e, nm.as_bytes()) and !expr_mentions_var(wa, to_e, nm.as_bytes()) {
+                nc = replace_subexpr(var r, var wa, c, from_e, to_e, var replaced);
+            }
+            if na == a and nb == b and nc == c { return root; }
+            return mk_node(var r, var wa, ast::ExprKind::Count, iv, na, nb, nc, nm.as_bytes(), "");
         },
         LetExpr => {
             let na = replace_subexpr(var r, var wa, a, from_e, to_e, var replaced);
@@ -2114,18 +2252,31 @@ fn unfold_named_in_expr(
             return mk_node(var r, var wa, ast::ExprKind::MapEmpty, iv, na, -1, -1, "", "");
         },
         Forall => {
+            let na = if iv != 0 { unfold_named_in_expr(var r, spec, var wa, a, fn_name, facts, bound_locals, var changed, var blocked, depth + 1) } else { a };
+            let nb = if iv != 0 { unfold_named_in_expr(var r, spec, var wa, b, fn_name, facts, bound_locals, var changed, var blocked, depth + 1) } else { b };
             let bf = filter_facts_not_mentioning(var r, wa, facts, nm.as_bytes());
             let bl = extend_locals_one(var r, bound_locals, nm.as_bytes());
             let nc = unfold_named_in_expr(var r, spec, var wa, c, fn_name, bf, bl, var changed, var blocked, depth + 1);
-            if nc == c { return eid; }
-            return mk_node(var r, var wa, ast::ExprKind::Forall, 0, a, b, nc, nm.as_bytes(), "");
+            if na == a and nb == b and nc == c { return eid; }
+            return mk_node(var r, var wa, ast::ExprKind::Forall, iv, na, nb, nc, nm.as_bytes(), "");
         },
         Exists => {
+            let na = if iv != 0 { unfold_named_in_expr(var r, spec, var wa, a, fn_name, facts, bound_locals, var changed, var blocked, depth + 1) } else { a };
+            let nb = if iv != 0 { unfold_named_in_expr(var r, spec, var wa, b, fn_name, facts, bound_locals, var changed, var blocked, depth + 1) } else { b };
             let bf = filter_facts_not_mentioning(var r, wa, facts, nm.as_bytes());
             let bl = extend_locals_one(var r, bound_locals, nm.as_bytes());
             let nc = unfold_named_in_expr(var r, spec, var wa, c, fn_name, bf, bl, var changed, var blocked, depth + 1);
-            if nc == c { return eid; }
-            return mk_node(var r, var wa, ast::ExprKind::Exists, 0, a, b, nc, nm.as_bytes(), "");
+            if na == a and nb == b and nc == c { return eid; }
+            return mk_node(var r, var wa, ast::ExprKind::Exists, iv, na, nb, nc, nm.as_bytes(), "");
+        },
+        Count => {
+            let na = if iv != 0 { unfold_named_in_expr(var r, spec, var wa, a, fn_name, facts, bound_locals, var changed, var blocked, depth + 1) } else { a };
+            let nb = if iv != 0 { unfold_named_in_expr(var r, spec, var wa, b, fn_name, facts, bound_locals, var changed, var blocked, depth + 1) } else { b };
+            let bf = filter_facts_not_mentioning(var r, wa, facts, nm.as_bytes());
+            let bl = extend_locals_one(var r, bound_locals, nm.as_bytes());
+            let nc = unfold_named_in_expr(var r, spec, var wa, c, fn_name, bf, bl, var changed, var blocked, depth + 1);
+            if na == a and nb == b and nc == c { return eid; }
+            return mk_node(var r, var wa, ast::ExprKind::Count, iv, na, nb, nc, nm.as_bytes(), "");
         },
         LetExpr => {
             let na = unfold_named_in_expr(var r, spec, var wa, a, fn_name, facts, bound_locals, var changed, var blocked, depth + 1);
@@ -2357,18 +2508,31 @@ fn simp_expr(
             return mk_node(var r, var wa, ast::ExprKind::MapEmpty, iv, na, -1, -1, "", "");
         },
         Forall => {
+            let na = if iv != 0 { simp_expr(var r, spec, var wa, a, facts, bound_locals, var changed, var unfold_budget, depth + 1) } else { a };
+            let nb = if iv != 0 { simp_expr(var r, spec, var wa, b, facts, bound_locals, var changed, var unfold_budget, depth + 1) } else { b };
             let bf = filter_facts_not_mentioning(var r, wa, facts, nm.as_bytes());
             let bl = extend_locals_one(var r, bound_locals, nm.as_bytes());
             let nc = simp_expr(var r, spec, var wa, c, bf, bl, var changed, var unfold_budget, depth + 1);
-            if nc == c { return eid; }
-            return mk_node(var r, var wa, ast::ExprKind::Forall, 0, a, b, nc, nm.as_bytes(), "");
+            if na == a and nb == b and nc == c { return eid; }
+            return mk_node(var r, var wa, ast::ExprKind::Forall, iv, na, nb, nc, nm.as_bytes(), "");
         },
         Exists => {
+            let na = if iv != 0 { simp_expr(var r, spec, var wa, a, facts, bound_locals, var changed, var unfold_budget, depth + 1) } else { a };
+            let nb = if iv != 0 { simp_expr(var r, spec, var wa, b, facts, bound_locals, var changed, var unfold_budget, depth + 1) } else { b };
             let bf = filter_facts_not_mentioning(var r, wa, facts, nm.as_bytes());
             let bl = extend_locals_one(var r, bound_locals, nm.as_bytes());
             let nc = simp_expr(var r, spec, var wa, c, bf, bl, var changed, var unfold_budget, depth + 1);
-            if nc == c { return eid; }
-            return mk_node(var r, var wa, ast::ExprKind::Exists, 0, a, b, nc, nm.as_bytes(), "");
+            if na == a and nb == b and nc == c { return eid; }
+            return mk_node(var r, var wa, ast::ExprKind::Exists, iv, na, nb, nc, nm.as_bytes(), "");
+        },
+        Count => {
+            let na = if iv != 0 { simp_expr(var r, spec, var wa, a, facts, bound_locals, var changed, var unfold_budget, depth + 1) } else { a };
+            let nb = if iv != 0 { simp_expr(var r, spec, var wa, b, facts, bound_locals, var changed, var unfold_budget, depth + 1) } else { b };
+            let bf = filter_facts_not_mentioning(var r, wa, facts, nm.as_bytes());
+            let bl = extend_locals_one(var r, bound_locals, nm.as_bytes());
+            let nc = simp_expr(var r, spec, var wa, c, bf, bl, var changed, var unfold_budget, depth + 1);
+            if na == a and nb == b and nc == c { return eid; }
+            return mk_node(var r, var wa, ast::ExprKind::Count, iv, na, nb, nc, nm.as_bytes(), "");
         },
         LetExpr => {
             let na = simp_expr(var r, spec, var wa, a, facts, bound_locals, var changed, var unfold_budget, depth + 1);
@@ -2919,6 +3083,22 @@ fn simp_expr(
             }
             if ns == a { return eid; }
             return mk_node(var r, var wa, ast::ExprKind::SetSize, 0, ns, -1, -1, "", "");
+        },
+        SetSubset => {
+            let na = simp_expr(var r, spec, var wa, a, facts, bound_locals, var changed, var unfold_budget, depth + 1);
+            let nb = simp_expr(var r, spec, var wa, b, facts, bound_locals, var changed, var unfold_budget, depth + 1);
+            if expr_eq(wa, na, nb) {
+                changed = true;
+                return mk_bool(var r, var wa, true);
+            }
+            var ak = ast::ExprKind::VarRef;
+            if wa.exprs.at(na) |an| { ak = an.kind; }
+            if ak == ast::ExprKind::SetEmpty {
+                changed = true;
+                return mk_bool(var r, var wa, true);
+            }
+            if na == a and nb == b { return eid; }
+            return mk_node(var r, var wa, ast::ExprKind::SetSubset, 0, na, nb, -1, "", "");
         },
         _ => {
             let na = simp_expr(var r, spec, var wa, a, facts, bound_locals, var changed, var unfold_budget, depth + 1);
@@ -3779,6 +3959,7 @@ fn find_nested_ite(wa: WorkArena, eid: i64) -> i64 {
             SetEmpty => return -1,
             Forall => return -1,
             Exists => return -1,
+            Count => return -1,
             LetExpr => return -1,
             Index => return find_nested_ite(wa, nd.a),
             PrimeIndex => return find_nested_ite(wa, nd.a),
@@ -4891,14 +5072,39 @@ fn unify_expr(
                     and unify_expr(var r, spec, wa, goal_params, pn.a, tn.a, metas, shadowed, var bound),
                 MapEmpty => return unify_expr(var r, spec, wa, goal_params, pn.a, tn.a, metas, shadowed, var bound),
                 Forall => {
-                    if pn.a != tn.a or pn.b != tn.b or !mem::equal_bytes(pn.name.as_bytes(), tn.name.as_bytes()) {
+                    if pn.int_val != tn.int_val or !mem::equal_bytes(pn.name.as_bytes(), tn.name.as_bytes()) {
+                        return false;
+                    }
+                    if pn.int_val != 0 {
+                        if !unify_expr(var r, spec, wa, goal_params, pn.a, tn.a, metas, shadowed, var bound) { return false; }
+                        if !unify_expr(var r, spec, wa, goal_params, pn.b, tn.b, metas, shadowed, var bound) { return false; }
+                    } else if pn.a != tn.a or pn.b != tn.b {
                         return false;
                     }
                     let sub_sh = extend_locals_one(var r, shadowed, pn.name.as_bytes());
                     return unify_expr(var r, spec, wa, goal_params, pn.c, tn.c, metas, sub_sh, var bound);
                 },
                 Exists => {
-                    if pn.a != tn.a or pn.b != tn.b or !mem::equal_bytes(pn.name.as_bytes(), tn.name.as_bytes()) {
+                    if pn.int_val != tn.int_val or !mem::equal_bytes(pn.name.as_bytes(), tn.name.as_bytes()) {
+                        return false;
+                    }
+                    if pn.int_val != 0 {
+                        if !unify_expr(var r, spec, wa, goal_params, pn.a, tn.a, metas, shadowed, var bound) { return false; }
+                        if !unify_expr(var r, spec, wa, goal_params, pn.b, tn.b, metas, shadowed, var bound) { return false; }
+                    } else if pn.a != tn.a or pn.b != tn.b {
+                        return false;
+                    }
+                    let sub_sh = extend_locals_one(var r, shadowed, pn.name.as_bytes());
+                    return unify_expr(var r, spec, wa, goal_params, pn.c, tn.c, metas, sub_sh, var bound);
+                },
+                Count => {
+                    if pn.int_val != tn.int_val or !mem::equal_bytes(pn.name.as_bytes(), tn.name.as_bytes()) {
+                        return false;
+                    }
+                    if pn.int_val != 0 {
+                        if !unify_expr(var r, spec, wa, goal_params, pn.a, tn.a, metas, shadowed, var bound) { return false; }
+                        if !unify_expr(var r, spec, wa, goal_params, pn.b, tn.b, metas, shadowed, var bound) { return false; }
+                    } else if pn.a != tn.a or pn.b != tn.b {
                         return false;
                     }
                     let sub_sh = extend_locals_one(var r, shadowed, pn.name.as_bytes());
@@ -5017,8 +5223,27 @@ fn collect_subexprs(var r: mem::Region, wa: WorkArena, eid: i64, var out: array:
             Index => collect_subexprs(var r, wa, nd.a, var out),
             PrimeIndex => collect_subexprs(var r, wa, nd.a, var out),
             MapEmpty => collect_subexprs(var r, wa, nd.a, var out),
-            Forall => collect_subexprs(var r, wa, nd.c, var out),
-            Exists => collect_subexprs(var r, wa, nd.c, var out),
+            Forall => {
+                if nd.int_val != 0 {
+                    collect_subexprs(var r, wa, nd.a, var out);
+                    collect_subexprs(var r, wa, nd.b, var out);
+                }
+                collect_subexprs(var r, wa, nd.c, var out);
+            },
+            Exists => {
+                if nd.int_val != 0 {
+                    collect_subexprs(var r, wa, nd.a, var out);
+                    collect_subexprs(var r, wa, nd.b, var out);
+                }
+                collect_subexprs(var r, wa, nd.c, var out);
+            },
+            Count => {
+                if nd.int_val != 0 {
+                    collect_subexprs(var r, wa, nd.a, var out);
+                    collect_subexprs(var r, wa, nd.b, var out);
+                }
+                collect_subexprs(var r, wa, nd.c, var out);
+            },
             Call => {
                 var k: i64 = 0;
                 while k < nd.b {

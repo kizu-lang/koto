@@ -358,8 +358,8 @@ fn parse_type(
     if peek(p).kind == TokKind::LBracket {
         p.pos = p.pos + 1;
         let len_tok = expect_kind(var r, var p, TokKind::Int, "expected array length");
-        if len_tok.int_val <= 0 or len_tok.int_val > 64 {
-            fail(var r, var p, "array length must be in 1..64");
+        if len_tok.int_val <= 0 or len_tok.int_val > 1024 {
+            fail(var r, var p, "array length must be in 1..1024");
         }
         out_arr_len = len_tok.int_val;
         expect_kind(var r, var p, TokKind::RBracket, "expected ']'");
@@ -448,6 +448,66 @@ fn parse_signed_int(var r: mem::Region, var p: Parser) -> i64 {
     return sign * tok.int_val;
 }
 
+fn try_fold_int_expr(spec: ast::Spec, eid: i64, var ok: bool) -> i64 {
+    if !ok or eid < 0 {
+        ok = false;
+        return 0;
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => return nd.int_val,
+            Neg => {
+                let v = try_fold_int_expr(spec, nd.a, var ok);
+                return -v;
+            },
+            Add => return try_fold_int_expr(spec, nd.a, var ok) + try_fold_int_expr(spec, nd.b, var ok),
+            Sub => return try_fold_int_expr(spec, nd.a, var ok) - try_fold_int_expr(spec, nd.b, var ok),
+            Mul => return try_fold_int_expr(spec, nd.a, var ok) * try_fold_int_expr(spec, nd.b, var ok),
+            Div => {
+                let lhs = try_fold_int_expr(spec, nd.a, var ok);
+                let rhs = try_fold_int_expr(spec, nd.b, var ok);
+                if rhs == 0 {
+                    ok = false;
+                    return 0;
+                }
+                return lhs / rhs;
+            },
+            _ => {
+                ok = false;
+                return 0;
+            },
+        }
+    }
+    ok = false;
+    return 0;
+}
+
+fn parse_quant_bounds(
+    var r: mem::Region,
+    var p: Parser,
+    var spec: ast::Spec,
+    var out_dyn: i64,
+    var out_a: i64,
+    var out_b: i64,
+) -> void {
+    let lo_e = parse_add(var r, var p, var spec);
+    expect_kind(var r, var p, TokKind::DotDot, "expected '..'");
+    let hi_e = parse_add(var r, var p, var spec);
+    var lo_ok = true;
+    let lo_v = try_fold_int_expr(spec, lo_e, var lo_ok);
+    var hi_ok = true;
+    let hi_v = try_fold_int_expr(spec, hi_e, var hi_ok);
+    if lo_ok and hi_ok {
+        out_dyn = 0;
+        out_a = lo_v;
+        out_b = hi_v;
+    } else {
+        out_dyn = 1;
+        out_a = lo_e;
+        out_b = hi_e;
+    }
+}
+
 fn parse_expr(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
     if eat_kw(var p, "let") {
         let lname = expect_ident(var r, var p, "expected binding name after 'let'");
@@ -469,12 +529,13 @@ fn parse_expr(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
             fail(var r, var p, "expected 'in' after quantifier variable");
             return -1;
         }
-        let lo = parse_signed_int(var r, var p);
-        expect_kind(var r, var p, TokKind::DotDot, "expected '..'");
-        let hi = parse_signed_int(var r, var p);
+        var qdyn: i64 = 0;
+        var qa: i64 = 0;
+        var qb: i64 = 0;
+        parse_quant_bounds(var r, var p, var spec, var qdyn, var qa, var qb);
         expect_kind(var r, var p, TokKind::Colon, "expected ':' after range");
         let body = parse_expr(var r, var p, var spec);
-        return push_expr_raw(var r, var spec, ast::ExprKind::Forall, 0, lo, hi, body, qvar.as_bytes(), "");
+        return push_expr_raw(var r, var spec, ast::ExprKind::Forall, qdyn, qa, qb, body, qvar.as_bytes(), "");
     }
     if eat_kw(var p, "exists") {
         let qvar = expect_ident(var r, var p, "expected quantifier variable");
@@ -482,12 +543,13 @@ fn parse_expr(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
             fail(var r, var p, "expected 'in' after quantifier variable");
             return -1;
         }
-        let lo = parse_signed_int(var r, var p);
-        expect_kind(var r, var p, TokKind::DotDot, "expected '..'");
-        let hi = parse_signed_int(var r, var p);
+        var qdyn: i64 = 0;
+        var qa: i64 = 0;
+        var qb: i64 = 0;
+        parse_quant_bounds(var r, var p, var spec, var qdyn, var qa, var qb);
         expect_kind(var r, var p, TokKind::Colon, "expected ':' after range");
         let body = parse_expr(var r, var p, var spec);
-        return push_expr_raw(var r, var spec, ast::ExprKind::Exists, 0, lo, hi, body, qvar.as_bytes(), "");
+        return push_expr_raw(var r, var spec, ast::ExprKind::Exists, qdyn, qa, qb, body, qvar.as_bytes(), "");
     }
     return parse_implies(var r, var p, var spec);
 }
@@ -789,6 +851,47 @@ fn parse_primary(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 
             let s_e = parse_expr(var r, var p, var spec);
             expect_kind(var r, var p, TokKind::RParen, "expected ')'");
             return push_expr_raw(var r, var spec, ast::ExprKind::SetSize, 0, s_e, -1, -1, "", "");
+        }
+        if mem::equal_bytes(text_bytes, "set_subset") and peek(p).kind == TokKind::LParen {
+            p.pos = p.pos + 1;
+            let a_e = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::Comma, "expected ','");
+            let b_e = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::RParen, "expected ')'");
+            return push_expr_raw(var r, var spec, ast::ExprKind::SetSubset, 0, a_e, b_e, -1, "", "");
+        }
+        if mem::equal_bytes(text_bytes, "count")
+            and peek(p).kind == TokKind::LParen
+            and peek_at(p, 1).kind == TokKind::Ident
+            and peek_at(p, 2).kind == TokKind::Ident
+            and mem::equal_bytes(tok_text(p.src, peek_at(p, 2)), "in")
+        {
+            p.pos = p.pos + 1;
+            let qvar = expect_ident(var r, var p, "expected count variable");
+            let _ = eat_kw(var p, "in");
+            var qdyn: i64 = 0;
+            var qa: i64 = 0;
+            var qb: i64 = 0;
+            parse_quant_bounds(var r, var p, var spec, var qdyn, var qa, var qb);
+            expect_kind(var r, var p, TokKind::Colon, "expected ':' after range");
+            let body = parse_expr(var r, var p, var spec);
+            expect_kind(var r, var p, TokKind::RParen, "expected ')' after count(...)");
+            return push_expr_raw(var r, var spec, ast::ExprKind::Count, qdyn, qa, qb, body, qvar.as_bytes(), "");
+        }
+        if mem::equal_bytes(text_bytes, "count")
+            and peek(p).kind == TokKind::Ident
+            and peek_at(p, 1).kind == TokKind::Ident
+            and mem::equal_bytes(tok_text(p.src, peek_at(p, 1)), "in")
+        {
+            let qvar = expect_ident(var r, var p, "expected count variable");
+            let _ = eat_kw(var p, "in");
+            var qdyn: i64 = 0;
+            var qa: i64 = 0;
+            var qb: i64 = 0;
+            parse_quant_bounds(var r, var p, var spec, var qdyn, var qa, var qb);
+            expect_kind(var r, var p, TokKind::Colon, "expected ':' after range");
+            let body = parse_expr(var r, var p, var spec);
+            return push_expr_raw(var r, var spec, ast::ExprKind::Count, qdyn, qa, qb, body, qvar.as_bytes(), "");
         }
         if peek(p).kind == TokKind::ColonColon {
             p.pos = p.pos + 1;
@@ -1450,6 +1553,9 @@ pub fn parse(var r: mem::Region, src: []u8) -> ParseResult {
                     } else if eat_kw(var p, "max_states") {
                         expect_kind(var r, var p, TokKind::Assign, "expected '='");
                         spec.explore_max_states = parse_signed_int(var r, var p);
+                    } else if eat_kw(var p, "max_liveness_edges") {
+                        expect_kind(var r, var p, TokKind::Assign, "expected '='");
+                        spec.explore_max_liveness_edges = parse_signed_int(var r, var p);
                     } else {
                         let bname = expect_ident(var r, var p, "expected binding name");
                         if eat_kw(var p, "in") {
@@ -1491,7 +1597,7 @@ pub fn parse(var r: mem::Region, src: []u8) -> ParseResult {
                 expect_kind(var r, var p, TokKind::LBrace, "expected '{'");
                 var ov_consts = array::new<ast::ConstOverride>(var r);
                 var ov_actions = array::new<ast::ActionDecl>(var r);
-                var expect_name = string::new(var r);
+                var expect_fails = array::new<string::String>(var r);
                 while !p.failed and peek(p).kind != TokKind::RBrace and peek(p).kind != TokKind::Eof {
                     if peek(p).kind == TokKind::Semi {
                         p.pos = p.pos + 1;
@@ -1512,7 +1618,13 @@ pub fn parse(var r: mem::Region, src: []u8) -> ParseResult {
                             }
                         }
                     } else if eat_kw(var p, "expect_fail") {
-                        expect_name = expect_ident(var r, var p, "expected invariant or liveness name after expect_fail");
+                        let first_ex = expect_ident(var r, var p, "expected invariant or liveness name after expect_fail");
+                        expect_fails.push(var r, move first_ex);
+                        while !p.failed and peek(p).kind == TokKind::Comma {
+                            p.pos = p.pos + 1;
+                            let next_ex = expect_ident(var r, var p, "expected invariant or liveness name after ','");
+                            expect_fails.push(var r, move next_ex);
+                        }
                     } else {
                         fail(var r, var p, "expected 'override' or 'expect_fail' in mutant");
                     }
@@ -1521,11 +1633,21 @@ pub fn parse(var r: mem::Region, src: []u8) -> ParseResult {
                 if ov_consts.len() == 0 and ov_actions.len() == 0 {
                     fail(var r, var p, "mutant missing override action or const");
                 }
+                var expect_name = string::new(var r);
+                var exi: i64 = 0;
+                while expect_fails.at(exi) |ex| {
+                    if exi > 0 {
+                        expect_name.append_bytes(var r, ", ");
+                    }
+                    expect_name.append_bytes(var r, ex.as_bytes());
+                    exi = exi + 1;
+                }
                 let md = ast::MutantDecl {
                     name: move mname,
                     override_consts: move ov_consts,
                     override_actions: move ov_actions,
                     expect_fail: move expect_name,
+                    expect_fails: move expect_fails,
                 };
                 spec.mutants.push(var r, move md);
             } else {

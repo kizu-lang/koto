@@ -92,6 +92,7 @@ fn is_reserved_ident(name: []u8) -> bool {
         or mem::equal_bytes(name, "set_add")
         or mem::equal_bytes(name, "set_remove")
         or mem::equal_bytes(name, "set_size")
+        or mem::equal_bytes(name, "set_subset")
         or mem::equal_bytes(name, "and")
         or mem::equal_bytes(name, "or")
         or mem::equal_bytes(name, "not");
@@ -606,6 +607,17 @@ fn check_expr(
                 }
                 return ok_type(ast::ValType::Int, -1);
             },
+            SetSubset => {
+                let sa = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
+                let sb = check_expr(var r, spec, node.b, locals, allow_prime, allow_vars, var errs);
+                if sa.valid and sa.ty != ast::ValType::SetInt {
+                    add_err(var r, var errs, "set_subset first argument must be set", "");
+                }
+                if sb.valid and sb.ty != ast::ValType::SetInt {
+                    add_err(var r, var errs, "set_subset second argument must be set", "");
+                }
+                return ok_type(ast::ValType::Bool, -1);
+            },
             LetExpr => {
                 if is_reserved_ident(node.name.as_bytes()) {
                     add_err(var r, var errs, "reserved identifier cannot be used as let binding: ", node.name.as_bytes());
@@ -790,6 +802,13 @@ fn check_expr(
                 if is_reserved_ident(node.name.as_bytes()) {
                     add_err(var r, var errs, "reserved identifier cannot be used as quantifier variable: ", node.name.as_bytes());
                 }
+                if node.int_val != 0 {
+                    let tlo = check_expr(var r, spec, node.a, locals, false, false, var errs);
+                    let thi = check_expr(var r, spec, node.b, locals, false, false, var errs);
+                    if (tlo.valid and tlo.ty != ast::ValType::Int) or (thi.valid and thi.ty != ast::ValType::Int) {
+                        add_err(var r, var errs, "forall bounds must be int", "");
+                    }
+                }
                 var sub = clone_locals(var r, locals);
                 let qd = ast::VarDecl { name: string::from_bytes(var r, node.name.as_bytes()), ty: ast::ValType::Int, enum_idx: -1, array_len: 0 };
                 sub.push(var r, move qd);
@@ -803,6 +822,13 @@ fn check_expr(
                 if is_reserved_ident(node.name.as_bytes()) {
                     add_err(var r, var errs, "reserved identifier cannot be used as quantifier variable: ", node.name.as_bytes());
                 }
+                if node.int_val != 0 {
+                    let tlo = check_expr(var r, spec, node.a, locals, false, false, var errs);
+                    let thi = check_expr(var r, spec, node.b, locals, false, false, var errs);
+                    if (tlo.valid and tlo.ty != ast::ValType::Int) or (thi.valid and thi.ty != ast::ValType::Int) {
+                        add_err(var r, var errs, "exists bounds must be int", "");
+                    }
+                }
                 var sub = clone_locals(var r, locals);
                 let qd = ast::VarDecl { name: string::from_bytes(var r, node.name.as_bytes()), ty: ast::ValType::Int, enum_idx: -1, array_len: 0 };
                 sub.push(var r, move qd);
@@ -811,6 +837,26 @@ fn check_expr(
                     add_err(var r, var errs, "exists body must be bool", "");
                 }
                 return ok_type(ast::ValType::Bool, -1);
+            },
+            Count => {
+                if is_reserved_ident(node.name.as_bytes()) {
+                    add_err(var r, var errs, "reserved identifier cannot be used as count variable: ", node.name.as_bytes());
+                }
+                if node.int_val != 0 {
+                    let tlo = check_expr(var r, spec, node.a, locals, false, false, var errs);
+                    let thi = check_expr(var r, spec, node.b, locals, false, false, var errs);
+                    if (tlo.valid and tlo.ty != ast::ValType::Int) or (thi.valid and thi.ty != ast::ValType::Int) {
+                        add_err(var r, var errs, "count bounds must be int", "");
+                    }
+                }
+                var sub = clone_locals(var r, locals);
+                let qd = ast::VarDecl { name: string::from_bytes(var r, node.name.as_bytes()), ty: ast::ValType::Int, enum_idx: -1, array_len: 0 };
+                sub.push(var r, move qd);
+                let tb = check_expr(var r, spec, node.c, sub, allow_prime, allow_vars, var errs);
+                if tb.valid and tb.ty != ast::ValType::Bool {
+                    add_err(var r, var errs, "count body must be bool", "");
+                }
+                return ok_type(ast::ValType::Int, -1);
             },
             Match => {
                 let ts = check_expr(var r, spec, node.a, locals, allow_prime, allow_vars, var errs);
@@ -1000,11 +1046,28 @@ fn check_calls_decreasing(
             },
             MapEmpty => return check_calls_decreasing(var r, spec, nd.a, fn_name, dec_idx, target_var, subterms),
             Forall => {
+                if nd.int_val != 0 {
+                    if !check_calls_decreasing(var r, spec, nd.a, fn_name, dec_idx, target_var, subterms) { return false; }
+                    if !check_calls_decreasing(var r, spec, nd.b, fn_name, dec_idx, target_var, subterms) { return false; }
+                }
                 let next_subs = clone_names_without_one(var r, subterms, nd.name.as_bytes());
                 let next_target = if mem::len(target_var) > 0 and mem::equal_bytes(nd.name.as_bytes(), target_var) { "" } else { target_var };
                 return check_calls_decreasing(var r, spec, nd.c, fn_name, dec_idx, next_target, next_subs);
             },
             Exists => {
+                if nd.int_val != 0 {
+                    if !check_calls_decreasing(var r, spec, nd.a, fn_name, dec_idx, target_var, subterms) { return false; }
+                    if !check_calls_decreasing(var r, spec, nd.b, fn_name, dec_idx, target_var, subterms) { return false; }
+                }
+                let next_subs = clone_names_without_one(var r, subterms, nd.name.as_bytes());
+                let next_target = if mem::len(target_var) > 0 and mem::equal_bytes(nd.name.as_bytes(), target_var) { "" } else { target_var };
+                return check_calls_decreasing(var r, spec, nd.c, fn_name, dec_idx, next_target, next_subs);
+            },
+            Count => {
+                if nd.int_val != 0 {
+                    if !check_calls_decreasing(var r, spec, nd.a, fn_name, dec_idx, target_var, subterms) { return false; }
+                    if !check_calls_decreasing(var r, spec, nd.b, fn_name, dec_idx, target_var, subterms) { return false; }
+                }
                 let next_subs = clone_names_without_one(var r, subterms, nd.name.as_bytes());
                 let next_target = if mem::len(target_var) > 0 and mem::equal_bytes(nd.name.as_bytes(), target_var) { "" } else { target_var };
                 return check_calls_decreasing(var r, spec, nd.c, fn_name, dec_idx, next_target, next_subs);
@@ -1125,8 +1188,9 @@ fn expr_calls_name(spec: ast::Spec, eid: i64, fn_name: []u8) -> bool {
                 return false;
             },
             MapEmpty => return expr_calls_name(spec, nd.a, fn_name),
-            Forall => return expr_calls_name(spec, nd.c, fn_name),
-            Exists => return expr_calls_name(spec, nd.c, fn_name),
+            Forall => return (nd.int_val != 0 and (expr_calls_name(spec, nd.a, fn_name) or expr_calls_name(spec, nd.b, fn_name))) or expr_calls_name(spec, nd.c, fn_name),
+            Exists => return (nd.int_val != 0 and (expr_calls_name(spec, nd.a, fn_name) or expr_calls_name(spec, nd.b, fn_name))) or expr_calls_name(spec, nd.c, fn_name),
+            Count => return (nd.int_val != 0 and (expr_calls_name(spec, nd.a, fn_name) or expr_calls_name(spec, nd.b, fn_name))) or expr_calls_name(spec, nd.c, fn_name),
             Match => {
                 if expr_calls_name(spec, nd.a, fn_name) { return true; }
                 var k: i64 = 0;
@@ -1181,8 +1245,27 @@ fn collect_other_def_calls(var r: mem::Region, spec: ast::Spec, eid: i64, self_i
                 }
             },
             MapEmpty => collect_other_def_calls(var r, spec, nd.a, self_idx, var out),
-            Forall => collect_other_def_calls(var r, spec, nd.c, self_idx, var out),
-            Exists => collect_other_def_calls(var r, spec, nd.c, self_idx, var out),
+            Forall => {
+                if nd.int_val != 0 {
+                    collect_other_def_calls(var r, spec, nd.a, self_idx, var out);
+                    collect_other_def_calls(var r, spec, nd.b, self_idx, var out);
+                }
+                collect_other_def_calls(var r, spec, nd.c, self_idx, var out);
+            },
+            Exists => {
+                if nd.int_val != 0 {
+                    collect_other_def_calls(var r, spec, nd.a, self_idx, var out);
+                    collect_other_def_calls(var r, spec, nd.b, self_idx, var out);
+                }
+                collect_other_def_calls(var r, spec, nd.c, self_idx, var out);
+            },
+            Count => {
+                if nd.int_val != 0 {
+                    collect_other_def_calls(var r, spec, nd.a, self_idx, var out);
+                    collect_other_def_calls(var r, spec, nd.b, self_idx, var out);
+                }
+                collect_other_def_calls(var r, spec, nd.c, self_idx, var out);
+            },
             Match => {
                 collect_other_def_calls(var r, spec, nd.a, self_idx, var out);
                 var k: i64 = 0;
@@ -1545,8 +1628,25 @@ pub fn check_spec(var r: mem::Region, var spec: ast::Spec) -> CheckResult {
             check_stmt_list(var r, spec, oa.stmt_ids, var locals, var errs);
             oai = oai + 1;
         }
-        if ast::find_invariant(spec, mt.expect_fail.as_bytes()) < 0 and ast::find_liveness(spec, mt.expect_fail.as_bytes()) < 0 {
-            add_err(var r, var errs, "mutant expect_fail references unknown property: ", mt.expect_fail.as_bytes());
+        if mt.expect_fails.len() == 0 {
+            add_err(var r, var errs, "mutant missing expect_fail property: ", mt.name.as_bytes());
+        }
+        var efi: i64 = 0;
+        while mt.expect_fails.at(efi) |ef| {
+            let efb = ef.as_bytes();
+            if ast::find_invariant(spec, efb) < 0 and ast::find_liveness(spec, efb) < 0 {
+                add_err(var r, var errs, "mutant expect_fail references unknown property: ", efb);
+            }
+            var efj: i64 = 0;
+            while efj < efi {
+                if mt.expect_fails.at(efj) |pef| {
+                    if mem::equal_bytes(pef.as_bytes(), efb) {
+                        add_err(var r, var errs, "duplicate expect_fail property in mutant: ", efb);
+                    }
+                }
+                efj = efj + 1;
+            }
+            efi = efi + 1;
         }
         i = i + 1;
     }

@@ -11,6 +11,7 @@ import koto::prover;
 import koto::report;
 import koto::search;
 import koto::sim;
+import koto::suite;
 import koto::theorem;
 import std::array;
 import std::fmt;
@@ -127,14 +128,36 @@ fn append_state_brief(
 
 fn print_usage(handle: Io) -> io::Error!void {
     try io::write_stdout_line(handle, "Usage:");
-    try io::write_stdout_line(handle, "  koto check    <file.koto> [--jobs N] [--html <out.html>] [--cert <out.json>] [--mermaid] [--allow-truncated]");
-    try io::write_stdout_line(handle, "  koto discover <file.koto> [--jobs N] [--cert <out.json>] [--emit-num <out.koto>]");
-    try io::write_stdout_line(handle, "  koto sim      <file.koto> [--seed N] [--count N] [--steps N]");
-    try io::write_stdout_line(handle, "  koto trace    <file.koto> [--seed N] [--count N] [--steps N] [-o <out.json>]");
-    try io::write_stdout_line(handle, "  koto smt2     <file.koto> [-o <out.smt2>]");
-    try io::write_stdout_line(handle, "  koto export-cert <file.koto> [--jobs N] [-o <out.json>]");
-    try io::write_stdout_line(handle, "  koto import-machine <name> <table.json> [-o <out.koto>]");
+    try io::write_stdout_line(handle, "  koto check          <file.koto> [--jobs N] [--max-liveness-edges N] [--html <out.html>] [--cert <out.json>] [--mermaid] [--allow-truncated]");
+    try io::write_stdout_line(handle, "  koto suite          <manifest.txt> [--target <name>]... [--max-liveness-edges N] [--allow-truncated] [target...]");
+    try io::write_stdout_line(handle, "  koto discover       <file.koto> [--jobs N] [--cert <out.json>] [--emit-num <out.koto>]");
+    try io::write_stdout_line(handle, "  koto sim            <file.koto> [--seed N] [--count N] [--steps N]");
+    try io::write_stdout_line(handle, "  koto trace          <file.koto> [--seed N] [--count N] [--steps N] [-o <out.json>]");
+    try io::write_stdout_line(handle, "  koto smt2           <file.koto> [-o <out.smt2>]");
+    try io::write_stdout_line(handle, "  koto export-cert    <file.koto> [--jobs N] [-o <out.json>]");
+    try io::write_stdout_line(handle, "  koto import-machine [--check] [--module] <table.json|-> <out1.koto> [<out2.koto> ...]");
+    try io::write_stdout_line(handle, "  koto import-machine [--check] [--module] <name[,name2...]> <table.json|-> [-o <out.koto>]...");
     return;
+}
+
+fn split_comma_names(var r: mem::Region, text: []u8) -> array::Array<string::String> {
+    var out = array::new<string::String>(var r);
+    let n = mem::len(text);
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i <= n {
+        if i == n or text[i] == 44 {
+            if i > start {
+                if mem::slice(text, start, i) |seg| {
+                    let s = string::from_bytes(var r, seg);
+                    out.push(var r, move s);
+                }
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return move out;
 }
 
 fn main() -> io::Error!process::ExitStatus {
@@ -155,54 +178,272 @@ fn main() -> io::Error!process::ExitStatus {
         }
 
         if mem::equal_bytes(cmd_bytes, "import-machine") {
-            if argv.len() < 3 {
-                try print_usage(handle);
-                return process::ExitStatus::Specific(2);
-            }
-            var mname = string::new(var r);
-            if argv.at(1) |a| { mname.append_bytes(var r, a.as_bytes()); }
-            var jpath = string::new(var r);
-            if argv.at(2) |a| { jpath.append_bytes(var r, a.as_bytes()); }
-            var out_path = string::new(var r);
-            var idx: i64 = 3;
+            var check_mode = false;
+            var module_only = false;
+            var out_paths = array::new<string::String>(var r);
+            var pos_args = array::new<string::String>(var r);
+            var idx: i64 = 1;
             while argv.at(idx) |arg| {
-                if mem::equal_bytes(arg.as_bytes(), "-o") {
+                let ab = arg.as_bytes();
+                if mem::equal_bytes(ab, "--check") or mem::equal_bytes(ab, "-check") {
+                    check_mode = true;
+                } else if mem::equal_bytes(ab, "--module") {
+                    module_only = true;
+                } else if mem::equal_bytes(ab, "-o") or mem::equal_bytes(ab, "--out") {
                     idx = idx + 1;
                     if argv.at(idx) |op| {
-                        out_path.clear();
-                        out_path.append_bytes(var r, op.as_bytes());
+                        let cp = string::from_bytes(var r, op.as_bytes());
+                        out_paths.push(var r, move cp);
                     } else {
                         try io::write_stderr_line(handle, "error: missing argument for -o");
                         return process::ExitStatus::Specific(2);
                     }
-                } else {
+                } else if mem::len(ab) > 1 and ab[0] == 45 {
                     try io::write_stderr(handle, "error: unknown option ");
-                    try io::write_stderr_line(handle, arg.as_bytes());
+                    try io::write_stderr_line(handle, ab);
                     return process::ExitStatus::Specific(2);
+                } else {
+                    let cp = string::from_bytes(var r, ab);
+                    pos_args.push(var r, move cp);
                 }
                 idx = idx + 1;
             }
-            if fs::read_file(handle, var r, jpath.as_bytes(), mem::Limit::Bytes(4 * 1024 * 1024)) |raw| {
-                if machine::table_json_to_kspec(var r, mname.as_bytes(), raw.as_bytes()) |ks| {
-                    if out_path.len() > 0 {
-                        if fs::write_file(handle, out_path.as_bytes(), ks.as_bytes()) {
-                            return process::ExitStatus::Specific(0);
+
+            if pos_args.len() < 1 {
+                try print_usage(handle);
+                return process::ExitStatus::Specific(2);
+            }
+
+            var jpath = string::new(var r);
+            var spec_names = array::new<string::String>(var r);
+            var final_outs = array::new<string::String>(var r);
+
+            if out_paths.len() > 0 {
+                if pos_args.len() == 1 {
+                    if pos_args.at(0) |p0| { jpath.append_bytes(var r, p0.as_bytes()); }
+                    var oi: i64 = 0;
+                    while out_paths.at(oi) |op| {
+                        let ob = op.as_bytes();
+                        if mem::index_of(ob, "=") |eq_pos| {
+                            if mem::slice(ob, 0, eq_pos) |nm| {
+                                let ns = string::from_bytes(var r, nm);
+                                spec_names.push(var r, move ns);
+                            }
+                            if mem::slice(ob, eq_pos + 1, mem::len(ob)) |fp| {
+                                let fs_s = string::from_bytes(var r, fp);
+                                final_outs.push(var r, move fs_s);
+                            }
+                        } else {
+                            let derived = machine::filename_to_spec_name(var r, ob);
+                            spec_names.push(var r, move derived);
+                            let fs_s = string::from_bytes(var r, ob);
+                            final_outs.push(var r, move fs_s);
+                        }
+                        oi = oi + 1;
+                    }
+                } else if pos_args.len() == 2 {
+                    if pos_args.at(0) |p0| {
+                        spec_names = split_comma_names(var r, p0.as_bytes());
+                    }
+                    if pos_args.at(1) |p1| { jpath.append_bytes(var r, p1.as_bytes()); }
+                    var oi: i64 = 0;
+                    while out_paths.at(oi) |op| {
+                        let fs_s = string::from_bytes(var r, op.as_bytes());
+                        final_outs.push(var r, move fs_s);
+                        oi = oi + 1;
+                    }
+                    if spec_names.len() != final_outs.len() {
+                        try io::write_stderr_line(handle, "error: spec name count must match -o output count");
+                        return process::ExitStatus::Specific(2);
+                    }
+                } else {
+                    try io::write_stderr_line(handle, "error: too many positional arguments with -o");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if pos_args.len() >= 2 {
+                var p0_s = string::new(var r);
+                var p1_s = string::new(var r);
+                if pos_args.at(0) |p0| { p0_s.append_bytes(var r, p0.as_bytes()); }
+                if pos_args.at(1) |p1| { p1_s.append_bytes(var r, p1.as_bytes()); }
+                let p0_b = p0_s.as_bytes();
+                let p1_b = p1_s.as_bytes();
+                let multi_pos_mode = pos_args.len() >= 3
+                    or mem::equal_bytes(p0_b, "-")
+                    or mem::ends_with(p0_b, ".json")
+                    or mem::ends_with(p1_b, ".koto")
+                    or mem::ends_with(p1_b, ".kspec");
+                if multi_pos_mode {
+                    jpath.append_bytes(var r, p0_b);
+                    var pi: i64 = 1;
+                    while pos_args.at(pi) |op| {
+                        let ob = op.as_bytes();
+                        if mem::index_of(ob, "=") |eq_pos| {
+                            if mem::slice(ob, 0, eq_pos) |nm| {
+                                let ns = string::from_bytes(var r, nm);
+                                spec_names.push(var r, move ns);
+                            }
+                            if mem::slice(ob, eq_pos + 1, mem::len(ob)) |fp| {
+                                let fs_s = string::from_bytes(var r, fp);
+                                final_outs.push(var r, move fs_s);
+                            }
+                        } else {
+                            let derived = machine::filename_to_spec_name(var r, ob);
+                            spec_names.push(var r, move derived);
+                            let fs_s = string::from_bytes(var r, ob);
+                            final_outs.push(var r, move fs_s);
+                        }
+                        pi = pi + 1;
+                    }
+                } else {
+                    spec_names = split_comma_names(var r, p0_b);
+                    jpath.append_bytes(var r, p1_b);
+                }
+            } else {
+                try print_usage(handle);
+                return process::ExitStatus::Specific(2);
+            }
+
+            if check_mode and final_outs.len() == 0 {
+                try io::write_stderr_line(handle, "error: --check requires at least one output file");
+                return process::ExitStatus::Specific(2);
+            }
+
+            var raw_json = string::new(var r);
+            if mem::equal_bytes(jpath.as_bytes(), "-") {
+                if io::read_stdin(handle, var r, mem::Limit::Bytes(16 * 1024 * 1024)) |stdin_s| {
+                    raw_json = move stdin_s;
+                } else |_| {
+                    try io::write_stderr_line(handle, "error: cannot read machine JSON from stdin");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else {
+                if fs::read_file(handle, var r, jpath.as_bytes(), mem::Limit::Bytes(16 * 1024 * 1024)) |file_s| {
+                    raw_json = move file_s;
+                } else |_| {
+                    try io::write_stderr_line(handle, "error: cannot read machine JSON file");
+                    return process::ExitStatus::Specific(2);
+                }
+            }
+
+            let batch = machine::table_json_to_kspec_all(var r, spec_names, raw_json.as_bytes(), module_only);
+            if !batch.ok {
+                try io::write_stderr(handle, "error: ");
+                try io::write_stderr_line(handle, batch.error_msg.as_bytes());
+                return process::ExitStatus::Specific(2);
+            }
+
+            if final_outs.len() == 0 {
+                var ri: i64 = 0;
+                while batch.rendered.at(ri) |ks| {
+                    try io::write_stdout(handle, ks.as_bytes());
+                    ri = ri + 1;
+                }
+                return process::ExitStatus::Specific(0);
+            }
+
+            if check_mode {
+                var stale = false;
+                var oi: i64 = 0;
+                while final_outs.at(oi) |op| {
+                    if batch.rendered.at(oi) |ks| {
+                        let expected_b = ks.as_bytes();
+                        if fs::read_file(handle, var r, op.as_bytes(), mem::Limit::Bytes(16 * 1024 * 1024)) |existing| {
+                            if !mem::equal_bytes(existing.as_bytes(), expected_b) {
+                                try io::write_stderr(handle, "import-machine: stale output: ");
+                                try io::write_stderr_line(handle, op.as_bytes());
+                                stale = true;
+                            }
                         } else |_| {
-                            try io::write_stderr_line(handle, "error: failed to write output file");
+                            try io::write_stderr(handle, "import-machine: missing output: ");
+                            try io::write_stderr_line(handle, op.as_bytes());
+                            stale = true;
+                        }
+                    }
+                    oi = oi + 1;
+                }
+                if stale {
+                    return process::ExitStatus::Specific(1);
+                }
+                return process::ExitStatus::Specific(0);
+            }
+
+            var oi: i64 = 0;
+            while final_outs.at(oi) |op| {
+                if batch.rendered.at(oi) |ks| {
+                    if fs::write_file(handle, op.as_bytes(), ks.as_bytes()) {
+                    } else |_| {
+                        try io::write_stderr(handle, "error: failed to write output file: ");
+                        try io::write_stderr_line(handle, op.as_bytes());
+                        return process::ExitStatus::Specific(2);
+                    }
+                }
+                oi = oi + 1;
+            }
+            return process::ExitStatus::Specific(0);
+        }
+
+        if mem::equal_bytes(cmd_bytes, "suite") {
+            var manifest_path = string::new(var r);
+            var selected_targets = array::new<string::String>(var r);
+            var suite_allow_truncated = false;
+            var suite_max_live_edges: i64 = 0;
+            var idx: i64 = 1;
+            while argv.at(idx) |arg| {
+                let s = arg.as_bytes();
+                if mem::equal_bytes(s, "--target") or mem::equal_bytes(s, "-t") {
+                    idx = idx + 1;
+                    if argv.at(idx) |tv| {
+                        let ts = string::from_bytes(var r, tv.as_bytes());
+                        selected_targets.push(var r, move ts);
+                    } else {
+                        try io::write_stderr_line(handle, "error: missing argument for --target");
+                        return process::ExitStatus::Specific(2);
+                    }
+                } else if mem::equal_bytes(s, "--allow-truncated") {
+                    suite_allow_truncated = true;
+                } else if mem::equal_bytes(s, "--max-liveness-edges") {
+                    idx = idx + 1;
+                    if argv.at(idx) |mv| {
+                        if parse_strict_i64(mv.as_bytes()) |v| {
+                            suite_max_live_edges = v;
+                        } else {
+                            try io::write_stderr_line(handle, "error: invalid integer for --max-liveness-edges");
                             return process::ExitStatus::Specific(2);
                         }
                     } else {
-                        try io::write_stdout(handle, ks.as_bytes());
-                        return process::ExitStatus::Specific(0);
+                        try io::write_stderr_line(handle, "error: missing argument for --max-liveness-edges");
+                        return process::ExitStatus::Specific(2);
                     }
-                } else {
-                    try io::write_stderr_line(handle, "error: invalid std::machine JSON table");
+                } else if mem::len(s) > 0 and s[0] == 45 {
+                    try io::write_stderr(handle, "error: unknown flag ");
+                    try io::write_stderr_line(handle, s);
                     return process::ExitStatus::Specific(2);
+                } else if manifest_path.len() == 0 {
+                    manifest_path.append_bytes(var r, s);
+                } else {
+                    let ts = string::from_bytes(var r, s);
+                    selected_targets.push(var r, move ts);
                 }
-            } else |_| {
-                try io::write_stderr_line(handle, "error: cannot read machine JSON file");
+                idx = idx + 1;
+            }
+            if manifest_path.len() == 0 {
+                try print_usage(handle);
                 return process::ExitStatus::Specific(2);
             }
+            let srep = suite::run_suite_file(
+                handle, var r, manifest_path.as_bytes(), selected_targets, suite_allow_truncated, suite_max_live_edges,
+            );
+            if srep.parse_error {
+                try io::write_stderr(handle, "error: ");
+                try io::write_stderr_line(handle, srep.error_msg.as_bytes());
+                return process::ExitStatus::Specific(2);
+            }
+            let out = suite::format_suite_terminal(var r, manifest_path.as_bytes(), srep);
+            try io::write_stdout(handle, out.as_bytes());
+            if srep.ok {
+                return process::ExitStatus::Specific(0);
+            }
+            return process::ExitStatus::Specific(1);
         }
 
         let is_check = mem::equal_bytes(cmd_bytes, "check");
@@ -228,6 +469,7 @@ fn main() -> io::Error!process::ExitStatus {
         var out_path = string::new(var r);
         var emit_mermaid = false;
         var allow_truncated = false;
+        var max_liveness_edges: i64 = 0;
         var seed: i64 = 1;
         var count: i64 = 100;
         var steps: i64 = 25;
@@ -332,6 +574,19 @@ fn main() -> io::Error!process::ExitStatus {
                 emit_mermaid = true;
             } else if mem::equal_bytes(s, "--allow-truncated") {
                 allow_truncated = true;
+            } else if mem::equal_bytes(s, "--max-liveness-edges") {
+                i = i + 1;
+                if argv.at(i) |mv| {
+                    if parse_strict_i64(mv.as_bytes()) |v| {
+                        max_liveness_edges = v;
+                    } else {
+                        try io::write_stderr_line(handle, "error: invalid integer for --max-liveness-edges");
+                        return process::ExitStatus::Specific(2);
+                    }
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --max-liveness-edges");
+                    return process::ExitStatus::Specific(2);
+                }
             } else if mem::len(s) > 0 and s[0] == 45 {
                 try io::write_stderr(handle, "error: unknown flag ");
                 try io::write_stderr_line(handle, s);
@@ -572,6 +827,9 @@ fn main() -> io::Error!process::ExitStatus {
             try io::write_stderr(handle, "parse error: ");
             try io::write_stderr_line(handle, parsed.error_msg.as_bytes());
             return process::ExitStatus::Specific(2);
+        }
+        if max_liveness_edges > 0 {
+            parsed.spec.explore_max_liveness_edges = max_liveness_edges;
         }
 
         let checked = check::check_spec(var r, var parsed.spec);

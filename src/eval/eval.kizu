@@ -552,6 +552,65 @@ fn heap_set_size(heap: ValHeap, sid: i64) -> i64 {
     return 0;
 }
 
+fn heap_set_subset(heap: ValHeap, sid_a: i64, sid_b: i64) -> bool {
+    if sid_a == sid_b {
+        return true;
+    }
+    if sid_a < 0 or sid_a >= heap.kinds.len() or sid_b < 0 or sid_b >= heap.kinds.len() {
+        return false;
+    }
+    var hk_a = HeapKind::Data;
+    var hk_b = HeapKind::Data;
+    if heap.kinds.get(sid_a) |k| { hk_a = k; }
+    if heap.kinds.get(sid_b) |k| { hk_b = k; }
+    if hk_a != HeapKind::SetInt or hk_b != HeapKind::SetInt {
+        return false;
+    }
+    var sub_a: i64 = -1;
+    var sub_b: i64 = -1;
+    if heap.sub_idx.get(sid_a) |si| { sub_a = si; }
+    if heap.sub_idx.get(sid_b) |si| { sub_b = si; }
+    if heap.sets.at(sub_a) |sa| {
+        if heap.sets.at(sub_b) |sb| {
+            let la = sa.elems.len();
+            let lb = sb.elems.len();
+            if la == 0 {
+                return true;
+            }
+            if la > lb {
+                return false;
+            }
+            var ia: i64 = 0;
+            var ib: i64 = 0;
+            while ia < la {
+                var va: i64 = 0;
+                if sa.elems.get(ia) |v| { va = v; }
+                while ib < lb {
+                    var vb: i64 = 0;
+                    if sb.elems.get(ib) |v| { vb = v; }
+                    if vb < va {
+                        ib = ib + 1;
+                    } else {
+                        break;
+                    }
+                }
+                if ib >= lb {
+                    return false;
+                }
+                var vb2: i64 = 0;
+                if sb.elems.get(ib) |v| { vb2 = v; }
+                if vb2 != va {
+                    return false;
+                }
+                ia = ia + 1;
+                ib = ib + 1;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Looks up an explore domain binding index by name.
 pub fn find_bind_idx(spec: ast::Spec, name: []u8) -> i64 {
     var i: i64 = 0;
@@ -724,7 +783,7 @@ fn eval_expr_rec(
     depth: i64,
     var eval_err: bool,
 ) -> i64 {
-    if depth > 64 {
+    if depth > 256 {
         eval_err = true;
         return 0;
     }
@@ -887,6 +946,11 @@ fn eval_expr_rec(
                 let sid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 return heap_set_size(heap, sid);
             },
+            SetSubset => {
+                let sa = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let sb = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return if heap_set_subset(heap, sa, sb) { 1 } else { 0 };
+            },
             LetExpr => {
                 let val = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 let saved = locals_len;
@@ -944,13 +1008,23 @@ fn eval_expr_rec(
                 return eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
             },
             Forall => {
-                if node.a > node.b {
+                let lo = if node.int_val != 0 {
+                    eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err)
+                } else {
+                    node.a
+                };
+                let hi = if node.int_val != 0 {
+                    eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err)
+                } else {
+                    node.b
+                };
+                if eval_err or lo > hi {
                     return 1;
                 }
                 let saved = locals_len;
-                push_local(var sr, var locals, var locals_len, node.name.as_bytes(), node.a);
-                var qv = node.a;
-                while qv <= node.b {
+                push_local(var sr, var locals, var locals_len, node.name.as_bytes(), lo);
+                var qv = lo;
+                while qv <= hi {
                     if locals.at_mut(saved) |var lv| { lv.val = qv; }
                     if eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) == 0 {
                         locals_len = saved;
@@ -962,13 +1036,23 @@ fn eval_expr_rec(
                 return 1;
             },
             Exists => {
-                if node.a > node.b {
+                let lo = if node.int_val != 0 {
+                    eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err)
+                } else {
+                    node.a
+                };
+                let hi = if node.int_val != 0 {
+                    eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err)
+                } else {
+                    node.b
+                };
+                if eval_err or lo > hi {
                     return 0;
                 }
                 let saved = locals_len;
-                push_local(var sr, var locals, var locals_len, node.name.as_bytes(), node.a);
-                var qv = node.a;
-                while qv <= node.b {
+                push_local(var sr, var locals, var locals_len, node.name.as_bytes(), lo);
+                var qv = lo;
+                while qv <= hi {
                     if locals.at_mut(saved) |var lv| { lv.val = qv; }
                     if eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) != 0 {
                         locals_len = saved;
@@ -978,6 +1062,38 @@ fn eval_expr_rec(
                 }
                 locals_len = saved;
                 return 0;
+            },
+            Count => {
+                let lo = if node.int_val != 0 {
+                    eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err)
+                } else {
+                    node.a
+                };
+                let hi = if node.int_val != 0 {
+                    eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err)
+                } else {
+                    node.b
+                };
+                if eval_err or lo > hi {
+                    return 0;
+                }
+                let saved = locals_len;
+                push_local(var sr, var locals, var locals_len, node.name.as_bytes(), lo);
+                var cnt: i64 = 0;
+                var qv = lo;
+                while qv <= hi {
+                    if locals.at_mut(saved) |var lv| { lv.val = qv; }
+                    if eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) != 0 {
+                        cnt = cnt + 1;
+                    }
+                    if eval_err {
+                        locals_len = saved;
+                        return 0;
+                    }
+                    qv = qv + 1;
+                }
+                locals_len = saved;
+                return cnt;
             },
             Match => {
                 let sv = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
@@ -1624,7 +1740,7 @@ fn expr_uses_state_var_rec(
     if eid < 0 {
         return false;
     }
-    if depth > 48 {
+    if depth > 256 {
         return true;
     }
     if spec.exprs.at(eid) |node| {
@@ -1695,10 +1811,26 @@ fn expr_uses_state_var_rec(
                 return expr_uses_state_var_rec(var r, spec, node.b, sub_locals, var visited_defs, depth);
             },
             Forall => {
+                if node.int_val != 0 {
+                    if expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth) { return true; }
+                    if expr_uses_state_var_rec(var r, spec, node.b, locals, var visited_defs, depth) { return true; }
+                }
                 let sub_locals = eval_locals_extend(var r, locals, node.name.as_bytes());
                 return expr_uses_state_var_rec(var r, spec, node.c, sub_locals, var visited_defs, depth);
             },
             Exists => {
+                if node.int_val != 0 {
+                    if expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth) { return true; }
+                    if expr_uses_state_var_rec(var r, spec, node.b, locals, var visited_defs, depth) { return true; }
+                }
+                let sub_locals = eval_locals_extend(var r, locals, node.name.as_bytes());
+                return expr_uses_state_var_rec(var r, spec, node.c, sub_locals, var visited_defs, depth);
+            },
+            Count => {
+                if node.int_val != 0 {
+                    if expr_uses_state_var_rec(var r, spec, node.a, locals, var visited_defs, depth) { return true; }
+                    if expr_uses_state_var_rec(var r, spec, node.b, locals, var visited_defs, depth) { return true; }
+                }
                 let sub_locals = eval_locals_extend(var r, locals, node.name.as_bytes());
                 return expr_uses_state_var_rec(var r, spec, node.c, sub_locals, var visited_defs, depth);
             },
@@ -1921,7 +2053,14 @@ fn find_init_eq_in_expr(
             return true;
         }
         if is_arr and node.kind == ast::ExprKind::Forall and mem::len(quant_var) == 0 {
-            if elem_idx >= node.a and elem_idx <= node.b {
+            var qlo = node.a;
+            var qhi = node.b;
+            var bounds_ok = true;
+            if node.int_val != 0 {
+                qlo = eval_const_only(spec, node.a, const_vals, "", 0, var bounds_ok);
+                qhi = eval_const_only(spec, node.b, const_vals, "", 0, var bounds_ok);
+            }
+            if bounds_ok and elem_idx >= qlo and elem_idx <= qhi {
                 return find_init_eq_in_expr(
                     var heap_r, var sr, spec, cache, node.c, var_name, is_arr, elem_idx,
                     node.name.as_bytes(), elem_idx, const_vals, var heap, var out_vals, var eval_err,
@@ -2588,38 +2727,55 @@ struct AdjGraph {
     edge_next: array::Array<i64>,
     edge_to: array::Array<i64>,
     edge_action: array::Array<i64>,
-    edge_label: array::Array<string::String>,
+    edge_label_id: array::Array<i64>,
+    label_pool: array::Array<string::String>,
 }
 
-fn new_adj_graph(var r: mem::Region, n: i64) -> AdjGraph {
-    var head = array::new<i64>(var r);
+fn build_adj_graph(
+    var r: mem::Region,
+    n: i64,
+    all_from: array::Array<i64>,
+    move all_to: array::Array<i64>,
+    move all_act: array::Array<i64>,
+    move all_lbl_id: array::Array<i64>,
+    move label_pool: array::Array<string::String>,
+) -> AdjGraph {
+    var head = array::with_capacity<i64>(var r, n);
     var i: i64 = 0;
     while i < n {
         head.push(var r, -1);
         i = i + 1;
     }
+    let m = all_from.len();
+    var next = array::with_capacity<i64>(var r, m);
+    var ei: i64 = 0;
+    while all_from.get(ei) |u| {
+        var prev_head: i64 = -1;
+        if head.get(u) |h| { prev_head = h; }
+        next.push(var r, prev_head);
+        if head.at_mut(u) |var slot| {
+            slot = ei;
+        }
+        ei = ei + 1;
+    }
     return AdjGraph {
         n: n,
         edge_head: move head,
-        edge_next: array::new<i64>(var r),
-        edge_to: array::new<i64>(var r),
-        edge_action: array::new<i64>(var r),
-        edge_label: array::new<string::String>(var r),
+        edge_next: move next,
+        edge_to: move all_to,
+        edge_action: move all_act,
+        edge_label_id: move all_lbl_id,
+        label_pool: move label_pool,
     };
 }
 
-fn adj_add_edge(var r: mem::Region, var g: AdjGraph, u: i64, v: i64, action_idx: i64, label: []u8) -> void {
-    let eid = g.edge_to.len();
-    var prev_head: i64 = -1;
-    if g.edge_head.get(u) |h| { prev_head = h; }
-    g.edge_next.push(var r, prev_head);
-    g.edge_to.push(var r, v);
-    g.edge_action.push(var r, action_idx);
-    let ls = string::from_bytes(var r, label);
-    g.edge_label.push(var r, move ls);
-    if g.edge_head.at_mut(u) |var slot| {
-        slot = eid;
+fn adj_copy_edge_label(var r: mem::Region, g: AdjGraph, eid: i64) -> string::String {
+    if g.edge_label_id.get(eid) |lid| {
+        if g.label_pool.at(lid) |lbl| {
+            return string::from_bytes(var r, lbl.as_bytes());
+        }
     }
+    return string::new(var r);
 }
 
 fn vals_equal(a: array::Array<i64>, b: array::Array<i64>) -> bool {
@@ -2728,13 +2884,8 @@ fn append_scc_shortest_path(
                 var act_id: i64 = -1;
                 if g.edge_action.get(pe) |av| { act_id = av; }
                 walk_actions.push(var out_r, act_id);
-                if g.edge_label.at(pe) |lbl| {
-                    let ls = string::from_bytes(var out_r, lbl.as_bytes());
-                    walk_labels.push(var out_r, move ls);
-                } else {
-                    let es = string::new(var out_r);
-                    walk_labels.push(var out_r, move es);
-                }
+                let ls = adj_copy_edge_label(var out_r, g, pe);
+                walk_labels.push(var out_r, move ls);
                 k = k - 1;
             }
         }
@@ -3086,13 +3237,8 @@ fn find_fair_bad_lasso(
                                                 if g.edge_to.get(take_e) |tv| { dst_y = tv; }
                                                 out_cyc_nodes.push(var r, dst_y);
                                                 walk_actions.push(var r, fa);
-                                                if g.edge_label.at(take_e) |lbl| {
-                                                    let ls = string::from_bytes(var r, lbl.as_bytes());
-                                                    out_cyc_labels.push(var r, move ls);
-                                                } else {
-                                                    let es = string::new(var r);
-                                                    out_cyc_labels.push(var r, move es);
-                                                }
+                                                let ls = adj_copy_edge_label(var r, g, take_e);
+                                                out_cyc_labels.push(var r, move ls);
                                                 cur = dst_y;
                                             }
                                         }
@@ -3121,13 +3267,8 @@ fn find_fair_bad_lasso(
                                         if g.edge_action.get(e_step) |av| { act_id = av; }
                                         out_cyc_nodes.push(var r, dst_y);
                                         walk_actions.push(var r, act_id);
-                                        if g.edge_label.at(e_step) |lbl| {
-                                            let ls = string::from_bytes(var r, lbl.as_bytes());
-                                            out_cyc_labels.push(var r, move ls);
-                                        } else {
-                                            let es = string::new(var r);
-                                            out_cyc_labels.push(var r, move es);
-                                        }
+                                        let ls = adj_copy_edge_label(var r, g, e_step);
+                                        out_cyc_labels.push(var r, move ls);
                                         cur = dst_y;
                                     }
                                 }
@@ -3300,9 +3441,7 @@ fn check_single_liveness(
                 if ok_n != 0 and r_n == 0 {
                     if reachable.at_mut(nxt) |var slot| { slot = 1; }
                     if p_parent.at_mut(nxt) |var slot| { slot = cur; }
-                    if g.edge_label.at(e) |lbl| {
-                        if p_label.at_mut(nxt) |var slot| { slot = string::from_bytes(var lv_r, lbl.as_bytes()); }
-                    }
+                    if p_label.at_mut(nxt) |var slot| { slot = adj_copy_edge_label(var lv_r, g, e); }
                     rq.push(var lv_r, nxt);
                 }
                 if g.edge_next.get(e) |nx| { e = nx; } else { e = -1; }
@@ -3404,12 +3543,40 @@ fn build_action_param_domains(
     return ActionParamDomains { doms: move doms };
 }
 
+fn all_stop_invs_failed(
+    inv_results: array::Array<InvExploreResult>,
+    stop_invs: array::Array<string::String>,
+) -> bool {
+    if stop_invs.len() == 0 {
+        return false;
+    }
+    var si: i64 = 0;
+    while stop_invs.at(si) |target| {
+        var found_failed = false;
+        var ii: i64 = 0;
+        while inv_results.at(ii) |ir| {
+            if mem::equal_bytes(ir.name.as_bytes(), target.as_bytes()) {
+                if !ir.passed {
+                    found_failed = true;
+                }
+                break;
+            }
+            ii = ii + 1;
+        }
+        if !found_failed {
+            return false;
+        }
+        si = si + 1;
+    }
+    return true;
+}
+
 fn run_bfs_core(
     var r: mem::Region,
     spec: ast::Spec,
     mutant_idx: i64,
     record_edges: bool,
-    stop_on_fail_inv: []u8,
+    stop_on_fail_invs: array::Array<string::String>,
 ) -> ExploreReport {
     var heap = new_val_heap(var r);
     var const_vals = resolve_consts_in_heap(var r, spec, var heap);
@@ -3523,7 +3690,11 @@ fn run_bfs_core(
         var all_from = array::new<i64>(var bfs_tmp);
         var all_to = array::new<i64>(var bfs_tmp);
         var all_act = array::new<i64>(var bfs_tmp);
-        var all_lbl = array::new<string::String>(var bfs_tmp);
+        var all_lbl_id = array::new<i64>(var bfs_tmp);
+        var edge_label_pool = array::new<string::String>(var bfs_tmp);
+        var edge_label_map = map::new<[]u8, i64>(var bfs_tmp);
+        let liveness_edge_cap: i64 = if spec.explore_max_liveness_edges > 0 { spec.explore_max_liveness_edges } else { 10000000 };
+        let liveness_mem_cap: i64 = 1073741824;
 
         var init_key_buf = string::new(var bfs_tmp);
         var si: i64 = 0;
@@ -3598,7 +3769,7 @@ fn run_bfs_core(
                                         ir.passed = false;
                                         ir.trace = move tr;
                                     }
-                                    if mem::len(stop_on_fail_inv) > 0 and mem::equal_bytes(inv.name.as_bytes(), stop_on_fail_inv) {
+                                    if all_stop_invs_failed(inv_results, stop_on_fail_invs) {
                                         stop_now = true;
                                     }
                                 }
@@ -3736,7 +3907,7 @@ fn run_bfs_core(
                                                     ir.violated_action = string::from_bytes(var r, cached_label.as_bytes());
                                                     ir.violated_post = copy_vals(var r, cand.post);
                                                 }
-                                                if mem::len(stop_on_fail_inv) > 0 and mem::equal_bytes(inv.name.as_bytes(), stop_on_fail_inv) {
+                                                if all_stop_invs_failed(inv_results, stop_on_fail_invs) {
                                                     stop_now = true;
                                                 }
                                             }
@@ -3787,8 +3958,10 @@ fn run_bfs_core(
                                 if to_id >= 0 {
                                     total_edges = total_edges + 1;
                                     let want_vis_edge = record_edges and edges.len() < 4000;
-                                    let want_live_edge = need_liveness and all_from.len() < 200000;
-                                    if (want_vis_edge or want_live_edge) and !has_label {
+                                    let can_add_live_edge = need_liveness
+                                        and all_from.len() < liveness_edge_cap
+                                        and (spec.explore_max_liveness_edges > 0 or bfs_tmp.bytes_reserved() < liveness_mem_cap);
+                                    if (want_vis_edge or can_add_live_edge) and !has_label {
                                         if ov_pos >= 0 and mutant_idx >= 0 {
                                             if spec.mutants.at(mutant_idx) |mut_decl| {
                                                 if mut_decl.override_actions.at(ov_pos) |oa| {
@@ -3809,12 +3982,20 @@ fn run_bfs_core(
                                         edges.push(var r, move ed);
                                     }
                                     if need_liveness {
-                                        if all_from.len() < 200000 {
+                                        if can_add_live_edge {
                                             all_from.push(var bfs_tmp, cur_id);
                                             all_to.push(var bfs_tmp, to_id);
                                             all_act.push(var bfs_tmp, edge_fair_id);
-                                            let ls = string::from_bytes(var bfs_tmp, cached_label.as_bytes());
-                                            all_lbl.push(var bfs_tmp, move ls);
+                                            var lid: i64 = -1;
+                                            if edge_label_map.get(cached_label.as_bytes()) |existing_lid| {
+                                                lid = existing_lid;
+                                            } else {
+                                                lid = edge_label_pool.len();
+                                                let _ = edge_label_map.put(var bfs_tmp, cached_label.as_bytes(), lid);
+                                                let ls = string::from_bytes(var bfs_tmp, cached_label.as_bytes());
+                                                edge_label_pool.push(var bfs_tmp, move ls);
+                                            }
+                                            all_lbl_id.push(var bfs_tmp, lid);
                                         } else {
                                             truncated = true;
                                         }
@@ -3860,18 +4041,9 @@ fn run_bfs_core(
                 nu = nu + 1;
             }
 
-            var adj = new_adj_graph(var bfs_tmp, nodes.len());
-            var ei: i64 = 0;
-            while all_from.get(ei) |uf| {
-                var vt: i64 = -1;
-                if all_to.get(ei) |tv| { vt = tv; }
-                var act_id: i64 = -1;
-                if all_act.get(ei) |av| { act_id = av; }
-                if all_lbl.at(ei) |lbl| {
-                    adj_add_edge(var bfs_tmp, var adj, uf, vt, act_id, lbl.as_bytes());
-                }
-                ei = ei + 1;
-            }
+            let adj = build_adj_graph(
+                var bfs_tmp, nodes.len(), all_from, move all_to, move all_act, move all_lbl_id, move edge_label_pool,
+            );
             var li: i64 = 0;
             while spec.liveness.at(li) |lv| {
                 if !eval_err {
@@ -3889,7 +4061,7 @@ fn run_bfs_core(
     }
 
     let err_msg = if eval_err {
-        string::from_bytes(var r, "expression evaluation exceeded maximum recursion depth (64)")
+        string::from_bytes(var r, "expression evaluation exceeded maximum recursion depth (256)")
     } else {
         string::new(var r)
     };
@@ -3910,96 +4082,163 @@ fn run_bfs_core(
     };
 }
 
-/// Runs explicit-state BFS exploration, reachability, liveness, and mutant checks.
-pub fn explore(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
-    var report = run_bfs_core(var r, spec, -1, true, "");
-    var mi: i64 = 0;
-    while spec.mutants.at(mi) |mut_decl| {
-        let expect_bytes = mut_decl.expect_fail.as_bytes();
-        let is_liveness_target = ast::find_liveness(spec, expect_bytes) >= 0;
-        let stop_inv = if is_liveness_target { "" } else { expect_bytes };
+fn run_single_mutant_core(
+    var r: mem::Region,
+    spec: ast::Spec,
+    mi: i64,
+    var out_eval_err: bool,
+    var out_eval_err_msg: string::String in r,
+) -> MutantResult in r {
+    var mname = string::new(var r);
+    var expect_display = string::new(var r);
+    var killed = false;
+    var killed_by = string::new(var r);
+    var kill_depth: i64 = -1;
+    var kill_loop: i64 = -1;
+    var states_explored: i64 = 0;
+    var kill_trace = array::new<TraceStep>(var r);
+    var kill_heap = new_val_heap(var r);
 
-        var killed = false;
-        var killed_by = string::new(var r);
-        var kill_depth: i64 = -1;
-        var kill_loop: i64 = -1;
-        var states_explored: i64 = 0;
-        var kill_trace = array::new<TraceStep>(var r);
-        var kill_heap = new_val_heap(var r);
+    if spec.mutants.at(mi) |mut_decl| {
+        mname.append_bytes(var r, mut_decl.name.as_bytes());
+        expect_display.append_bytes(var r, mut_decl.expect_fail.as_bytes());
 
         region mut_r(mem::page_backing()) {
-            let mrep = run_bfs_core(var mut_r, spec, mi, false, stop_inv);
+            var has_liveness_target = false;
+            var efi: i64 = 0;
+            while mut_decl.expect_fails.at(efi) |ef| {
+                if ast::find_liveness(spec, ef.as_bytes()) >= 0 {
+                    has_liveness_target = true;
+                }
+                efi = efi + 1;
+            }
+            var stop_invs = array::new<string::String>(var mut_r);
+            if !has_liveness_target {
+                efi = 0;
+                while mut_decl.expect_fails.at(efi) |ef| {
+                    let cp = string::from_bytes(var mut_r, ef.as_bytes());
+                    stop_invs.push(var mut_r, move cp);
+                    efi = efi + 1;
+                }
+            }
+
+            let mrep = run_bfs_core(var mut_r, spec, mi, false, stop_invs);
             states_explored = mrep.nodes.len();
-            if mrep.eval_error and !report.eval_error {
-                report.eval_error = true;
-                report.eval_error_msg = string::from_bytes(var r, mrep.eval_error_msg.as_bytes());
+            if mrep.eval_error and !out_eval_err {
+                out_eval_err = true;
+                out_eval_err_msg = string::from_bytes(var r, mrep.eval_error_msg.as_bytes());
             }
 
-            var ii: i64 = 0;
-            while mrep.inv_results.at(ii) |ir| {
-                if !ir.passed {
-                    if mem::equal_bytes(ir.name.as_bytes(), expect_bytes) {
-                        killed = true;
-                        killed_by = string::from_bytes(var r, ir.name.as_bytes());
-                        kill_depth = ir.trace.len() - 1;
-                        kill_trace = array::new<TraceStep>(var r);
-                        var ti: i64 = 0;
-                        while ir.trace.at(ti) |ts| {
-                            let kts = TraceStep {
-                                action_label: string::from_bytes(var r, ts.action_label.as_bytes()),
-                                vals: copy_vals(var r, ts.vals),
-                            };
-                            kill_trace.push(var r, move kts);
-                            ti = ti + 1;
+            var total_targets = mut_decl.expect_fails.len();
+            var matched_targets: i64 = 0;
+            var fallback_killed_by = string::new(var mut_r);
+
+            efi = 0;
+            while mut_decl.expect_fails.at(efi) |ef| {
+                let target_b = ef.as_bytes();
+                var target_hit = false;
+
+                var ii: i64 = 0;
+                while mrep.inv_results.at(ii) |ir| {
+                    if !ir.passed {
+                        if mem::equal_bytes(ir.name.as_bytes(), target_b) {
+                            target_hit = true;
+                            if kill_trace.len() == 0 {
+                                kill_depth = ir.trace.len() - 1;
+                                var ti: i64 = 0;
+                                while ir.trace.at(ti) |ts| {
+                                    let kts = TraceStep {
+                                        action_label: string::from_bytes(var r, ts.action_label.as_bytes()),
+                                        vals: copy_vals(var r, ts.vals),
+                                    };
+                                    kill_trace.push(var r, move kts);
+                                    ti = ti + 1;
+                                }
+                            }
+                        } else if fallback_killed_by.len() == 0 {
+                            fallback_killed_by.append_bytes(var mut_r, ir.name.as_bytes());
                         }
-                    } else if killed_by.len() == 0 {
-                        killed_by = string::from_bytes(var r, ir.name.as_bytes());
                     }
+                    ii = ii + 1;
                 }
-                ii = ii + 1;
+
+                var li: i64 = 0;
+                while mrep.liveness_results.at(li) |lr| {
+                    if !target_hit and !lr.passed and !lr.incomplete {
+                        if mem::equal_bytes(lr.name.as_bytes(), target_b) {
+                            target_hit = true;
+                            if kill_trace.len() == 0 {
+                                kill_depth = lr.trace.len() - 1;
+                                kill_loop = lr.loop_start;
+                                var ti: i64 = 0;
+                                while lr.trace.at(ti) |ts| {
+                                    let kts = TraceStep {
+                                        action_label: string::from_bytes(var r, ts.action_label.as_bytes()),
+                                        vals: copy_vals(var r, ts.vals),
+                                    };
+                                    kill_trace.push(var r, move kts);
+                                    ti = ti + 1;
+                                }
+                            }
+                        } else if fallback_killed_by.len() == 0 {
+                            fallback_killed_by.append_bytes(var mut_r, lr.name.as_bytes());
+                        }
+                    }
+                    li = li + 1;
+                }
+
+                if target_hit {
+                    matched_targets = matched_targets + 1;
+                    if killed_by.len() > 0 {
+                        killed_by.append_bytes(var r, ", ");
+                    }
+                    killed_by.append_bytes(var r, target_b);
+                }
+                efi = efi + 1;
             }
 
-            var li: i64 = 0;
-            while mrep.liveness_results.at(li) |lr| {
-                if !lr.passed and !lr.incomplete {
-                    if mem::equal_bytes(lr.name.as_bytes(), expect_bytes) {
-                        killed = true;
-                        killed_by = string::from_bytes(var r, lr.name.as_bytes());
-                        kill_depth = lr.trace.len() - 1;
-                        kill_loop = lr.loop_start;
-                        kill_trace = array::new<TraceStep>(var r);
-                        var ti: i64 = 0;
-                        while lr.trace.at(ti) |ts| {
-                            let kts = TraceStep {
-                                action_label: string::from_bytes(var r, ts.action_label.as_bytes()),
-                                vals: copy_vals(var r, ts.vals),
-                            };
-                            kill_trace.push(var r, move kts);
-                            ti = ti + 1;
-                        }
-                    } else if killed_by.len() == 0 {
-                        killed_by = string::from_bytes(var r, lr.name.as_bytes());
-                    }
-                }
-                li = li + 1;
+            if total_targets > 0 and matched_targets == total_targets {
+                killed = true;
+            } else if killed_by.len() == 0 and fallback_killed_by.len() > 0 {
+                killed_by.append_bytes(var r, fallback_killed_by.as_bytes());
             }
 
             if kill_trace.len() > 0 and mrep.heap.kinds.len() > 0 {
                 kill_heap = clone_val_heap_readonly(var r, mrep.heap);
             }
         }
+    }
 
-        let mres = MutantResult {
-            name: string::from_bytes(var r, mut_decl.name.as_bytes()),
-            expect_fail: string::from_bytes(var r, expect_bytes),
-            passed: killed,
-            killed_by: move killed_by,
-            states_explored: states_explored,
-            depth: kill_depth,
-            loop_start: kill_loop,
-            trace: move kill_trace,
-            heap: move kill_heap,
-        };
+    return MutantResult {
+        name: move mname,
+        expect_fail: move expect_display,
+        passed: killed,
+        killed_by: move killed_by,
+        states_explored: states_explored,
+        depth: kill_depth,
+        loop_start: kill_loop,
+        trace: move kill_trace,
+        heap: move kill_heap,
+    };
+}
+
+pub fn explore_base(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
+    let empty_stops = array::new<string::String>(var r);
+    return run_bfs_core(var r, spec, -1, true, empty_stops);
+}
+
+pub fn explore_single_mutant(var r: mem::Region, spec: ast::Spec, mutant_idx: i64) -> MutantResult {
+    var dummy_err = false;
+    var dummy_msg = string::new(var r);
+    return run_single_mutant_core(var r, spec, mutant_idx, var dummy_err, var dummy_msg);
+}
+
+pub fn explore(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
+    let empty_stops = array::new<string::String>(var r);
+    var report = run_bfs_core(var r, spec, -1, true, empty_stops);
+    var mi: i64 = 0;
+    while mi < spec.mutants.len() {
+        let mres = run_single_mutant_core(var r, spec, mi, var report.eval_error, var report.eval_error_msg);
         report.mutant_results.push(var r, move mres);
         mi = mi + 1;
     }

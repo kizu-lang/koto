@@ -1,0 +1,1057 @@
+import koto::ast;
+import koto::check;
+import koto::cic;
+import koto::eval;
+import koto::kernel;
+import koto::loader;
+import koto::num;
+import koto::parser;
+import koto::prover;
+import koto::search;
+import koto::theorem;
+import std::array;
+import std::fmt;
+import std::fs;
+import std::mem;
+import std::string;
+import std::time;
+
+pub enum SuiteKind {
+    Check,
+    Holds,
+    Reaches,
+    Breaks,
+}
+
+pub struct SuiteEntry {
+    pub line_no: i64,
+    pub kind: SuiteKind,
+    pub target: string::String,
+    pub file_path: string::String,
+    pub prop_name: string::String,
+    pub expect_prop: string::String,
+}
+
+pub struct SuiteParseResult {
+    pub ok: bool,
+    pub entries: array::Array<SuiteEntry>,
+    pub error_msg: string::String,
+}
+
+pub struct SuiteRow {
+    pub passed: bool,
+    pub target: string::String,
+    pub kind_name: string::String,
+    pub file_path: string::String,
+    pub detail: string::String,
+    pub states: i64,
+    pub edges: i64,
+    pub elapsed_ms: i64,
+}
+
+pub struct SuiteReport {
+    pub ok: bool,
+    pub parse_error: bool,
+    pub total: i64,
+    pub passed_count: i64,
+    pub failed_count: i64,
+    pub elapsed_ms: i64,
+    pub rows: array::Array<SuiteRow>,
+    pub error_msg: string::String,
+}
+
+fn is_ws(ch: u8) -> bool {
+    return ch == 32 or ch == 9 or ch == 13;
+}
+
+fn kind_label(kind: SuiteKind) -> []u8 {
+    match kind {
+        Check => return "check",
+        Holds => return "holds",
+        Reaches => return "reaches",
+        Breaks => return "breaks",
+    }
+}
+
+fn split_tokens(var r: mem::Region, line: []u8) -> array::Array<string::String> {
+    var toks = array::new<string::String>(var r);
+    let n = mem::len(line);
+    var i: i64 = 0;
+    while i < n {
+        while i < n and is_ws(line[i]) {
+            i = i + 1;
+        }
+        if i >= n {
+            break;
+        }
+        if line[i] == 35 or (line[i] == 47 and i + 1 < n and line[i + 1] == 47) {
+            break;
+        }
+        let start = i;
+        while i < n and !is_ws(line[i]) {
+            if line[i] == 35 or (line[i] == 47 and i + 1 < n and line[i + 1] == 47) {
+                break;
+            }
+            i = i + 1;
+        }
+        if i > start {
+            if mem::slice(line, start, i) |tok| {
+                let ts = string::from_bytes(var r, tok);
+                toks.push(var r, move ts);
+            }
+        }
+    }
+    return move toks;
+}
+
+pub fn parse_manifest(var r: mem::Region, src: []u8) -> SuiteParseResult {
+    var entries = array::new<SuiteEntry>(var r);
+    var err_msg = string::new(var r);
+    let n = mem::len(src);
+    var line_start: i64 = 0;
+    var line_no: i64 = 1;
+    while line_start < n {
+        var line_end = line_start;
+        while line_end < n and src[line_end] != 10 {
+            line_end = line_end + 1;
+        }
+        if mem::slice(src, line_start, line_end) |line| {
+            let toks = split_tokens(var r, line);
+            if toks.len() > 0 {
+                var kstr = string::new(var r);
+                if toks.at(0) |t0| { kstr.append_bytes(var r, t0.as_bytes()); }
+                let kbytes = kstr.as_bytes();
+                var kind = SuiteKind::Check;
+                var recognized = false;
+                if mem::equal_bytes(kbytes, "check")
+                    or mem::equal_bytes(kbytes, "spec")
+                    or mem::equal_bytes(kbytes, "model")
+                    or mem::equal_bytes(kbytes, "proof")
+                {
+                    kind = SuiteKind::Check;
+                    recognized = true;
+                } else if mem::equal_bytes(kbytes, "holds") {
+                    kind = SuiteKind::Holds;
+                    recognized = true;
+                } else if mem::equal_bytes(kbytes, "reaches") {
+                    kind = SuiteKind::Reaches;
+                    recognized = true;
+                } else if mem::equal_bytes(kbytes, "breaks") {
+                    kind = SuiteKind::Breaks;
+                    recognized = true;
+                }
+                if !recognized {
+                    err_msg.append_bytes(var r, "suite manifest line ");
+                    fmt::append_i64(var r, var err_msg, line_no);
+                    err_msg.append_bytes(var r, ": unknown directive '");
+                    err_msg.append_bytes(var r, kbytes);
+                    err_msg.append_bytes(var r, "'");
+                    return SuiteParseResult { ok: false, entries: move entries, error_msg: move err_msg };
+                }
+                var min_toks: i64 = 3;
+                var max_toks: i64 = 3;
+                match kind {
+                    Check => { min_toks = 3; max_toks = 3; },
+                    Holds => { min_toks = 3; max_toks = 4; },
+                    Reaches => { min_toks = 4; max_toks = 4; },
+                    Breaks => { min_toks = 4; max_toks = 5; },
+                }
+                if toks.len() < min_toks or toks.len() > max_toks {
+                    err_msg.append_bytes(var r, "suite manifest line ");
+                    fmt::append_i64(var r, var err_msg, line_no);
+                    err_msg.append_bytes(var r, ": wrong field count for '");
+                    err_msg.append_bytes(var r, kbytes);
+                    err_msg.append_bytes(var r, "'");
+                    return SuiteParseResult { ok: false, entries: move entries, error_msg: move err_msg };
+                }
+                var target = string::new(var r);
+                var fpath = string::new(var r);
+                var prop = string::new(var r);
+                var exp_prop = string::new(var r);
+                if toks.at(1) |t1| { target.append_bytes(var r, t1.as_bytes()); }
+                if toks.at(2) |t2| { fpath.append_bytes(var r, t2.as_bytes()); }
+                if toks.at(3) |t3| { prop.append_bytes(var r, t3.as_bytes()); }
+                if toks.at(4) |t4| { exp_prop.append_bytes(var r, t4.as_bytes()); }
+                let ent = SuiteEntry {
+                    line_no: line_no,
+                    kind: kind,
+                    target: move target,
+                    file_path: move fpath,
+                    prop_name: move prop,
+                    expect_prop: move exp_prop,
+                };
+                entries.push(var r, move ent);
+            }
+        }
+        line_start = line_end + 1;
+        line_no = line_no + 1;
+    }
+    return SuiteParseResult { ok: true, entries: move entries, error_msg: move err_msg };
+}
+
+fn dir_of_path(path: []u8) -> []u8 {
+    if mem::last_index_of(path, "/") |pos| {
+        if pos == 0 {
+            return "/";
+        }
+        if mem::slice(path, 0, pos) |d| {
+            return d;
+        }
+    }
+    return ".";
+}
+
+fn resolve_entry_path(handle: Io, var r: mem::Region, manifest_dir: []u8, raw_path: []u8) -> string::String {
+    if mem::len(raw_path) > 0 and raw_path[0] == 47 {
+        return string::from_bytes(var r, raw_path);
+    }
+    if !mem::equal_bytes(manifest_dir, ".") {
+        var joined = string::from_bytes(var r, manifest_dir);
+        joined.append_byte(var r, 47);
+        joined.append_bytes(var r, raw_path);
+        if fs::exists(handle, joined.as_bytes()) |ex| {
+            if ex {
+                return move joined;
+            }
+        } else |_| {}
+    }
+    return string::from_bytes(var r, raw_path);
+}
+
+fn target_selected(selected: array::Array<string::String>, target: []u8) -> bool {
+    if selected.len() == 0 {
+        return true;
+    }
+    var i: i64 = 0;
+    while selected.at(i) |s| {
+        if mem::equal_bytes(s.as_bytes(), target) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn comma_list_contains(list_bytes: []u8, target: []u8) -> bool {
+    let n = mem::len(list_bytes);
+    var i: i64 = 0;
+    while i < n {
+        while i < n and (list_bytes[i] == 32 or list_bytes[i] == 44) {
+            i = i + 1;
+        }
+        let start = i;
+        while i < n and list_bytes[i] != 44 {
+            i = i + 1;
+        }
+        var end = i;
+        while end > start and list_bytes[end - 1] == 32 {
+            end = end - 1;
+        }
+        if end > start {
+            if mem::slice(list_bytes, start, end) |item| {
+                if mem::equal_bytes(item, target) {
+                    return true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn find_mutant_idx(spec: ast::Spec, name: []u8) -> i64 {
+    var i: i64 = 0;
+    while spec.mutants.at(i) |m| {
+        if mem::equal_bytes(m.name.as_bytes(), name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn check_holds_summary(
+    var r: mem::Region,
+    spec: ast::Spec,
+    exp: eval::ExploreReport,
+    prv: prover::ProveReport,
+    thm: theorem::TheoremReport,
+    prop_name: []u8,
+    allow_truncated: bool,
+    var out_detail: string::String in r,
+) -> bool {
+    if exp.eval_error {
+        out_detail.append_bytes(var r, "eval error: ");
+        out_detail.append_bytes(var r, exp.eval_error_msg.as_bytes());
+        return false;
+    }
+    if spec.vars.len() > 0 and exp.nodes.len() == 0 {
+        out_detail.append_bytes(var r, "0 initial states");
+        return false;
+    }
+    if exp.truncated and !allow_truncated {
+        out_detail.append_bytes(var r, "state space truncated");
+        return false;
+    }
+    if mem::len(prop_name) > 0 {
+        var i: i64 = 0;
+        while exp.inv_results.at(i) |ir| {
+            if mem::equal_bytes(ir.name.as_bytes(), prop_name) {
+                if ir.passed {
+                    out_detail.append_bytes(var r, prop_name);
+                    out_detail.append_bytes(var r, " (");
+                    fmt::append_i64(var r, var out_detail, exp.nodes.len());
+                    out_detail.append_bytes(var r, " states)");
+                    return true;
+                }
+                out_detail.append_bytes(var r, prop_name);
+                out_detail.append_bytes(var r, " violated at depth ");
+                fmt::append_i64(var r, var out_detail, ir.trace.len() - 1);
+                return false;
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while exp.liveness_results.at(i) |lr| {
+            if mem::equal_bytes(lr.name.as_bytes(), prop_name) {
+                if lr.passed and !lr.incomplete {
+                    out_detail.append_bytes(var r, prop_name);
+                    out_detail.append_bytes(var r, " (liveness ok)");
+                    return true;
+                }
+                out_detail.append_bytes(var r, prop_name);
+                out_detail.append_bytes(var r, " failed: ");
+                out_detail.append_bytes(var r, lr.reason.as_bytes());
+                return false;
+            }
+            i = i + 1;
+        }
+        out_detail.append_bytes(var r, "unknown property: ");
+        out_detail.append_bytes(var r, prop_name);
+        return false;
+    }
+
+    var i: i64 = 0;
+    while exp.inv_results.at(i) |ir| {
+        if !ir.passed {
+            out_detail.append_bytes(var r, "invariant ");
+            out_detail.append_bytes(var r, ir.name.as_bytes());
+            out_detail.append_bytes(var r, " failed at depth ");
+            fmt::append_i64(var r, var out_detail, ir.trace.len() - 1);
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while exp.liveness_results.at(i) |lr| {
+        if !lr.passed or lr.incomplete {
+            out_detail.append_bytes(var r, "liveness ");
+            out_detail.append_bytes(var r, lr.name.as_bytes());
+            out_detail.append_bytes(var r, " failed");
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while prv.summaries.at(i) |sm| {
+        if sm.status != prover::ProofStatus::Proved {
+            out_detail.append_bytes(var r, "prove ");
+            out_detail.append_bytes(var r, sm.name.as_bytes());
+            out_detail.append_bytes(var r, " not proved");
+            return false;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while thm.results.at(i) |tr| {
+        if !tr.passed or !tr.kernel_ok {
+            out_detail.append_bytes(var r, "theorem ");
+            out_detail.append_bytes(var r, tr.name.as_bytes());
+            out_detail.append_bytes(var r, " failed");
+            return false;
+        }
+        i = i + 1;
+    }
+    fmt::append_i64(var r, var out_detail, exp.nodes.len());
+    out_detail.append_bytes(var r, " states, ");
+    fmt::append_i64(var r, var out_detail, exp.total_edges);
+    out_detail.append_bytes(var r, " edges");
+    return true;
+}
+
+pub fn run_suite_from_source(
+    handle: Io,
+    var r: mem::Region,
+    manifest_dir: []u8,
+    manifest_src: []u8,
+    selected_targets: array::Array<string::String>,
+    allow_truncated: bool,
+    max_liveness_edges: i64,
+) -> SuiteReport {
+    let t_start = time::monotonic_millis(handle);
+    let parsed_m = parse_manifest(var r, manifest_src);
+    if !parsed_m.ok {
+        return SuiteReport {
+            ok: false,
+            parse_error: true,
+            total: 0,
+            passed_count: 0,
+            failed_count: 0,
+            elapsed_ms: time::monotonic_millis(handle) - t_start,
+            rows: array::new<SuiteRow>(var r),
+            error_msg: string::from_bytes(var r, parsed_m.error_msg.as_bytes()),
+        };
+    }
+
+    var ti: i64 = 0;
+    while selected_targets.at(ti) |sel| {
+        var found_t = false;
+        var ei: i64 = 0;
+        while parsed_m.entries.at(ei) |ent| {
+            if mem::equal_bytes(ent.target.as_bytes(), sel.as_bytes()) {
+                found_t = true;
+                break;
+            }
+            ei = ei + 1;
+        }
+        if !found_t {
+            var msg = string::from_bytes(var r, "no suite entry registered for target: ");
+            msg.append_bytes(var r, sel.as_bytes());
+            return SuiteReport {
+                ok: false,
+                parse_error: true,
+                total: 0,
+                passed_count: 0,
+                failed_count: 0,
+                elapsed_ms: time::monotonic_millis(handle) - t_start,
+                rows: array::new<SuiteRow>(var r),
+                error_msg: move msg,
+            };
+        }
+        ti = ti + 1;
+    }
+
+    var sel_indices = array::new<i64>(var r);
+    var resolved_paths = array::new<string::String>(var r);
+    var unique_files = array::new<string::String>(var r);
+    var entry_file_idx = array::new<i64>(var r);
+
+    var ei: i64 = 0;
+    while parsed_m.entries.at(ei) |ent| {
+        if target_selected(selected_targets, ent.target.as_bytes()) {
+            let rp = resolve_entry_path(handle, var r, manifest_dir, ent.file_path.as_bytes());
+            var ufid: i64 = -1;
+            var ui: i64 = 0;
+            while unique_files.at(ui) |uf| {
+                if mem::equal_bytes(uf.as_bytes(), rp.as_bytes()) {
+                    ufid = ui;
+                    break;
+                }
+                ui = ui + 1;
+            }
+            if ufid < 0 {
+                ufid = unique_files.len();
+                let ucp = string::from_bytes(var r, rp.as_bytes());
+                unique_files.push(var r, move ucp);
+            }
+            sel_indices.push(var r, ei);
+            resolved_paths.push(var r, move rp);
+            entry_file_idx.push(var r, ufid);
+        }
+        ei = ei + 1;
+    }
+
+    let total_sel = sel_indices.len();
+    var rows = array::with_capacity<SuiteRow>(var r, total_sel);
+    var init_i: i64 = 0;
+    while init_i < total_sel {
+        let empty_row = SuiteRow {
+            passed: false,
+            target: string::new(var r),
+            kind_name: string::new(var r),
+            file_path: string::new(var r),
+            detail: string::new(var r),
+            states: 0,
+            edges: 0,
+            elapsed_ms: 0,
+        };
+        rows.push(var r, move empty_row);
+        init_i = init_i + 1;
+    }
+
+    var ui: i64 = 0;
+    while unique_files.at(ui) |ufile| {
+        region file_r(mem::page_backing()) {
+            let ft0 = time::monotonic_millis(handle);
+            let loaded = loader::load_with_includes_result(handle, var file_r, ufile.as_bytes());
+            if !loaded.ok {
+                let fms = time::monotonic_millis(handle) - ft0;
+                var si: i64 = 0;
+                while si < total_sel {
+                    var fid: i64 = -1;
+                    if entry_file_idx.get(si) |v| { fid = v; }
+                    if fid == ui {
+                        var orig_idx: i64 = -1;
+                        if sel_indices.get(si) |v| { orig_idx = v; }
+                        if parsed_m.entries.at(orig_idx) |ent| {
+                            if rows.at_mut(si) |var row| {
+                                row.passed = false;
+                                row.target = string::from_bytes(var r, ent.target.as_bytes());
+                                row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
+                                row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
+                                row.detail = string::from_bytes(var r, loaded.error_msg.as_bytes());
+                                row.elapsed_ms = fms;
+                            }
+                        }
+                    }
+                    si = si + 1;
+                }
+            } else {
+                let src_bytes = loaded.content.as_bytes();
+                if cic::is_cic_source(src_bytes) {
+                    let crep = cic::check_cic_source(var file_r, src_bytes);
+                    let fms = time::monotonic_millis(handle) - ft0;
+                    var si: i64 = 0;
+                    while si < total_sel {
+                        var fid: i64 = -1;
+                        if entry_file_idx.get(si) |v| { fid = v; }
+                        if fid == ui {
+                            var orig_idx: i64 = -1;
+                            if sel_indices.get(si) |v| { orig_idx = v; }
+                            if parsed_m.entries.at(orig_idx) |ent| {
+                                if rows.at_mut(si) |var row| {
+                                    row.target = string::from_bytes(var r, ent.target.as_bytes());
+                                    row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
+                                    row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
+                                    row.elapsed_ms = fms;
+                                    if ent.kind == SuiteKind::Check and crep.ok {
+                                        row.passed = true;
+                                        var d = string::from_bytes(var r, "cic (");
+                                        fmt::append_i64(var r, var d, crep.decls_checked);
+                                        d.append_bytes(var r, " decls)");
+                                        row.detail = move d;
+                                    } else {
+                                        row.passed = false;
+                                        row.detail = if crep.ok {
+                                            string::from_bytes(var r, "cic module only supports check/proof directive")
+                                        } else {
+                                            string::from_bytes(var r, crep.error_msg.as_bytes())
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        si = si + 1;
+                    }
+                } else if num::is_num_source(src_bytes) {
+                    let nrep = num::check_num_source_parallel(handle, var file_r, src_bytes, 1);
+                    let fms = time::monotonic_millis(handle) - ft0;
+                    var si: i64 = 0;
+                    while si < total_sel {
+                        var fid: i64 = -1;
+                        if entry_file_idx.get(si) |v| { fid = v; }
+                        if fid == ui {
+                            var orig_idx: i64 = -1;
+                            if sel_indices.get(si) |v| { orig_idx = v; }
+                            if parsed_m.entries.at(orig_idx) |ent| {
+                                if rows.at_mut(si) |var row| {
+                                    row.target = string::from_bytes(var r, ent.target.as_bytes());
+                                    row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
+                                    row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
+                                    row.elapsed_ms = fms;
+                                    if ent.kind == SuiteKind::Check and nrep.ok {
+                                        row.passed = true;
+                                        var d = string::from_bytes(var r, "numeric (");
+                                        fmt::append_i64(var r, var d, nrep.results.len());
+                                        d.append_bytes(var r, " theorems)");
+                                        row.detail = move d;
+                                    } else {
+                                        row.passed = false;
+                                        row.detail = if nrep.ok {
+                                            string::from_bytes(var r, "numeric module only supports check/proof directive")
+                                        } else {
+                                            string::from_bytes(var r, nrep.error_msg.as_bytes())
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        si = si + 1;
+                    }
+                } else if search::is_discover_source(src_bytes) {
+                    let drep = search::run_discover_source(handle, var file_r, src_bytes, 1);
+                    let fms = time::monotonic_millis(handle) - ft0;
+                    var si: i64 = 0;
+                    while si < total_sel {
+                        var fid: i64 = -1;
+                        if entry_file_idx.get(si) |v| { fid = v; }
+                        if fid == ui {
+                            var orig_idx: i64 = -1;
+                            if sel_indices.get(si) |v| { orig_idx = v; }
+                            if parsed_m.entries.at(orig_idx) |ent| {
+                                if rows.at_mut(si) |var row| {
+                                    row.target = string::from_bytes(var r, ent.target.as_bytes());
+                                    row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
+                                    row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
+                                    row.elapsed_ms = fms;
+                                    if ent.kind == SuiteKind::Check and drep.ok {
+                                        row.passed = true;
+                                        var d = string::from_bytes(var r, "discover (");
+                                        fmt::append_i64(var r, var d, drep.results.len());
+                                        d.append_bytes(var r, " objectives)");
+                                        row.detail = move d;
+                                    } else {
+                                        row.passed = false;
+                                        row.detail = if drep.ok {
+                                            string::from_bytes(var r, "discover module only supports check/proof directive")
+                                        } else {
+                                            string::from_bytes(var r, drep.error_msg.as_bytes())
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        si = si + 1;
+                    }
+                } else {
+                    var parsed = parser::parse(var file_r, src_bytes);
+                    if !parsed.ok {
+                        let fms = time::monotonic_millis(handle) - ft0;
+                        var si: i64 = 0;
+                        while si < total_sel {
+                            var fid: i64 = -1;
+                            if entry_file_idx.get(si) |v| { fid = v; }
+                            if fid == ui {
+                                var orig_idx: i64 = -1;
+                                if sel_indices.get(si) |v| { orig_idx = v; }
+                                if parsed_m.entries.at(orig_idx) |ent| {
+                                    if rows.at_mut(si) |var row| {
+                                        row.passed = false;
+                                        row.target = string::from_bytes(var r, ent.target.as_bytes());
+                                        row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
+                                        row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
+                                        var d = string::from_bytes(var r, "parse error: ");
+                                        d.append_bytes(var r, parsed.error_msg.as_bytes());
+                                        row.detail = move d;
+                                        row.elapsed_ms = fms;
+                                    }
+                                }
+                            }
+                            si = si + 1;
+                        }
+                    } else {
+                        if max_liveness_edges > 0 {
+                            parsed.spec.explore_max_liveness_edges = max_liveness_edges;
+                        }
+                        let checked = check::check_spec(var file_r, var parsed.spec);
+                        if !checked.ok {
+                            let fms = time::monotonic_millis(handle) - ft0;
+                            var first_err = string::from_bytes(var file_r, "type error");
+                            if checked.errors.at(0) |ce| {
+                                first_err = string::from_bytes(var file_r, ce.as_bytes());
+                            }
+                            var si: i64 = 0;
+                            while si < total_sel {
+                                var fid: i64 = -1;
+                                if entry_file_idx.get(si) |v| { fid = v; }
+                                if fid == ui {
+                                    var orig_idx: i64 = -1;
+                                    if sel_indices.get(si) |v| { orig_idx = v; }
+                                    if parsed_m.entries.at(orig_idx) |ent| {
+                                        if rows.at_mut(si) |var row| {
+                                            row.passed = false;
+                                            row.target = string::from_bytes(var r, ent.target.as_bytes());
+                                            row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
+                                            row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
+                                            row.detail = string::from_bytes(var r, first_err.as_bytes());
+                                            row.elapsed_ms = fms;
+                                        }
+                                    }
+                                }
+                                si = si + 1;
+                            }
+                        } else {
+                            var need_base = false;
+                            var need_prove = false;
+                            var si: i64 = 0;
+                            while si < total_sel {
+                                var fid: i64 = -1;
+                                if entry_file_idx.get(si) |v| { fid = v; }
+                                if fid == ui {
+                                    var orig_idx: i64 = -1;
+                                    if sel_indices.get(si) |v| { orig_idx = v; }
+                                    if parsed_m.entries.at(orig_idx) |ent| {
+                                        if ent.kind == SuiteKind::Check {
+                                            need_base = true;
+                                            need_prove = true;
+                                        } else if ent.kind == SuiteKind::Holds {
+                                            need_base = true;
+                                            if ent.prop_name.len() == 0 {
+                                                need_prove = true;
+                                            }
+                                        } else if ent.kind == SuiteKind::Reaches {
+                                            need_base = true;
+                                        }
+                                    }
+                                }
+                                si = si + 1;
+                            }
+
+                            let base_t0 = time::monotonic_millis(handle);
+                            let base_exp = if need_base and parsed.spec.vars.len() > 0 {
+                                eval::explore_base(var file_r, parsed.spec)
+                            } else {
+                                eval::ExploreReport {
+                                    heap: eval::new_val_heap(var file_r),
+                                    const_vals: array::new<i64>(var file_r),
+                                    nodes: array::new<eval::StateNode>(var file_r),
+                                    edges: array::new<eval::StateEdge>(var file_r),
+                                    total_edges: 0,
+                                    truncated: false,
+                                    eval_error: false,
+                                    eval_error_msg: string::new(var file_r),
+                                    inv_results: array::new<eval::InvExploreResult>(var file_r),
+                                    reach_results: array::new<eval::ReachResult>(var file_r),
+                                    liveness_results: array::new<eval::LivenessResult>(var file_r),
+                                    mutant_results: array::new<eval::MutantResult>(var file_r),
+                                }
+                            };
+                            let base_prv = if need_prove {
+                                prover::prove_inductive(var file_r, parsed.spec)
+                            } else {
+                                prover::ProveReport {
+                                    summaries: array::new<prover::InvProofSummary>(var file_r),
+                                    cells: array::new<prover::ProofCell>(var file_r),
+                                }
+                            };
+                            let base_thm = if need_prove {
+                                theorem::prove_theorems(var file_r, parsed.spec)
+                            } else {
+                                theorem::TheoremReport {
+                                    results: array::new<theorem::TheoremResult>(var file_r),
+                                    certs: array::new<kernel::TheoremCert>(var file_r),
+                                }
+                            };
+                            let base_ms = time::monotonic_millis(handle) - base_t0;
+
+                            var mut_done = array::with_capacity<bool>(var file_r, parsed.spec.mutants.len());
+                            var mut_cache = array::with_capacity<eval::MutantResult>(var file_r, parsed.spec.mutants.len());
+                            var mut_ms_cache = array::with_capacity<i64>(var file_r, parsed.spec.mutants.len());
+                            var mi: i64 = 0;
+                            while mi < parsed.spec.mutants.len() {
+                                mut_done.push(var file_r, false);
+                                let empty_mr = eval::MutantResult {
+                                    name: string::new(var file_r),
+                                    expect_fail: string::new(var file_r),
+                                    passed: false,
+                                    killed_by: string::new(var file_r),
+                                    states_explored: 0,
+                                    depth: -1,
+                                    loop_start: -1,
+                                    trace: array::new<eval::TraceStep>(var file_r),
+                                    heap: eval::new_val_heap(var file_r),
+                                };
+                                mut_cache.push(var file_r, move empty_mr);
+                                mut_ms_cache.push(var file_r, 0);
+                                mi = mi + 1;
+                            }
+
+                            si = 0;
+                            while si < total_sel {
+                                var fid: i64 = -1;
+                                if entry_file_idx.get(si) |v| { fid = v; }
+                                if fid == ui {
+                                    var orig_idx: i64 = -1;
+                                    if sel_indices.get(si) |v| { orig_idx = v; }
+                                    if parsed_m.entries.at(orig_idx) |ent| {
+                                        var row_pass = false;
+                                        var row_detail = string::new(var r);
+                                        var row_states: i64 = base_exp.nodes.len();
+                                        var row_edges: i64 = base_exp.total_edges;
+                                        var row_ms: i64 = base_ms;
+
+                                        match ent.kind {
+                                            Holds => {
+                                                row_pass = check_holds_summary(
+                                                    var r, parsed.spec, base_exp, base_prv, base_thm,
+                                                    ent.prop_name.as_bytes(), allow_truncated, var row_detail,
+                                                );
+                                            },
+                                            Reaches => {
+                                                var found_rc = false;
+                                                var rci: i64 = 0;
+                                                while base_exp.reach_results.at(rci) |rr| {
+                                                    if mem::equal_bytes(rr.name.as_bytes(), ent.prop_name.as_bytes()) {
+                                                        found_rc = true;
+                                                        if rr.reached {
+                                                            row_pass = true;
+                                                            row_detail.append_bytes(var r, ent.prop_name.as_bytes());
+                                                            row_detail.append_bytes(var r, " (depth ");
+                                                            fmt::append_i64(var r, var row_detail, rr.depth);
+                                                            row_detail.append_byte(var r, 41);
+                                                        } else {
+                                                            row_pass = false;
+                                                            row_detail.append_bytes(var r, ent.prop_name.as_bytes());
+                                                            row_detail.append_bytes(var r, " (unreachable)");
+                                                        }
+                                                        break;
+                                                    }
+                                                    rci = rci + 1;
+                                                }
+                                                if !found_rc {
+                                                    row_pass = false;
+                                                    row_detail.append_bytes(var r, "unknown reach: ");
+                                                    row_detail.append_bytes(var r, ent.prop_name.as_bytes());
+                                                }
+                                            },
+                                            Breaks => {
+                                                let midx = find_mutant_idx(parsed.spec, ent.prop_name.as_bytes());
+                                                if midx < 0 {
+                                                    row_pass = false;
+                                                    row_states = 0;
+                                                    row_edges = 0;
+                                                    row_ms = 0;
+                                                    row_detail.append_bytes(var r, "unknown mutant: ");
+                                                    row_detail.append_bytes(var r, ent.prop_name.as_bytes());
+                                                } else {
+                                                    var already = false;
+                                                    if mut_done.get(midx) |d| { already = d; }
+                                                    if !already {
+                                                        let mt0 = time::monotonic_millis(handle);
+                                                        let mres = eval::explore_single_mutant(var file_r, parsed.spec, midx);
+                                                        let mms = time::monotonic_millis(handle) - mt0;
+                                                        if mut_done.at_mut(midx) |var slot| { slot = true; }
+                                                        if mut_cache.at_mut(midx) |var slot| { slot = move mres; }
+                                                        if mut_ms_cache.at_mut(midx) |var slot| { slot = mms; }
+                                                    }
+                                                    row_edges = 0;
+                                                    if mut_ms_cache.get(midx) |mms| { row_ms = mms; }
+                                                    if mut_cache.at(midx) |mr| {
+                                                        row_states = mr.states_explored;
+                                                        let exp_ok = if ent.expect_prop.len() == 0 {
+                                                            true
+                                                        } else {
+                                                            comma_list_contains(mr.killed_by.as_bytes(), ent.expect_prop.as_bytes())
+                                                        };
+                                                        if mr.passed and exp_ok {
+                                                            row_pass = true;
+                                                            row_detail.append_bytes(var r, ent.prop_name.as_bytes());
+                                                            row_detail.append_bytes(var r, " (killed by ");
+                                                            row_detail.append_bytes(var r, mr.killed_by.as_bytes());
+                                                            if mr.loop_start >= 0 {
+                                                                row_detail.append_bytes(var r, " via lasso at step ");
+                                                                fmt::append_i64(var r, var row_detail, mr.loop_start);
+                                                            } else {
+                                                                row_detail.append_bytes(var r, " at depth ");
+                                                                fmt::append_i64(var r, var row_detail, mr.depth);
+                                                            }
+                                                            row_detail.append_byte(var r, 41);
+                                                        } else {
+                                                            row_pass = false;
+                                                            row_detail.append_bytes(var r, ent.prop_name.as_bytes());
+                                                            if !mr.passed {
+                                                                row_detail.append_bytes(var r, " (survived; expected ");
+                                                                row_detail.append_bytes(var r, mr.expect_fail.as_bytes());
+                                                                row_detail.append_byte(var r, 41);
+                                                            } else {
+                                                                row_detail.append_bytes(var r, " (killed by ");
+                                                                row_detail.append_bytes(var r, mr.killed_by.as_bytes());
+                                                                row_detail.append_bytes(var r, ", expected ");
+                                                                row_detail.append_bytes(var r, ent.expect_prop.as_bytes());
+                                                                row_detail.append_byte(var r, 41);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            Check => {
+                                                var ok_all = check_holds_summary(
+                                                    var r, parsed.spec, base_exp, base_prv, base_thm,
+                                                    "", allow_truncated, var row_detail,
+                                                );
+                                                if ok_all {
+                                                    var rci: i64 = 0;
+                                                    while base_exp.reach_results.at(rci) |rr| {
+                                                        if !rr.reached {
+                                                            ok_all = false;
+                                                            row_detail.clear();
+                                                            row_detail.append_bytes(var r, "reach ");
+                                                            row_detail.append_bytes(var r, rr.name.as_bytes());
+                                                            row_detail.append_bytes(var r, " unreachable");
+                                                            break;
+                                                        }
+                                                        rci = rci + 1;
+                                                    }
+                                                }
+                                                if ok_all {
+                                                    var cmi: i64 = 0;
+                                                    while cmi < parsed.spec.mutants.len() {
+                                                        var already = false;
+                                                        if mut_done.get(cmi) |d| { already = d; }
+                                                        if !already {
+                                                            let mt0 = time::monotonic_millis(handle);
+                                                            let mres = eval::explore_single_mutant(var file_r, parsed.spec, cmi);
+                                                            let mms = time::monotonic_millis(handle) - mt0;
+                                                            if mut_done.at_mut(cmi) |var slot| { slot = true; }
+                                                            if mut_cache.at_mut(cmi) |var slot| { slot = move mres; }
+                                                            if mut_ms_cache.at_mut(cmi) |var slot| { slot = mms; }
+                                                        }
+                                                        if mut_ms_cache.get(cmi) |mms| { row_ms = row_ms + mms; }
+                                                        if mut_cache.at(cmi) |mr| {
+                                                            if !mr.passed {
+                                                                ok_all = false;
+                                                                row_detail.clear();
+                                                                row_detail.append_bytes(var r, "mutant ");
+                                                                row_detail.append_bytes(var r, mr.name.as_bytes());
+                                                                row_detail.append_bytes(var r, " survived");
+                                                                break;
+                                                            }
+                                                        }
+                                                        cmi = cmi + 1;
+                                                    }
+                                                }
+                                                row_pass = ok_all;
+                                            },
+                                        }
+
+                                        if rows.at_mut(si) |var row| {
+                                            row.passed = row_pass;
+                                            row.target = string::from_bytes(var r, ent.target.as_bytes());
+                                            row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
+                                            row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
+                                            row.detail = move row_detail;
+                                            row.states = row_states;
+                                            row.edges = row_edges;
+                                            row.elapsed_ms = row_ms;
+                                        }
+                                    }
+                                }
+                                si = si + 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ui = ui + 1;
+    }
+
+    var passed_cnt: i64 = 0;
+    var failed_cnt: i64 = 0;
+    var ri: i64 = 0;
+    while rows.at(ri) |row| {
+        if row.passed {
+            passed_cnt = passed_cnt + 1;
+        } else {
+            failed_cnt = failed_cnt + 1;
+        }
+        ri = ri + 1;
+    }
+
+    return SuiteReport {
+        ok: total_sel > 0 and failed_cnt == 0,
+        parse_error: false,
+        total: total_sel,
+        passed_count: passed_cnt,
+        failed_count: failed_cnt,
+        elapsed_ms: time::monotonic_millis(handle) - t_start,
+        rows: move rows,
+        error_msg: if total_sel == 0 {
+            string::from_bytes(var r, "no suite checks selected")
+        } else {
+            string::new(var r)
+        },
+    };
+}
+
+pub fn run_suite_file(
+    handle: Io,
+    var r: mem::Region,
+    manifest_path: []u8,
+    selected_targets: array::Array<string::String>,
+    allow_truncated: bool,
+    max_liveness_edges: i64,
+) -> SuiteReport {
+    if fs::read_file(handle, var r, manifest_path, mem::Limit::Bytes(4 * 1024 * 1024)) |raw| {
+        let mdir = dir_of_path(manifest_path);
+        return run_suite_from_source(handle, var r, mdir, raw.as_bytes(), selected_targets, allow_truncated, max_liveness_edges);
+    } else |_| {
+        var msg = string::from_bytes(var r, "cannot read suite manifest: ");
+        msg.append_bytes(var r, manifest_path);
+        return SuiteReport {
+            ok: false,
+            parse_error: true,
+            total: 0,
+            passed_count: 0,
+            failed_count: 0,
+            elapsed_ms: 0,
+            rows: array::new<SuiteRow>(var r),
+            error_msg: move msg,
+        };
+    }
+}
+
+fn append_padded(var r: mem::Region, var out: string::String, text: []u8, width: i64) -> void {
+    out.append_bytes(var r, text);
+    var pad = width - mem::len(text);
+    while pad > 0 {
+        out.append_byte(var r, 32);
+        pad = pad - 1;
+    }
+}
+
+pub fn format_suite_terminal(var r: mem::Region, manifest_path: []u8, rep: SuiteReport) -> string::String {
+    var out = string::new(var r);
+    out.append_bytes(var r, "suite ");
+    out.append_bytes(var r, manifest_path);
+    out.append_bytes(var r, " (");
+    fmt::append_i64(var r, var out, rep.passed_count);
+    out.append_byte(var r, 47);
+    fmt::append_i64(var r, var out, rep.total);
+    out.append_bytes(var r, " passed, ");
+    fmt::append_i64(var r, var out, rep.failed_count);
+    out.append_bytes(var r, " failed, ");
+    fmt::append_i64(var r, var out, rep.elapsed_ms);
+    out.append_bytes(var r, "ms)\n");
+
+    var w_target: i64 = 6;
+    var w_kind: i64 = 7;
+    var w_file: i64 = 4;
+    var i: i64 = 0;
+    while rep.rows.at(i) |row| {
+        if row.target.len() > w_target { w_target = row.target.len(); }
+        if row.kind_name.len() > w_kind { w_kind = row.kind_name.len(); }
+        if row.file_path.len() > w_file { w_file = row.file_path.len(); }
+        i = i + 1;
+    }
+    w_target = w_target + 2;
+    w_kind = w_kind + 2;
+    w_file = w_file + 2;
+
+    if rep.rows.len() > 0 {
+        out.append_bytes(var r, "  STATUS  ");
+        append_padded(var r, var out, "TARGET", w_target);
+        append_padded(var r, var out, "KIND", w_kind);
+        append_padded(var r, var out, "SPEC", w_file);
+        out.append_bytes(var r, "DETAIL\n");
+    }
+
+    i = 0;
+    while rep.rows.at(i) |row| {
+        out.append_bytes(var r, if row.passed { "  PASS    " } else { "  FAIL    " });
+        append_padded(var r, var out, row.target.as_bytes(), w_target);
+        append_padded(var r, var out, row.kind_name.as_bytes(), w_kind);
+        append_padded(var r, var out, row.file_path.as_bytes(), w_file);
+        out.append_bytes(var r, row.detail.as_bytes());
+        out.append_bytes(var r, " [");
+        fmt::append_i64(var r, var out, row.elapsed_ms);
+        out.append_bytes(var r, "ms]\n");
+        i = i + 1;
+    }
+    if rep.error_msg.len() > 0 {
+        out.append_bytes(var r, "  error   ");
+        out.append_bytes(var r, rep.error_msg.as_bytes());
+        out.append_byte(var r, 10);
+    }
+    return move out;
+}

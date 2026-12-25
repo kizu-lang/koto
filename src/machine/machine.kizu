@@ -1,9 +1,9 @@
 import std::array;
+import std::fmt;
 import std::json;
 import std::mem;
 import std::string;
 
-/// One move entry parsed from Kizu std::machine::Table JSON.
 pub struct MachineMove {
     pub from: string::String,
     pub event: string::String,
@@ -11,7 +11,6 @@ pub struct MachineMove {
     pub to: string::String,
 }
 
-/// Parsed representation of Kizu std::machine::Table JSON.
 pub struct MachineTable {
     pub states: array::Array<string::String>,
     pub events: array::Array<string::String>,
@@ -21,11 +20,35 @@ pub struct MachineTable {
     pub moves: array::Array<MachineMove>,
 }
 
-fn first_json_object(bytes: []u8) -> []u8 {
+pub struct MachineParseResult {
+    pub ok: bool,
+    pub tables: array::Array<MachineTable>,
+    pub error_msg: string::String,
+}
+
+pub struct MachineBatchResult {
+    pub ok: bool,
+    pub rendered: array::Array<string::String>,
+    pub error_msg: string::String,
+}
+
+fn is_ws_byte(ch: u8) -> bool {
+    return ch == 32 or ch == 9 or ch == 10 or ch == 13;
+}
+
+fn skip_ws(bytes: []u8, pos: i64) -> i64 {
     let n = mem::len(bytes);
-    var start: i64 = 0;
-    while start < n and bytes[start] != 123 {
-        start = start + 1;
+    var i = pos;
+    while i < n and is_ws_byte(bytes[i]) {
+        i = i + 1;
+    }
+    return i;
+}
+
+fn find_json_object_end(bytes: []u8, start: i64) -> i64 {
+    let n = mem::len(bytes);
+    if start >= n or bytes[start] != 123 {
+        return -1;
     }
     var i = start;
     var depth: i64 = 0;
@@ -49,81 +72,281 @@ fn first_json_object(bytes: []u8) -> []u8 {
             } else if ch == 125 {
                 depth = depth - 1;
                 if depth == 0 {
-                    if mem::slice(bytes, start, i + 1) |s| {
-                        return s;
-                    }
-                    return bytes;
+                    return i + 1;
                 }
             }
         }
         i = i + 1;
     }
-    return bytes;
+    return -1;
 }
 
-/// Converts a std::machine JSON table document into an equivalent .koto source.
-pub fn table_json_to_kspec(var r: mem::Region, spec_name: []u8, json_bytes: []u8) -> ?string::String {
-    let doc = first_json_object(json_bytes);
-    if json::decode<MachineTable>(var r, doc) |tbl| {
-        var out = string::new(var r);
-        out.append_bytes(var r, "spec ");
-        out.append_bytes(var r, spec_name);
-        out.append_bytes(var r, "\n\nenum State { ");
-        var i: i64 = 0;
-        while tbl.states.at(i) |s| {
-            if i > 0 { out.append_bytes(var r, ", "); }
-            out.append_bytes(var r, s.as_bytes());
-            i = i + 1;
+fn list_has_bytes(items: array::Array<string::String>, target: []u8) -> bool {
+    var i: i64 = 0;
+    while items.at(i) |s| {
+        if mem::equal_bytes(s.as_bytes(), target) {
+            return true;
         }
-        out.append_bytes(var r, " }\nenum Event { ");
-        i = 0;
-        while tbl.events.at(i) |e| {
-            if i > 0 { out.append_bytes(var r, ", "); }
-            out.append_bytes(var r, e.as_bytes());
-            i = i + 1;
-        }
-        out.append_bytes(var r, " }\nenum Outcome { ");
-        i = 0;
-        while tbl.outcomes.at(i) |o| {
-            if i > 0 { out.append_bytes(var r, ", "); }
-            out.append_bytes(var r, o.as_bytes());
-            i = i + 1;
-        }
-        out.append_bytes(var r, " }\n\nvar state: State\nvar previous: State\nvar last_event: Event\nvar last_outcome: Outcome\nvar moved: bool\n\ninit {\n    state == State::");
-        out.append_bytes(var r, tbl.start.as_bytes());
-        out.append_bytes(var r, "\n    previous == State::");
-        out.append_bytes(var r, tbl.start.as_bytes());
-        out.append_bytes(var r, "\n    moved == false\n");
-        if tbl.events.at(0) |e0| {
-            out.append_bytes(var r, "    last_event == Event::");
-            out.append_bytes(var r, e0.as_bytes());
-            out.append_byte(var r, 10);
-        }
-        if tbl.outcomes.at(0) |o0| {
-            out.append_bytes(var r, "    last_outcome == Outcome::");
-            out.append_bytes(var r, o0.as_bytes());
-            out.append_byte(var r, 10);
-        }
-        out.append_bytes(var r, "}\n\n");
+        i = i + 1;
+    }
+    return false;
+}
 
-        var mi: i64 = 0;
-        while tbl.moves.at(mi) |mv| {
-            out.append_bytes(var r, "action move_");
-            out.append_bytes(var r, mv.from.as_bytes());
-            out.append_byte(var r, 95);
-            out.append_bytes(var r, mv.event.as_bytes());
-            out.append_bytes(var r, " {\n    require state == State::");
-            out.append_bytes(var r, mv.from.as_bytes());
-            out.append_bytes(var r, "\n    previous' = state\n    state' = State::");
-            out.append_bytes(var r, mv.to.as_bytes());
-            out.append_bytes(var r, "\n    last_event' = Event::");
-            out.append_bytes(var r, mv.event.as_bytes());
-            out.append_bytes(var r, "\n    last_outcome' = Outcome::");
-            out.append_bytes(var r, mv.outcome.as_bytes());
-            out.append_bytes(var r, "\n    moved' = true\n}\n\n");
-            mi = mi + 1;
+fn count_table_moves(tbl: MachineTable, from_b: []u8, ev_b: []u8, limit: i64) -> i64 {
+    var cnt: i64 = 0;
+    var i: i64 = 0;
+    while i < limit {
+        if tbl.moves.at(i) |mv| {
+            if mem::equal_bytes(mv.from.as_bytes(), from_b) and mem::equal_bytes(mv.event.as_bytes(), ev_b) {
+                cnt = cnt + 1;
+            }
         }
+        i = i + 1;
+    }
+    return cnt;
+}
 
+fn validate_machine_table(var r: mem::Region, tbl: MachineTable, table_idx: i64, var err_msg: string::String) -> bool {
+    if tbl.states.len() == 0 {
+        err_msg.append_bytes(var r, "machine table ");
+        fmt::append_i64(var r, var err_msg, table_idx);
+        err_msg.append_bytes(var r, " has no states");
+        return false;
+    }
+    if tbl.events.len() == 0 {
+        err_msg.append_bytes(var r, "machine table ");
+        fmt::append_i64(var r, var err_msg, table_idx);
+        err_msg.append_bytes(var r, " has no events");
+        return false;
+    }
+    if tbl.outcomes.len() == 0 {
+        err_msg.append_bytes(var r, "machine table ");
+        fmt::append_i64(var r, var err_msg, table_idx);
+        err_msg.append_bytes(var r, " has no outcomes");
+        return false;
+    }
+    if !list_has_bytes(tbl.states, tbl.start.as_bytes()) {
+        err_msg.append_bytes(var r, "machine table ");
+        fmt::append_i64(var r, var err_msg, table_idx);
+        err_msg.append_bytes(var r, " start state not listed in states: ");
+        err_msg.append_bytes(var r, tbl.start.as_bytes());
+        return false;
+    }
+    var ei: i64 = 0;
+    while tbl.ends.at(ei) |es| {
+        if !list_has_bytes(tbl.states, es.as_bytes()) {
+            err_msg.append_bytes(var r, "machine table ");
+            fmt::append_i64(var r, var err_msg, table_idx);
+            err_msg.append_bytes(var r, " end state not listed in states: ");
+            err_msg.append_bytes(var r, es.as_bytes());
+            return false;
+        }
+        ei = ei + 1;
+    }
+    var mi: i64 = 0;
+    while tbl.moves.at(mi) |mv| {
+        let fb = mv.from.as_bytes();
+        let eb = mv.event.as_bytes();
+        let ob = mv.outcome.as_bytes();
+        let tb = mv.to.as_bytes();
+        if !list_has_bytes(tbl.states, fb) or !list_has_bytes(tbl.states, tb) {
+            err_msg.append_bytes(var r, "machine table ");
+            fmt::append_i64(var r, var err_msg, table_idx);
+            err_msg.append_bytes(var r, " move references unlisted state");
+            return false;
+        }
+        if !list_has_bytes(tbl.events, eb) {
+            err_msg.append_bytes(var r, "machine table ");
+            fmt::append_i64(var r, var err_msg, table_idx);
+            err_msg.append_bytes(var r, " move references unlisted event: ");
+            err_msg.append_bytes(var r, eb);
+            return false;
+        }
+        if !list_has_bytes(tbl.outcomes, ob) {
+            err_msg.append_bytes(var r, "machine table ");
+            fmt::append_i64(var r, var err_msg, table_idx);
+            err_msg.append_bytes(var r, " move references unlisted outcome: ");
+            err_msg.append_bytes(var r, ob);
+            return false;
+        }
+        if count_table_moves(tbl, fb, eb, mi) > 0 {
+            err_msg.append_bytes(var r, "machine table ");
+            fmt::append_i64(var r, var err_msg, table_idx);
+            err_msg.append_bytes(var r, " has duplicate move for ");
+            err_msg.append_bytes(var r, fb);
+            err_msg.append_bytes(var r, " / ");
+            err_msg.append_bytes(var r, eb);
+            return false;
+        }
+        mi = mi + 1;
+    }
+    var si: i64 = 0;
+    while tbl.states.at(si) |st| {
+        var evi: i64 = 0;
+        while tbl.events.at(evi) |ev| {
+            if count_table_moves(tbl, st.as_bytes(), ev.as_bytes(), tbl.moves.len()) == 0 {
+                err_msg.append_bytes(var r, "machine table ");
+                fmt::append_i64(var r, var err_msg, table_idx);
+                err_msg.append_bytes(var r, " missing move for ");
+                err_msg.append_bytes(var r, st.as_bytes());
+                err_msg.append_bytes(var r, " / ");
+                err_msg.append_bytes(var r, ev.as_bytes());
+                return false;
+            }
+            evi = evi + 1;
+        }
+        si = si + 1;
+    }
+    return true;
+}
+
+pub fn parse_machine_tables(var r: mem::Region, json_bytes: []u8) -> MachineParseResult {
+    var tables = array::new<MachineTable>(var r);
+    var err_msg = string::new(var r);
+    let n = mem::len(json_bytes);
+    var pos = skip_ws(json_bytes, 0);
+    if pos >= n {
+        err_msg.append_bytes(var r, "empty std::machine JSON input");
+        return MachineParseResult { ok: false, tables: move tables, error_msg: move err_msg };
+    }
+    var tidx: i64 = 0;
+    while pos < n {
+        let end = find_json_object_end(json_bytes, pos);
+        if end < 0 {
+            err_msg.append_bytes(var r, "malformed JSON object at table ");
+            fmt::append_i64(var r, var err_msg, tidx);
+            return MachineParseResult { ok: false, tables: move tables, error_msg: move err_msg };
+        }
+        if mem::slice(json_bytes, pos, end) |doc| {
+            if json::decode<MachineTable>(var r, doc) |tbl| {
+                if !validate_machine_table(var r, tbl, tidx, var err_msg) {
+                    return MachineParseResult { ok: false, tables: move tables, error_msg: move err_msg };
+                }
+                tables.push(var r, move tbl);
+            } else |_| {
+                err_msg.append_bytes(var r, "failed to decode std::machine JSON table ");
+                fmt::append_i64(var r, var err_msg, tidx);
+                return MachineParseResult { ok: false, tables: move tables, error_msg: move err_msg };
+            }
+        } else {
+            err_msg.append_bytes(var r, "slice out of bounds while reading machine JSON");
+            return MachineParseResult { ok: false, tables: move tables, error_msg: move err_msg };
+        }
+        tidx = tidx + 1;
+        pos = skip_ws(json_bytes, end);
+    }
+    return MachineParseResult { ok: true, tables: move tables, error_msg: move err_msg };
+}
+
+pub fn filename_to_spec_name(var r: mem::Region, path_bytes: []u8) -> string::String {
+    let n = mem::len(path_bytes);
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        if path_bytes[i] == 47 or path_bytes[i] == 92 {
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var end = n;
+    if mem::ends_with(path_bytes, ".koto") {
+        end = n - 5;
+    } else if mem::ends_with(path_bytes, ".kspec") {
+        end = n - 6;
+    }
+    if end < start {
+        end = start;
+    }
+    var out = string::new(var r);
+    var upper_next = true;
+    i = start;
+    while i < end {
+        let ch = path_bytes[i];
+        let is_low = ch >= 97 and ch <= 122;
+        let is_up = ch >= 65 and ch <= 90;
+        let is_dig = ch >= 48 and ch <= 57;
+        if is_low or is_up or is_dig {
+            if out.len() == 0 and is_dig {
+                out.append_byte(var r, 77);
+            }
+            if upper_next and is_low {
+                out.append_byte(var r, ch - 32);
+            } else {
+                out.append_byte(var r, ch);
+            }
+            upper_next = false;
+        } else {
+            upper_next = true;
+        }
+        i = i + 1;
+    }
+    if out.len() == 0 {
+        out.append_bytes(var r, "Machine");
+    }
+    return move out;
+}
+
+pub fn render_machine_table(var r: mem::Region, spec_name: []u8, tbl: MachineTable, module_only: bool) -> string::String {
+    var out = string::new(var r);
+    out.append_bytes(var r, "spec ");
+    out.append_bytes(var r, spec_name);
+    out.append_bytes(var r, "\n\nenum State { ");
+    var i: i64 = 0;
+    while tbl.states.at(i) |s| {
+        if i > 0 { out.append_bytes(var r, ", "); }
+        out.append_bytes(var r, s.as_bytes());
+        i = i + 1;
+    }
+    out.append_bytes(var r, " }\nenum Event { ");
+    i = 0;
+    while tbl.events.at(i) |e| {
+        if i > 0 { out.append_bytes(var r, ", "); }
+        out.append_bytes(var r, e.as_bytes());
+        i = i + 1;
+    }
+    out.append_bytes(var r, " }\nenum Outcome { ");
+    i = 0;
+    while tbl.outcomes.at(i) |o| {
+        if i > 0 { out.append_bytes(var r, ", "); }
+        out.append_bytes(var r, o.as_bytes());
+        i = i + 1;
+    }
+    out.append_bytes(var r, " }\n\nvar state: State\nvar previous: State\nvar last_event: Event\nvar last_outcome: Outcome\nvar moved: bool\n\ninit {\n    state == State::");
+    out.append_bytes(var r, tbl.start.as_bytes());
+    out.append_bytes(var r, "\n    previous == State::");
+    out.append_bytes(var r, tbl.start.as_bytes());
+    out.append_bytes(var r, "\n    moved == false\n");
+    if tbl.events.at(0) |e0| {
+        out.append_bytes(var r, "    last_event == Event::");
+        out.append_bytes(var r, e0.as_bytes());
+        out.append_byte(var r, 10);
+    }
+    if tbl.outcomes.at(0) |o0| {
+        out.append_bytes(var r, "    last_outcome == Outcome::");
+        out.append_bytes(var r, o0.as_bytes());
+        out.append_byte(var r, 10);
+    }
+    out.append_bytes(var r, "}\n\n");
+
+    var mi: i64 = 0;
+    while tbl.moves.at(mi) |mv| {
+        out.append_bytes(var r, "action move_");
+        out.append_bytes(var r, mv.from.as_bytes());
+        out.append_byte(var r, 95);
+        out.append_bytes(var r, mv.event.as_bytes());
+        out.append_bytes(var r, " {\n    require state == State::");
+        out.append_bytes(var r, mv.from.as_bytes());
+        out.append_bytes(var r, "\n    previous' = state\n    state' = State::");
+        out.append_bytes(var r, mv.to.as_bytes());
+        out.append_bytes(var r, "\n    last_event' = Event::");
+        out.append_bytes(var r, mv.event.as_bytes());
+        out.append_bytes(var r, "\n    last_outcome' = Outcome::");
+        out.append_bytes(var r, mv.outcome.as_bytes());
+        out.append_bytes(var r, "\n    moved' = true\n}\n\n");
+        mi = mi + 1;
+    }
+
+    if !module_only {
         var ei: i64 = 0;
         while tbl.ends.at(ei) |end_s| {
             out.append_bytes(var r, "invariant end_absorbing_");
@@ -152,8 +375,59 @@ pub fn table_json_to_kspec(var r: mem::Region, spec_name: []u8, json_bytes: []u8
             }
             out.append_bytes(var r, "}\n");
         }
-        return move out;
-    } else |_| {
+    }
+    return move out;
+}
+
+pub fn table_json_to_kspec_all(
+    var r: mem::Region,
+    spec_names: array::Array<string::String>,
+    json_bytes: []u8,
+    module_only: bool,
+) -> MachineBatchResult {
+    let parsed = parse_machine_tables(var r, json_bytes);
+    if !parsed.ok {
+        return MachineBatchResult {
+            ok: false,
+            rendered: array::new<string::String>(var r),
+            error_msg: string::from_bytes(var r, parsed.error_msg.as_bytes()),
+        };
+    }
+    if parsed.tables.len() != spec_names.len() {
+        var msg = string::from_bytes(var r, "table count mismatch: got ");
+        fmt::append_i64(var r, var msg, parsed.tables.len());
+        msg.append_bytes(var r, " JSON tables for ");
+        fmt::append_i64(var r, var msg, spec_names.len());
+        msg.append_bytes(var r, " outputs");
+        return MachineBatchResult {
+            ok: false,
+            rendered: array::new<string::String>(var r),
+            error_msg: move msg,
+        };
+    }
+    var rendered = array::with_capacity<string::String>(var r, parsed.tables.len());
+    var i: i64 = 0;
+    while parsed.tables.at(i) |tbl| {
+        var sname = string::new(var r);
+        if spec_names.at(i) |nm| { sname.append_bytes(var r, nm.as_bytes()); }
+        let txt = render_machine_table(var r, sname.as_bytes(), tbl, module_only);
+        rendered.push(var r, move txt);
+        i = i + 1;
+    }
+    return MachineBatchResult {
+        ok: true,
+        rendered: move rendered,
+        error_msg: string::new(var r),
+    };
+}
+
+pub fn table_json_to_kspec(var r: mem::Region, spec_name: []u8, json_bytes: []u8) -> ?string::String {
+    let parsed = parse_machine_tables(var r, json_bytes);
+    if !parsed.ok or parsed.tables.len() == 0 {
         return null;
     }
+    if parsed.tables.at(0) |tbl| {
+        return render_machine_table(var r, spec_name, tbl, false);
+    }
+    return null;
 }

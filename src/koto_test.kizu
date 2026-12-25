@@ -12,6 +12,7 @@ import koto::prover;
 import koto::report;
 import koto::search;
 import koto::sim;
+import koto::suite;
 import koto::theorem;
 import std::array;
 import std::fs;
@@ -944,6 +945,391 @@ test "Phase 4B hardware f64 interval quantum eigenvalue certification and variat
             testing::expect_equal<i64>(3, drep.results.len());
         } else {
             testing::expect(false);
+        }
+    }
+}
+
+test "Phase A: dynamic liveness edges, raised array and recursion limits, and const quantifier bounds" {
+    region r(mem::page_backing()) {
+        let capped_src =
+            \\spec RingLiveCap
+            \\var s: int
+            \\init { s == 0 }
+            \\fair action step { s' = (s + 1) % 4 }
+            \\liveness visits_three { s == 0 ~> s == 3 }
+            \\explore { max_liveness_edges = 2 }
+        ;
+        var p_cap = parser::parse(var r, capped_src);
+        testing::expect(p_cap.ok);
+        testing::expect(check::check_spec(var r, var p_cap.spec).ok);
+        let e_cap = eval::explore(var r, p_cap.spec);
+        testing::expect(e_cap.truncated);
+        testing::expect_equal<i64>(1, e_cap.liveness_results.len());
+        if e_cap.liveness_results.at(0) |lr| {
+            testing::expect(!lr.passed);
+            testing::expect(lr.incomplete);
+        }
+
+        let dyn_src =
+            \\spec RingLiveDyn
+            \\var s: int
+            \\init { s == 0 }
+            \\fair action step { s' = (s + 1) % 4 }
+            \\liveness visits_three { s == 0 ~> s == 3 }
+        ;
+        var p_dyn = parser::parse(var r, dyn_src);
+        testing::expect(p_dyn.ok);
+        testing::expect(check::check_spec(var r, var p_dyn.spec).ok);
+        let e_dyn = eval::explore(var r, p_dyn.spec);
+        testing::expect(!e_dyn.truncated);
+        testing::expect_equal<i64>(4, e_dyn.nodes.len());
+        testing::expect_equal<i64>(4, e_dyn.total_edges);
+        if e_dyn.liveness_results.at(0) |lr| {
+            testing::expect(lr.passed);
+            testing::expect(!lr.incomplete);
+        }
+
+        let limits_src =
+            \\spec LimitsAndConstBounds
+            \\const N: int
+            \\data Nat { Zero, Succ(p: Nat) }
+            \\def add10(x: Nat) -> Nat {
+            \\    Nat::Succ(Nat::Succ(Nat::Succ(Nat::Succ(Nat::Succ(Nat::Succ(Nat::Succ(Nat::Succ(Nat::Succ(Nat::Succ(x))))))))))
+            \\}
+            \\def nat40() -> Nat { add10(add10(add10(add10(Nat::Zero)))) }
+            \\rec def to_int(x: Nat) -> int {
+            \\    match x {
+            \\        Nat::Zero => 0,
+            \\        Nat::Succ(p) => 1 + to_int(p),
+            \\    }
+            \\}
+            \\var arr: [80]int
+            \\var total: int
+            \\init {
+            \\    N == 80
+            \\    forall i in 0..N - 1: arr[i] == 0
+            \\    total == 0
+            \\}
+            \\action mark {
+            \\    require total == 0
+            \\    arr'[79] = 1
+            \\    total' = to_int(nat40())
+            \\}
+            \\invariant deep_rec_ok { total == 0 or total == 40 }
+            \\invariant arr_ok { forall i in 0..N - 1: arr[i] >= 0 }
+            \\reach marked { exists i in 0..N - 1: arr[i] == 1 and total == 40 }
+            \\explore { N = 80 }
+        ;
+        var p_lim = parser::parse(var r, limits_src);
+        testing::expect(p_lim.ok);
+        testing::expect(check::check_spec(var r, var p_lim.spec).ok);
+        let e_lim = eval::explore(var r, p_lim.spec);
+        testing::expect(!e_lim.eval_error);
+        testing::expect_equal<i64>(2, e_lim.nodes.len());
+        var i: i64 = 0;
+        while e_lim.inv_results.at(i) |ir| {
+            testing::expect(ir.passed);
+            i = i + 1;
+        }
+        if e_lim.reach_results.at(0) |rr| {
+            testing::expect(rr.reached);
+            testing::expect_equal<i64>(1, rr.depth);
+        }
+    }
+}
+
+test "Phase A: multi-table import-machine parsing, completeness validation, and module rendering" {
+    region r(mem::page_backing()) {
+        let derived = machine::filename_to_spec_name(var r, "spec/alpha_beta.koto");
+        testing::expect(mem::equal_bytes(derived.as_bytes(), "AlphaBeta"));
+
+        let two_tables_json =
+            \\{"states":["Idle","Active"],"events":["Start","Stop"],"outcomes":["Ok","Stay"],"start":"Idle","ends":["Active"],"moves":[
+            \\  {"from":"Idle","event":"Start","outcome":"Ok","to":"Active"},
+            \\  {"from":"Idle","event":"Stop","outcome":"Stay","to":"Idle"},
+            \\  {"from":"Active","event":"Start","outcome":"Stay","to":"Active"},
+            \\  {"from":"Active","event":"Stop","outcome":"Stay","to":"Active"}
+            \\]}
+            \\{"states":["Open","Closed"],"events":["Close","Reopen"],"outcomes":["Ok","Stay"],"start":"Open","ends":["Closed"],"moves":[
+            \\  {"from":"Open","event":"Close","outcome":"Ok","to":"Closed"},
+            \\  {"from":"Open","event":"Reopen","outcome":"Stay","to":"Open"},
+            \\  {"from":"Closed","event":"Close","outcome":"Stay","to":"Closed"},
+            \\  {"from":"Closed","event":"Reopen","outcome":"Stay","to":"Closed"}
+            \\]}
+        ;
+        let parsed_tabs = machine::parse_machine_tables(var r, two_tables_json);
+        testing::expect(parsed_tabs.ok);
+        testing::expect_equal<i64>(2, parsed_tabs.tables.len());
+
+        var names = array::new<string::String>(var r);
+        let n1 = string::from_bytes(var r, "MachineOne");
+        let n2 = string::from_bytes(var r, "MachineTwo");
+        names.push(var r, move n1);
+        names.push(var r, move n2);
+
+        let batch = machine::table_json_to_kspec_all(var r, names, two_tables_json, false);
+        testing::expect(batch.ok);
+        testing::expect_equal<i64>(2, batch.rendered.len());
+
+        var ti: i64 = 0;
+        while batch.rendered.at(ti) |ks| {
+            var p = parser::parse(var r, ks.as_bytes());
+            testing::expect(p.ok);
+            testing::expect(check::check_spec(var r, var p.spec).ok);
+            let exp = eval::explore(var r, p.spec);
+            testing::expect(!exp.eval_error);
+            testing::expect(exp.nodes.len() >= 2);
+            let prv = prover::prove_inductive(var r, p.spec);
+            testing::expect_equal<i64>(1, prv.summaries.len());
+            if prv.summaries.at(0) |sm| {
+                testing::expect(sm.status == prover::ProofStatus::Proved);
+            }
+            ti = ti + 1;
+        }
+
+        let mod_batch = machine::table_json_to_kspec_all(var r, names, two_tables_json, true);
+        testing::expect(mod_batch.ok);
+        if mod_batch.rendered.at(0) |ms| {
+            testing::expect(mem::contains(ms.as_bytes(), "enum State {"));
+            testing::expect(!mem::contains(ms.as_bytes(), "invariant end_absorbing_"));
+        }
+
+        var one_name = array::new<string::String>(var r);
+        let on = string::from_bytes(var r, "OnlyOne");
+        one_name.push(var r, move on);
+        let mismatch = machine::table_json_to_kspec_all(var r, one_name, two_tables_json, false);
+        testing::expect(!mismatch.ok);
+
+        let incomplete_json =
+            \\{"states":["A","B"],"events":["Go"],"outcomes":["Ok"],"start":"A","ends":["B"],"moves":[
+            \\  {"from":"A","event":"Go","outcome":"Ok","to":"B"}
+            \\]}
+        ;
+        let bad_inc = machine::table_json_to_kspec_all(var r, one_name, incomplete_json, false);
+        testing::expect(!bad_inc.ok);
+
+        let dup_json =
+            \\{"states":["A","B"],"events":["Go"],"outcomes":["Ok"],"start":"A","ends":["B"],"moves":[
+            \\  {"from":"A","event":"Go","outcome":"Ok","to":"B"},
+            \\  {"from":"A","event":"Go","outcome":"Ok","to":"A"},
+            \\  {"from":"B","event":"Go","outcome":"Ok","to":"B"}
+            \\]}
+        ;
+        let bad_dup = machine::table_json_to_kspec_all(var r, one_name, dup_json, false);
+        testing::expect(!bad_dup.ok);
+    }
+}
+
+test "Phase A: suite runner holds, reaches, breaks, check, target filtering, and failure reporting" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        let manifest_ok =
+            \\# sample suite manifest
+            \\check futex_all examples/mutex_futex.koto
+            \\holds futex_inv examples/mutex_futex.koto mutual_exclusion
+            \\holds futex_live examples/mutex_futex.koto no_lost_wakeup
+            \\reaches futex_reach examples/mutex_futex.koto waiter_can_hold
+            \\breaks futex_mut examples/mutex_futex.koto lost_wakeup_bug no_lost_wakeup
+        ;
+        let empty_sel = array::new<string::String>(var r);
+        let rep_ok = suite::run_suite_from_source(io_h, var r, ".", manifest_ok, empty_sel, false, 0);
+        testing::expect(rep_ok.ok);
+        testing::expect(!rep_ok.parse_error);
+        testing::expect_equal<i64>(5, rep_ok.total);
+        testing::expect_equal<i64>(5, rep_ok.passed_count);
+        testing::expect_equal<i64>(0, rep_ok.failed_count);
+        let rendered = suite::format_suite_terminal(var r, "test.suite", rep_ok);
+        testing::expect(mem::contains(rendered.as_bytes(), "5/5 passed"));
+        testing::expect(mem::contains(rendered.as_bytes(), "futex_mut"));
+
+        var sel = array::new<string::String>(var r);
+        let t1 = string::from_bytes(var r, "futex_reach");
+        sel.push(var r, move t1);
+        let rep_sel = suite::run_suite_from_source(io_h, var r, ".", manifest_ok, sel, false, 0);
+        testing::expect(rep_sel.ok);
+        testing::expect_equal<i64>(1, rep_sel.total);
+
+        var bad_sel = array::new<string::String>(var r);
+        let t_bad = string::from_bytes(var r, "does_not_exist");
+        bad_sel.push(var r, move t_bad);
+        let rep_bad_sel = suite::run_suite_from_source(io_h, var r, ".", manifest_ok, bad_sel, false, 0);
+        testing::expect(!rep_bad_sel.ok);
+        testing::expect(rep_bad_sel.parse_error);
+
+        let manifest_fail =
+            \\holds futex_ok examples/mutex_futex.koto mutual_exclusion
+            \\breaks futex_wrong_prop examples/mutex_futex.koto lost_wakeup_bug mutual_exclusion
+            \\reaches futex_missing examples/mutex_futex.koto nonexistent_reach
+        ;
+        let rep_fail = suite::run_suite_from_source(io_h, var r, ".", manifest_fail, empty_sel, false, 0);
+        testing::expect(!rep_fail.ok);
+        testing::expect(!rep_fail.parse_error);
+        testing::expect_equal<i64>(3, rep_fail.total);
+        testing::expect_equal<i64>(1, rep_fail.passed_count);
+        testing::expect_equal<i64>(2, rep_fail.failed_count);
+    }
+}
+
+test "Phase A: multi-expect_fail, set_subset, and count aggregation without variable collision" {
+    region r(mem::page_backing()) {
+        let multi_src =
+            \\spec MultiExpectSetCount
+            \\const N: int
+            \\var flags: [3]bool
+            \\var count: int
+            \\var active: set<int>
+            \\var allowed: set<int>
+            \\init {
+            \\    N == 3
+            \\    forall i in 0..N - 1: flags[i] == false
+            \\    count == 0
+            \\    active == set_empty()
+            \\    allowed == set_add(set_add(set_empty(), 0), 1)
+            \\}
+            \\action toggle_on(k: int) {
+            \\    require k >= 0 and k <= 1
+            \\    require !flags[k]
+            \\    flags'[k] = true
+            \\    count' = count + 1
+            \\    active' = set_add(active, k)
+            \\}
+            \\action toggle_off(k: int) {
+            \\    require k >= 0 and k <= 1
+            \\    require flags[k]
+            \\    flags'[k] = false
+            \\    count' = count - 1
+            \\    active' = set_remove(active, k)
+            \\}
+            \\invariant count_matches { count == count(i in 0..N - 1: flags[i]) }
+            \\invariant count_unparen { count == count i in 0..2: flags[i] }
+            \\invariant active_subset { set_subset(active, allowed) }
+            \\invariant count_bound { count >= 0 and count <= 2 }
+            \\reach two_on { count == 2 and set_subset(allowed, active) }
+            \\explore {
+            \\    N = 3
+            \\    k in 0..1
+            \\}
+            \\mutant bad_both_comma {
+            \\    override action toggle_on(k: int) {
+            \\        require k >= 0 and k <= 1
+            \\        flags'[k] = true
+            \\        count' = count + 5
+            \\        active' = set_add(active, 9)
+            \\    }
+            \\    expect_fail count_matches, active_subset
+            \\}
+            \\mutant bad_both_multiline {
+            \\    override action toggle_on(k: int) {
+            \\        require k >= 0 and k <= 1
+            \\        flags'[k] = true
+            \\        count' = count + 5
+            \\        active' = set_add(active, 9)
+            \\    }
+            \\    expect_fail count_matches
+            \\    expect_fail count_bound
+            \\}
+            \\mutant partial_only_one_fails {
+            \\    override action toggle_on(k: int) {
+            \\        require k >= 0 and k <= 1
+            \\        require !flags[k]
+            \\        flags'[k] = true
+            \\        count' = count + 1
+            \\        active' = set_add(active, 9)
+            \\    }
+            \\    expect_fail active_subset, count_matches
+            \\}
+        ;
+        var pm = parser::parse(var r, multi_src);
+        testing::expect(pm.ok);
+        testing::expect(check::check_spec(var r, var pm.spec).ok);
+        let em = eval::explore(var r, pm.spec);
+        testing::expect(!em.eval_error);
+        testing::expect_equal<i64>(4, em.nodes.len());
+        var i: i64 = 0;
+        while em.inv_results.at(i) |ir| {
+            testing::expect(ir.passed);
+            i = i + 1;
+        }
+        if em.reach_results.at(0) |rr| {
+            testing::expect(rr.reached);
+        }
+        testing::expect_equal<i64>(3, em.mutant_results.len());
+        if em.mutant_results.at(0) |mr| {
+            testing::expect(mr.passed);
+            testing::expect(mem::contains(mr.killed_by.as_bytes(), "count_matches"));
+            testing::expect(mem::contains(mr.killed_by.as_bytes(), "active_subset"));
+        }
+        if em.mutant_results.at(1) |mr| {
+            testing::expect(mr.passed);
+            testing::expect(mem::contains(mr.killed_by.as_bytes(), "count_matches"));
+            testing::expect(mem::contains(mr.killed_by.as_bytes(), "count_bound"));
+        }
+        if em.mutant_results.at(2) |mr| {
+            testing::expect(!mr.passed);
+        }
+
+        let dup_expect_src =
+            \\spec DupExpect
+            \\var x: int
+            \\init { x == 0 }
+            \\action step { x' = x }
+            \\invariant ok { x == 0 }
+            \\mutant m {
+            \\    override action step { x' = 1 }
+            \\    expect_fail ok, ok
+            \\}
+        ;
+        var p_dup = parser::parse(var r, dup_expect_src);
+        testing::expect(p_dup.ok);
+        testing::expect(!check::check_spec(var r, var p_dup.spec).ok);
+
+        let prove_src =
+            \\spec SetSubsetCountProve
+            \\var flags: [2]bool
+            \\var n_on: int
+            \\var s: set<int>
+            \\init {
+            \\    flags[0] == false
+            \\    flags[1] == false
+            \\    n_on == 0
+            \\    s == set_empty()
+            \\}
+            \\action flip0 {
+            \\    if flags[0] {
+            \\        flags'[0] = false
+            \\        n_on' = n_on - 1
+            \\    } else {
+            \\        flags'[0] = true
+            \\        n_on' = n_on + 1
+            \\    }
+            \\    s' = set_add(s, 1)
+            \\}
+            \\invariant count_inv { n_on == count(i in 0..1: flags[i]) }
+            \\invariant empty_sub { set_subset(set_empty(), s) }
+            \\invariant refl_sub { set_subset(s, s) }
+            \\prove inductive {
+            \\    count_inv
+            \\    empty_sub
+            \\    refl_sub
+            \\}
+            \\theorem subset_self(a: set<int>)
+            \\    ensures set_subset(a, a)
+            \\{ simp }
+        ;
+        var pp = parser::parse(var r, prove_src);
+        testing::expect(pp.ok);
+        testing::expect(check::check_spec(var r, var pp.spec).ok);
+        let prv = prover::prove_inductive(var r, pp.spec);
+        testing::expect_equal<i64>(3, prv.summaries.len());
+        i = 0;
+        while prv.summaries.at(i) |sm| {
+            testing::expect(sm.status == prover::ProofStatus::Proved);
+            i = i + 1;
+        }
+        let thm = theorem::prove_theorems(var r, pp.spec);
+        testing::expect_equal<i64>(1, thm.results.len());
+        if thm.results.at(0) |tr| {
+            testing::expect(tr.passed and tr.kernel_ok);
         }
     }
 }

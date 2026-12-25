@@ -1008,8 +1008,9 @@ fn expr_struct_eq(
                     return true;
                 },
                 Match => return false,
-                Forall => return n1.a == n2.a and n1.b == n2.b and expr_struct_eq(exprs, lists, n1.c, n2.c),
-                Exists => return n1.a == n2.a and n1.b == n2.b and expr_struct_eq(exprs, lists, n1.c, n2.c),
+                Forall => return n1.int_val == n2.int_val and n1.a == n2.a and n1.b == n2.b and expr_struct_eq(exprs, lists, n1.c, n2.c),
+                Exists => return n1.int_val == n2.int_val and n1.a == n2.a and n1.b == n2.b and expr_struct_eq(exprs, lists, n1.c, n2.c),
+                Count => return n1.int_val == n2.int_val and n1.a == n2.a and n1.b == n2.b and expr_struct_eq(exprs, lists, n1.c, n2.c),
                 _ => {
                     return expr_struct_eq(exprs, lists, n1.a, n2.a)
                         and expr_struct_eq(exprs, lists, n1.b, n2.b)
@@ -1258,6 +1259,49 @@ fn reduce_set_size(
     return push_sym_node(var r, var exprs, ast::ExprKind::SetSize, 0, s_eid, -1, -1, "", "");
 }
 
+fn reduce_set_subset(
+    var r: mem::Region,
+    var exprs: array::Array<ast::ExprNode>,
+    lists: array::Array<i64>,
+    a_eid: i64,
+    b_eid: i64,
+) -> i64 {
+    if expr_struct_eq(exprs, lists, a_eid, b_eid) {
+        return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, 1, -1, -1, -1, "", "");
+    }
+    var a_found = false;
+    var a_kind = ast::ExprKind::VarRef;
+    var aa: i64 = -1;
+    var ab: i64 = -1;
+    var ac: i64 = -1;
+    if exprs.at(a_eid) |an| {
+        a_found = true;
+        a_kind = an.kind;
+        aa = an.a;
+        ab = an.b;
+        ac = an.c;
+    }
+    if a_found {
+        if a_kind == ast::ExprKind::SetEmpty {
+            return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, 1, -1, -1, -1, "", "");
+        }
+        if a_kind == ast::ExprKind::SetAdd {
+            let has_k = reduce_set_has(var r, var exprs, lists, b_eid, ab);
+            let sub_rest = reduce_set_subset(var r, var exprs, lists, aa, b_eid);
+            return push_sym_node(var r, var exprs, ast::ExprKind::And, 0, has_k, sub_rest, -1, "", "");
+        }
+        if a_kind == ast::ExprKind::Ite {
+            let rt = reduce_set_subset(var r, var exprs, lists, ab, b_eid);
+            let re = reduce_set_subset(var r, var exprs, lists, ac, b_eid);
+            if expr_struct_eq(exprs, lists, rt, re) {
+                return rt;
+            }
+            return push_sym_node(var r, var exprs, ast::ExprKind::Ite, 0, aa, rt, re, "", "");
+        }
+    }
+    return push_sym_node(var r, var exprs, ast::ExprKind::SetSubset, 0, a_eid, b_eid, -1, "", "");
+}
+
 fn find_name(list: array::Array<string::String>, name: []u8) -> i64 {
     var i: i64 = 0;
     while list.at(i) |s| {
@@ -1415,6 +1459,7 @@ fn infer_lowered_expr_type(
             Sum => return ExprTypeInfo { ty: ast::ValType::Int, type_idx: -1 },
             MapGet => return ExprTypeInfo { ty: ast::ValType::Int, type_idx: -1 },
             SetSize => return ExprTypeInfo { ty: ast::ValType::Int, type_idx: -1 },
+            Count => return ExprTypeInfo { ty: ast::ValType::Int, type_idx: -1 },
             BoolLit => return ExprTypeInfo { ty: ast::ValType::Bool, type_idx: -1 },
             Not => return ExprTypeInfo { ty: ast::ValType::Bool, type_idx: -1 },
             Eq => return ExprTypeInfo { ty: ast::ValType::Bool, type_idx: -1 },
@@ -1429,6 +1474,7 @@ fn infer_lowered_expr_type(
             Forall => return ExprTypeInfo { ty: ast::ValType::Bool, type_idx: -1 },
             Exists => return ExprTypeInfo { ty: ast::ValType::Bool, type_idx: -1 },
             SetHas => return ExprTypeInfo { ty: ast::ValType::Bool, type_idx: -1 },
+            SetSubset => return ExprTypeInfo { ty: ast::ValType::Bool, type_idx: -1 },
             EnumLit => return ExprTypeInfo { ty: ast::ValType::Enum, type_idx: nd.a },
             CtorApp => return ExprTypeInfo { ty: ast::ValType::Data, type_idx: nd.c },
             MapEmpty => return ExprTypeInfo { ty: ast::ValType::MapInt, type_idx: -1 },
@@ -1647,12 +1693,30 @@ fn def_expr_uses_state_var(
                 return def_expr_uses_state_var(var r, spec, nd.b, sub_locals, var visited, depth);
             },
             Forall => {
+                if nd.int_val != 0 {
+                    if def_expr_uses_state_var(var r, spec, nd.a, locals, var visited, depth) { return true; }
+                    if def_expr_uses_state_var(var r, spec, nd.b, locals, var visited, depth) { return true; }
+                }
                 var sub_locals = clone_string_array(var r, locals);
                 let qnm = string::from_bytes(var r, nd.name.as_bytes());
                 sub_locals.push(var r, move qnm);
                 return def_expr_uses_state_var(var r, spec, nd.c, sub_locals, var visited, depth);
             },
             Exists => {
+                if nd.int_val != 0 {
+                    if def_expr_uses_state_var(var r, spec, nd.a, locals, var visited, depth) { return true; }
+                    if def_expr_uses_state_var(var r, spec, nd.b, locals, var visited, depth) { return true; }
+                }
+                var sub_locals = clone_string_array(var r, locals);
+                let qnm = string::from_bytes(var r, nd.name.as_bytes());
+                sub_locals.push(var r, move qnm);
+                return def_expr_uses_state_var(var r, spec, nd.c, sub_locals, var visited, depth);
+            },
+            Count => {
+                if nd.int_val != 0 {
+                    if def_expr_uses_state_var(var r, spec, nd.a, locals, var visited, depth) { return true; }
+                    if def_expr_uses_state_var(var r, spec, nd.b, locals, var visited, depth) { return true; }
+                }
                 var sub_locals = clone_string_array(var r, locals);
                 let qnm = string::from_bytes(var r, nd.name.as_bytes());
                 sub_locals.push(var r, move qnm);
@@ -2099,6 +2163,14 @@ fn lower_expr_rec(
             }
             return push_sym_node(var r, var exprs, ast::ExprKind::SetSize, 0, ns_e, -1, -1, "", "");
         },
+        SetSubset => {
+            let na_e = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, a, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+            let nb_e = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, b, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+            if expand_mccarthy {
+                return reduce_set_subset(var r, var exprs, lists, na_e, nb_e);
+            }
+            return push_sym_node(var r, var exprs, ast::ExprKind::SetSubset, 0, na_e, nb_e, -1, "", "");
+        },
         LetExpr => {
             let lv = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, a, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
             var sub = clone_bindings(var r, binds);
@@ -2165,9 +2237,23 @@ fn lower_expr_rec(
             return push_sym_node(var r, var exprs, ast::ExprKind::Mod, 0, na, nb, -1, "", "");
         },
         Forall => {
+            var lo = a;
+            var hi = b;
+            if iv != 0 {
+                let llo = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, a, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+                let lhi = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, b, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+                var ok_lo = true;
+                var ok_hi = true;
+                lo = eval_int_lit(exprs, llo, var ok_lo);
+                hi = eval_int_lit(exprs, lhi, var ok_hi);
+                if !ok_lo or !ok_hi {
+                    lctx.unlowerable = true;
+                    return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, 1, -1, -1, -1, "", "");
+                }
+            }
             var acc: i64 = -1;
-            var qv = a;
-            while qv <= b {
+            var qv = lo;
+            while qv <= hi {
                 var sub = clone_bindings(var r, binds);
                 let qlit = push_sym_node(var r, var exprs, ast::ExprKind::IntLit, qv, -1, -1, -1, "", "");
                 let nb_item = NameBinding { name: string::from_bytes(var r, nm.as_bytes()), expr_id: qlit };
@@ -2186,9 +2272,23 @@ fn lower_expr_rec(
             return acc;
         },
         Exists => {
+            var lo = a;
+            var hi = b;
+            if iv != 0 {
+                let llo = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, a, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+                let lhi = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, b, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+                var ok_lo = true;
+                var ok_hi = true;
+                lo = eval_int_lit(exprs, llo, var ok_lo);
+                hi = eval_int_lit(exprs, lhi, var ok_hi);
+                if !ok_lo or !ok_hi {
+                    lctx.unlowerable = true;
+                    return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, 0, -1, -1, -1, "", "");
+                }
+            }
             var acc: i64 = -1;
-            var qv = a;
-            while qv <= b {
+            var qv = lo;
+            while qv <= hi {
                 var sub = clone_bindings(var r, binds);
                 let qlit = push_sym_node(var r, var exprs, ast::ExprKind::IntLit, qv, -1, -1, -1, "", "");
                 let nb_item = NameBinding { name: string::from_bytes(var r, nm.as_bytes()), expr_id: qlit };
@@ -2203,6 +2303,44 @@ fn lower_expr_rec(
             }
             if acc < 0 {
                 return push_sym_node(var r, var exprs, ast::ExprKind::BoolLit, 0, -1, -1, -1, "", "");
+            }
+            return acc;
+        },
+        Count => {
+            var lo = a;
+            var hi = b;
+            if iv != 0 {
+                let llo = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, a, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+                let lhi = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, b, binds, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+                var ok_lo = true;
+                var ok_hi = true;
+                lo = eval_int_lit(exprs, llo, var ok_lo);
+                hi = eval_int_lit(exprs, lhi, var ok_hi);
+                if !ok_lo or !ok_hi {
+                    lctx.unlowerable = true;
+                    return push_sym_node(var r, var exprs, ast::ExprKind::IntLit, 0, -1, -1, -1, "", "");
+                }
+            }
+            var acc: i64 = -1;
+            var qv = lo;
+            while qv <= hi {
+                var sub = clone_bindings(var r, binds);
+                let qlit = push_sym_node(var r, var exprs, ast::ExprKind::IntLit, qv, -1, -1, -1, "", "");
+                let nb_item = NameBinding { name: string::from_bytes(var r, nm.as_bytes()), expr_id: qlit };
+                sub.push(var r, move nb_item);
+                let cond = lower_expr_rec(var r, spec, env, var exprs, var lists, var lctx, c, sub, next_slots, subst_unprimed, expand_mccarthy, call_depth);
+                let one_e = push_sym_node(var r, var exprs, ast::ExprKind::IntLit, 1, -1, -1, -1, "", "");
+                let zero_e = push_sym_node(var r, var exprs, ast::ExprKind::IntLit, 0, -1, -1, -1, "", "");
+                let term = push_sym_node(var r, var exprs, ast::ExprKind::Ite, 0, cond, one_e, zero_e, "", "");
+                if acc < 0 {
+                    acc = term;
+                } else {
+                    acc = push_sym_node(var r, var exprs, ast::ExprKind::Add, 0, acc, term, -1, "", "");
+                }
+                qv = qv + 1;
+            }
+            if acc < 0 {
+                return push_sym_node(var r, var exprs, ast::ExprKind::IntLit, 0, -1, -1, -1, "", "");
             }
             return acc;
         },
@@ -2911,6 +3049,23 @@ fn purify_expr(
             let nonneg = push_sym_node(var r, var exprs, ast::ExprKind::Ge, 0, sym_v, zero_e, -1, "", "");
             ctx.axioms.push(var r, nonneg);
             return sym_v;
+        },
+        SetSubset => {
+            let pa = purify_expr(var r, spec, var env, var exprs, var lists, var ctx, a);
+            let pb = purify_expr(var r, spec, var env, var exprs, var lists, var ctx, b);
+            let reduced = reduce_set_subset(var r, var exprs, lists, pa, pb);
+            var changed = false;
+            if exprs.at(reduced) |rn| {
+                if rn.kind != ast::ExprKind::SetSubset {
+                    changed = true;
+                }
+            }
+            if changed {
+                return purify_expr(var r, spec, var env, var exprs, var lists, var ctx, reduced);
+            }
+            ctx.uf_approx = true;
+            let psub = push_sym_node(var r, var exprs, ast::ExprKind::SetSubset, 0, pa, pb, -1, "", "");
+            return intern_uf_full(var r, var env, var exprs, lists, var ctx, true, psub);
         },
         Call => {
             ctx.uf_approx = true;
@@ -5311,12 +5466,30 @@ fn collect_expr_vars_rec(
                 }
             },
             Forall => {
+                if nd.int_val != 0 {
+                    collect_expr_vars_rec(var r, spec, nd.a, locals, var deps, var visited_defs, depth);
+                    collect_expr_vars_rec(var r, spec, nd.b, locals, var deps, var visited_defs, depth);
+                }
                 var sub = clone_string_array(var r, locals);
                 let qn = string::from_bytes(var r, nd.name.as_bytes());
                 sub.push(var r, move qn);
                 collect_expr_vars_rec(var r, spec, nd.c, sub, var deps, var visited_defs, depth);
             },
             Exists => {
+                if nd.int_val != 0 {
+                    collect_expr_vars_rec(var r, spec, nd.a, locals, var deps, var visited_defs, depth);
+                    collect_expr_vars_rec(var r, spec, nd.b, locals, var deps, var visited_defs, depth);
+                }
+                var sub = clone_string_array(var r, locals);
+                let qn = string::from_bytes(var r, nd.name.as_bytes());
+                sub.push(var r, move qn);
+                collect_expr_vars_rec(var r, spec, nd.c, sub, var deps, var visited_defs, depth);
+            },
+            Count => {
+                if nd.int_val != 0 {
+                    collect_expr_vars_rec(var r, spec, nd.a, locals, var deps, var visited_defs, depth);
+                    collect_expr_vars_rec(var r, spec, nd.b, locals, var deps, var visited_defs, depth);
+                }
                 var sub = clone_string_array(var r, locals);
                 let qn = string::from_bytes(var r, nd.name.as_bytes());
                 sub.push(var r, move qn);
@@ -5382,11 +5555,15 @@ fn expr_ast_weight(spec: ast::Spec, eid: i64, depth: i64) -> i64 {
             SetEmpty => return 1,
             Sum => return 4,
             Forall => {
-                let span = if nd.b >= nd.a { (nd.b - nd.a + 1) } else { 1 };
+                let span = if nd.int_val == 0 and nd.b >= nd.a { (nd.b - nd.a + 1) } else { 4 };
                 return 1 + span * expr_ast_weight(spec, nd.c, depth + 1);
             },
             Exists => {
-                let span = if nd.b >= nd.a { (nd.b - nd.a + 1) } else { 1 };
+                let span = if nd.int_val == 0 and nd.b >= nd.a { (nd.b - nd.a + 1) } else { 4 };
+                return 1 + span * expr_ast_weight(spec, nd.c, depth + 1);
+            },
+            Count => {
+                let span = if nd.int_val == 0 and nd.b >= nd.a { (nd.b - nd.a + 1) } else { 4 };
                 return 1 + span * expr_ast_weight(spec, nd.c, depth + 1);
             },
             Call => {
@@ -6627,6 +6804,7 @@ fn spec_uses_arrays(spec: ast::Spec) -> bool {
             or nd.kind == ast::ExprKind::SetAdd
             or nd.kind == ast::ExprKind::SetRemove
             or nd.kind == ast::ExprKind::SetSize
+            or nd.kind == ast::ExprKind::SetSubset
         {
             return true;
         }
@@ -6774,6 +6952,22 @@ fn append_smt_expr(
                     ok = false;
                     if err_msg.len() == 0 {
                         err_msg.append_bytes(var r, "unsupported set_size in QF_ALIA SMT-LIB2 export");
+                    }
+                }
+            },
+            SetSubset => {
+                var a_empty = false;
+                if exprs.at(nd.a) |sn| {
+                    if sn.kind == ast::ExprKind::SetEmpty {
+                        a_empty = true;
+                    }
+                }
+                if a_empty {
+                    out.append_bytes(var r, "true");
+                } else {
+                    ok = false;
+                    if err_msg.len() == 0 {
+                        err_msg.append_bytes(var r, "unsupported set_subset in QF_ALIA SMT-LIB2 export");
                     }
                 }
             },
