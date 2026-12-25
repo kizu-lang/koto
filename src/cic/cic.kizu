@@ -49,6 +49,7 @@ struct Term {
     c: i64,
     name_id: i64,
     binfo: i64,
+    loose_bvar_bound: i64,
 }
 
 enum DeclKind {
@@ -140,6 +141,7 @@ struct Env {
     struct_param_bis: array::Array<i64>,
     instances: array::Array<InstanceInfo>,
     num_certs: array::Array<string::String>,
+    eval_nf_cache: array::Array<i64>,
     next_fvar: i64,
     next_auto_name: i64,
     default_fuel: i64,
@@ -167,6 +169,7 @@ fn new_env(var r: mem::Region) -> Env {
         struct_param_bis: array::new<i64>(var r),
         instances: array::new<InstanceInfo>(var r),
         num_certs: array::new<string::String>(var r),
+        eval_nf_cache: array::new<i64>(var r),
         next_fvar: 1,
         next_auto_name: 1,
         default_fuel: default_cic_fuel,
@@ -282,10 +285,13 @@ fn mk_sort(var r: mem::Region, var env: Env, level: i64) -> i64 {
         c: -1,
         name_id: 0,
         binfo: bi_explicit,
+        loose_bvar_bound: 0,
     });
 }
 
 fn mk_bvar(var r: mem::Region, var env: Env, idx: i64) -> i64 {
+    var lb: i64 = 0;
+    if idx >= 0 { lb = idx + 1; }
     return push_term(var r, var env, Term {
         kind: TermKind::BVar,
         val: idx,
@@ -294,6 +300,7 @@ fn mk_bvar(var r: mem::Region, var env: Env, idx: i64) -> i64 {
         c: -1,
         name_id: 0,
         binfo: bi_explicit,
+        loose_bvar_bound: lb,
     });
 }
 
@@ -306,6 +313,7 @@ fn mk_fvar(var r: mem::Region, var env: Env, fvar_id: i64, name_id: i64) -> i64 
         c: -1,
         name_id: name_id,
         binfo: bi_explicit,
+        loose_bvar_bound: 0,
     });
 }
 
@@ -318,10 +326,14 @@ fn mk_const(var r: mem::Region, var env: Env, name_id: i64, level: i64) -> i64 {
         c: -1,
         name_id: name_id,
         binfo: bi_explicit,
+        loose_bvar_bound: 0,
     });
 }
 
 fn mk_app(var r: mem::Region, var env: Env, fn_id: i64, arg_id: i64) -> i64 {
+    var lb = get_term(env, fn_id).loose_bvar_bound;
+    let ab = get_term(env, arg_id).loose_bvar_bound;
+    if ab > lb { lb = ab; }
     return push_term(var r, var env, Term {
         kind: TermKind::App,
         val: 0,
@@ -330,10 +342,15 @@ fn mk_app(var r: mem::Region, var env: Env, fn_id: i64, arg_id: i64) -> i64 {
         c: -1,
         name_id: 0,
         binfo: bi_explicit,
+        loose_bvar_bound: lb,
     });
 }
 
 fn mk_lam_bi(var r: mem::Region, var env: Env, name_id: i64, ty_id: i64, body_id: i64, binfo: i64) -> i64 {
+    var lb = get_term(env, ty_id).loose_bvar_bound;
+    var bb = get_term(env, body_id).loose_bvar_bound;
+    if bb > 0 { bb = bb - 1; }
+    if bb > lb { lb = bb; }
     return push_term(var r, var env, Term {
         kind: TermKind::Lam,
         val: 0,
@@ -342,6 +359,7 @@ fn mk_lam_bi(var r: mem::Region, var env: Env, name_id: i64, ty_id: i64, body_id
         c: -1,
         name_id: name_id,
         binfo: binfo,
+        loose_bvar_bound: lb,
     });
 }
 
@@ -350,6 +368,10 @@ fn mk_lam(var r: mem::Region, var env: Env, name_id: i64, ty_id: i64, body_id: i
 }
 
 fn mk_pi_bi(var r: mem::Region, var env: Env, name_id: i64, dom_id: i64, cod_id: i64, binfo: i64) -> i64 {
+    var lb = get_term(env, dom_id).loose_bvar_bound;
+    var cb = get_term(env, cod_id).loose_bvar_bound;
+    if cb > 0 { cb = cb - 1; }
+    if cb > lb { lb = cb; }
     return push_term(var r, var env, Term {
         kind: TermKind::Pi,
         val: 0,
@@ -358,6 +380,7 @@ fn mk_pi_bi(var r: mem::Region, var env: Env, name_id: i64, dom_id: i64, cod_id:
         c: -1,
         name_id: name_id,
         binfo: binfo,
+        loose_bvar_bound: lb,
     });
 }
 
@@ -366,6 +389,12 @@ fn mk_pi(var r: mem::Region, var env: Env, name_id: i64, dom_id: i64, cod_id: i6
 }
 
 fn mk_let(var r: mem::Region, var env: Env, name_id: i64, ty_id: i64, val_id: i64, body_id: i64) -> i64 {
+    var lb = get_term(env, ty_id).loose_bvar_bound;
+    let vb = get_term(env, val_id).loose_bvar_bound;
+    if vb > lb { lb = vb; }
+    var bb = get_term(env, body_id).loose_bvar_bound;
+    if bb > 0 { bb = bb - 1; }
+    if bb > lb { lb = bb; }
     return push_term(var r, var env, Term {
         kind: TermKind::Let,
         val: 0,
@@ -374,6 +403,7 @@ fn mk_let(var r: mem::Region, var env: Env, name_id: i64, ty_id: i64, val_id: i6
         c: body_id,
         name_id: name_id,
         binfo: bi_explicit,
+        loose_bvar_bound: lb,
     });
 }
 
@@ -387,7 +417,7 @@ fn get_term(env: Env, id: i64) -> Term {
     if env.terms.get(id) |t| {
         return t;
     }
-    return Term { kind: TermKind::Sort, val: -1, a: -1, b: -1, c: -1, name_id: 0, binfo: bi_explicit };
+    return Term { kind: TermKind::Sort, val: -1, a: -1, b: -1, c: -1, name_id: 0, binfo: bi_explicit, loose_bvar_bound: 0 };
 }
 
 fn find_decl_idx(env: Env, name_id: i64) -> i64 {
@@ -450,6 +480,9 @@ fn lift_term(var r: mem::Region, var env: Env, id: i64, cutoff: i64, delta: i64)
         return id;
     }
     let t = get_term(env, id);
+    if t.loose_bvar_bound <= cutoff {
+        return id;
+    }
     if t.kind == TermKind::BVar {
         if t.val >= cutoff {
             return mk_bvar(var r, var env, t.val + delta);
@@ -494,6 +527,9 @@ fn lift_term(var r: mem::Region, var env: Env, id: i64, cutoff: i64, delta: i64)
 
 fn subst_bvar(var r: mem::Region, var env: Env, id: i64, depth: i64, rep: i64) -> i64 {
     let t = get_term(env, id);
+    if t.loose_bvar_bound <= depth {
+        return id;
+    }
     if t.kind == TermKind::BVar {
         if t.val == depth {
             return lift_term(var r, var env, rep, 0, depth);
@@ -711,23 +747,57 @@ fn term_eq(env: Env, id1: i64, id2: i64) -> bool {
 }
 
 fn collect_spine(var r: mem::Region, env: Env, id: i64, var args_out: array::Array<i64>) -> i64 {
-    var rev = array::new<i64>(var r);
+    let base = args_out.len();
     var cur = id;
     while true {
         let t = get_term(env, cur);
         if t.kind == TermKind::App {
-            rev.push(var r, t.b);
+            args_out.push(var r, t.b);
             cur = t.a;
         } else {
             break;
         }
     }
-    var i: i64 = rev.len() - 1;
-    while i >= 0 {
-        if rev.get(i) |arg| {
-            args_out.push(var r, arg);
+    var lo = base;
+    var hi = args_out.len() - 1;
+    while lo < hi {
+        let a = args_out.get(lo) orelse 0;
+        let b = args_out.get(hi) orelse 0;
+        let _ = args_out.replace(lo, b);
+        let _ = args_out.replace(hi, a);
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    return cur;
+}
+
+fn spine_head(env: Env, id: i64) -> i64 {
+    var cur = id;
+    while true {
+        let t = get_term(env, cur);
+        if t.kind == TermKind::App {
+            cur = t.a;
+        } else {
+            return cur;
         }
-        i = i - 1;
+    }
+    return cur;
+}
+
+fn beta_apply(var r: mem::Region, var env: Env, fn_id: i64, arg_id: i64) -> i64 {
+    let ft = get_term(env, fn_id);
+    if ft.kind == TermKind::Lam {
+        return subst_bvar(var r, var env, ft.b, 0, arg_id);
+    }
+    return mk_app(var r, var env, fn_id, arg_id);
+}
+
+fn mk_apps_beta(var r: mem::Region, var env: Env, head: i64, args: array::Array<i64>, start: i64) -> i64 {
+    var cur = head;
+    var i = start;
+    while args.get(i) |arg| {
+        cur = beta_apply(var r, var env, cur, arg);
+        i = i + 1;
     }
     return cur;
 }
@@ -1546,29 +1616,30 @@ fn whnf(
         return -1;
     }
     var cur = term_id;
+    var args = array::new<i64>(var r);
     while true {
         env.fuel = env.fuel - 1;
         if env.fuel <= 0 {
             set_exhausted_err(var r, var env, "reduction fuel exhausted");
             return -1;
         }
-        var args = array::new<i64>(var r);
+        while args.len() > 0 {
+            let _ = args.pop();
+        }
         let head_id = collect_spine(var r, env, cur, var args);
         let head = get_term(env, head_id);
 
         if head.kind == TermKind::Let {
             let reduced = subst_bvar(var r, var env, head.c, 0, head.b);
-            cur = mk_apps(var r, var env, reduced, args, 0);
+            cur = mk_apps_beta(var r, var env, reduced, args, 0);
         } else if head.kind == TermKind::Lam and args.len() > 0 {
-            let first_arg = args.get(0) orelse return -1;
-            let reduced = subst_bvar(var r, var env, head.b, 0, first_arg);
-            cur = mk_apps(var r, var env, reduced, args, 1);
+            cur = mk_apps_beta(var r, var env, head_id, args, 0);
         } else if head.kind == TermKind::FVar {
             let lidx = find_local_by_fvar(ctx, head.val);
             if lidx >= 0 {
                 let ld = ctx.get(lidx) orelse return cur;
                 if ld.has_val {
-                    cur = mk_apps(var r, var env, ld.val_id, args, 0);
+                    cur = mk_apps_beta(var r, var env, ld.val_id, args, 0);
                 } else {
                     return cur;
                 }
@@ -1582,7 +1653,7 @@ fn whnf(
             }
             let d = env.decls.get(didx) orelse return cur;
             if d.kind == DeclKind::Def and allow_delta {
-                cur = mk_apps(var r, var env, d.val_id, args, 0);
+                cur = mk_apps_beta(var r, var env, d.val_id, args, 0);
             } else if d.kind == DeclKind::Recursor {
                 let reduced = iota_reduce(var r, var env, var ctx, head_id, d.ind_idx, args, allow_delta, depth);
                 if env.err.len() > 0 or is_kernel_exhausted(env) {
@@ -11490,6 +11561,13 @@ fn unfold_head_one_step(
     return -1;
 }
 
+fn is_dec_recursor(var r: mem::Region, env: Env, term_id: i64) -> bool {
+    var args = array::new<i64>(var r);
+    let hid = collect_spine(var r, env, term_id, var args);
+    let ht = get_term(env, hid);
+    return ht.kind == TermKind::Const and name_equals(env, ht.name_id, "Dec.rec");
+}
+
 fn unfold_const_in_term_mode(
     var r: mem::Region,
     var env: Env,
@@ -11536,7 +11614,7 @@ fn unfold_const_in_term_mode(
                     cand = red;
                 }
                 var guard: i64 = 0;
-                while guard < 4 and is_stuck_recursor(var r, env, cand) {
+                while guard < 4 and is_stuck_recursor(var r, env, cand) and !is_dec_recursor(var r, env, cand) {
                     let step_m = reduce_rec_major_once(var r, var env, var ctx, cand, 0);
                     if step_m < 0 or term_eq(env, step_m, cand) {
                         break;
@@ -12690,19 +12768,21 @@ fn run_cases_expr(
     );
 }
 
-fn has_bvar(env: Env, term_id: i64, depth: i64) -> bool {
+fn has_loose_bvar(env: Env, term_id: i64, bdepth: i64, depth: i64) -> bool {
     if depth > 64 or term_id < 0 { return true; }
     let t = get_term(env, term_id);
-    if t.kind == TermKind::BVar { return true; }
+    if t.kind == TermKind::BVar { return t.val >= bdepth; }
     if t.kind == TermKind::Sort or t.kind == TermKind::FVar or t.kind == TermKind::Const { return false; }
     if t.kind == TermKind::App {
-        return has_bvar(env, t.a, depth + 1) or has_bvar(env, t.b, depth + 1);
+        return has_loose_bvar(env, t.a, bdepth, depth + 1) or has_loose_bvar(env, t.b, bdepth, depth + 1);
     }
     if t.kind == TermKind::Lam or t.kind == TermKind::Pi {
-        return has_bvar(env, t.a, depth + 1) or has_bvar(env, t.b, depth + 1);
+        return has_loose_bvar(env, t.a, bdepth, depth + 1) or has_loose_bvar(env, t.b, bdepth + 1, depth + 1);
     }
     if t.kind == TermKind::Let {
-        return has_bvar(env, t.a, depth + 1) or has_bvar(env, t.b, depth + 1) or has_bvar(env, t.c, depth + 1);
+        return has_loose_bvar(env, t.a, bdepth, depth + 1)
+            or has_loose_bvar(env, t.b, bdepth, depth + 1)
+            or has_loose_bvar(env, t.c, bdepth + 1, depth + 1);
     }
     return false;
 }
@@ -12717,8 +12797,16 @@ fn find_split_scrutinee(
     if depth > 64 or term_id < 0 or is_kernel_exhausted(env) {
         return -1;
     }
+    var cur_id = term_id;
+    let t0 = get_term(env, cur_id);
+    if t0.kind == TermKind::App or t0.kind == TermKind::Let {
+        let bw = whnf(var r, var env, var ctx, cur_id, false, 0);
+        if bw >= 0 and !term_eq(env, bw, cur_id) {
+            cur_id = bw;
+        }
+    }
     var args = array::new<i64>(var r);
-    let hid = collect_spine(var r, env, term_id, var args);
+    let hid = collect_spine(var r, env, cur_id, var args);
     let ht = get_term(env, hid);
     if ht.kind == TermKind::Const {
         let didx = find_decl_idx(env, ht.name_id);
@@ -12729,7 +12817,7 @@ fn find_split_scrutinee(
                 let major_pos = ind.num_params + 1 + ind.ctor_len + ind.num_indices;
                 if ind.num_indices == 0 and args.len() > major_pos {
                     let maj = args.get(major_pos) orelse -1;
-                    if maj >= 0 and !has_bvar(env, maj, 0) {
+                    if maj >= 0 and !has_loose_bvar(env, maj, 0, 0) {
                         let sub = find_split_scrutinee(var r, var env, var ctx, maj, depth + 1);
                         if sub >= 0 { return sub; }
                         let mw = whnf(var r, var env, var ctx, maj, true, 0);
@@ -12759,7 +12847,7 @@ fn find_split_scrutinee(
             }
         }
     }
-    let t = get_term(env, term_id);
+    let t = get_term(env, cur_id);
     if t.kind == TermKind::App {
         let fa = find_split_scrutinee(var r, var env, var ctx, t.a, depth + 1);
         if fa >= 0 { return fa; }
@@ -16774,7 +16862,7 @@ pub struct CicEvalReport {
     pub error_msg: string::String,
 }
 
-fn is_prop_type_hint(var r: mem::Region, env: Env, ty_id: i64) -> bool {
+fn is_prop_type_hint(env: Env, ty_id: i64) -> bool {
     var cur = ty_id;
     var g: i64 = 0;
     while g < 32 and cur >= 0 {
@@ -16788,8 +16876,7 @@ fn is_prop_type_hint(var r: mem::Region, env: Env, ty_id: i64) -> bool {
     if ct.kind == TermKind::Sort and ct.val == 0 {
         return true;
     }
-    var args = array::new<i64>(var r);
-    let hid = collect_spine(var r, env, cur, var args);
+    let hid = spine_head(env, cur);
     let ht = get_term(env, hid);
     if ht.kind == TermKind::Const {
         let didx = find_decl_idx(env, ht.name_id);
@@ -16820,7 +16907,7 @@ fn is_prop_type_hint(var r: mem::Region, env: Env, ty_id: i64) -> bool {
     return false;
 }
 
-fn is_ctor_field_prop(var r: mem::Region, env: Env, ctor_ty: i64, num_params: i64, field_idx: i64) -> bool {
+fn is_ctor_field_prop(env: Env, ctor_ty: i64, num_params: i64, field_idx: i64) -> bool {
     var cur = ctor_ty;
     var i: i64 = 0;
     let total = num_params + field_idx;
@@ -16828,7 +16915,7 @@ fn is_ctor_field_prop(var r: mem::Region, env: Env, ctor_ty: i64, num_params: i6
         let t = get_term(env, cur);
         if t.kind != TermKind::Pi { return false; }
         if i == total {
-            return is_prop_type_hint(var r, env, t.a);
+            return is_prop_type_hint(env, t.a);
         }
         cur = t.b;
         i = i + 1;
@@ -16839,6 +16926,7 @@ fn is_ctor_field_prop(var r: mem::Region, env: Env, ctor_ty: i64, num_params: i6
 fn eval_iota_reduce(
     var r: mem::Region,
     var env: Env,
+    cur_term: i64,
     rec_const_id: i64,
     ind_idx: i64,
     args: array::Array<i64>,
@@ -16854,8 +16942,25 @@ fn eval_iota_reduce(
     if major_w < 0 or env.err.len() > 0 or is_kernel_exhausted(env) {
         return -1;
     }
+    let mwt = get_term(env, major_w);
+    var fast_kind: i64 = 0;
+    var m_head_id: i64 = -1;
+    var m_arg0: i64 = -1;
+    var m_argc: i64 = 0;
     var m_args = array::new<i64>(var r);
-    let m_head_id = collect_spine(var r, env, major_w, var m_args);
+    if mwt.kind == TermKind::Const {
+        fast_kind = 1;
+        m_head_id = major_w;
+        m_argc = 0;
+    } else if mwt.kind == TermKind::App and get_term(env, mwt.a).kind == TermKind::Const {
+        fast_kind = 2;
+        m_head_id = mwt.a;
+        m_arg0 = mwt.b;
+        m_argc = 1;
+    } else {
+        m_head_id = collect_spine(var r, env, major_w, var m_args);
+        m_argc = m_args.len();
+    }
     let m_head = get_term(env, m_head_id);
     if m_head.kind != TermKind::Const {
         return -2;
@@ -16869,7 +16974,7 @@ fn eval_iota_reduce(
         return -2;
     }
     let ctor = env.ctors.get(ind.ctor_start + m_decl.ctor_idx) orelse return -1;
-    if m_args.len() != ind.num_params + ctor.num_fields {
+    if m_argc != ind.num_params + ctor.num_fields {
         return -2;
     }
     var simple_rec = ind.num_indices == 0;
@@ -16892,27 +16997,35 @@ fn eval_iota_reduce(
 
     let minor_pos = ind.num_params + 1 + m_decl.ctor_idx;
     var res = args.get(minor_pos) orelse return -1;
-    var fj: i64 = 0;
-    while fj < ctor.num_fields {
-        let f_arg = m_args.get(ind.num_params + fj) orelse return -1;
-        res = mk_app(var r, var env, res, f_arg);
-        fj = fj + 1;
+    if fast_kind == 2 and ind.num_params == 0 and ctor.num_fields == 1 {
+        res = beta_apply(var r, var env, res, m_arg0);
+    } else if fast_kind == 0 {
+        var fj: i64 = 0;
+        while fj < ctor.num_fields {
+            let f_arg = m_args.get(ind.num_params + fj) orelse return -1;
+            res = beta_apply(var r, var env, res, f_arg);
+            fj = fj + 1;
+        }
     }
     if ctor.rec_len > 0 {
-        var rec_prefix = rec_const_id;
         let pre_len = ind.num_params + 1 + ind.ctor_len;
-        var pi: i64 = 0;
-        while pi < pre_len {
-            let pa = args.get(pi) orelse return -1;
-            rec_prefix = mk_app(var r, var env, rec_prefix, pa);
-            pi = pi + 1;
+        var rec_prefix = cur_term;
+        var peel = args.len() - pre_len;
+        while peel > 0 {
+            rec_prefix = get_term(env, rec_prefix).a;
+            peel = peel - 1;
         }
         var rfi: i64 = 0;
         while rfi < ctor.rec_len {
             if env.rec_fields.get(ctor.rec_start + rfi) |rf| {
-                let f_arg = m_args.get(ind.num_params + rf.field_idx) orelse return -1;
+                var f_arg: i64 = -1;
+                if fast_kind == 2 and ind.num_params == 0 and rf.field_idx == 0 {
+                    f_arg = m_arg0;
+                } else {
+                    f_arg = m_args.get(ind.num_params + rf.field_idx) orelse return -1;
+                }
                 let ih_app = mk_app(var r, var env, rec_prefix, f_arg);
-                res = mk_app(var r, var env, res, ih_app);
+                res = beta_apply(var r, var env, res, ih_app);
             }
             rfi = rfi + 1;
         }
@@ -16920,7 +17033,7 @@ fn eval_iota_reduce(
     var ex = major_pos + 1;
     while ex < args.len() {
         let ea = args.get(ex) orelse return -1;
-        res = mk_app(var r, var env, res, ea);
+        res = beta_apply(var r, var env, res, ea);
         ex = ex + 1;
     }
     return res;
@@ -16939,32 +17052,36 @@ fn eval_whnf(var r: mem::Region, var env: Env, term_id: i64, depth: i64) -> i64 
         return -1;
     }
     var cur = term_id;
+    var args = array::new<i64>(var r);
     while true {
         env.fuel = env.fuel - 1;
         if env.fuel <= 0 {
             set_exhausted_err(var r, var env, "eval fuel exhausted");
             return -1;
         }
-        var args = array::new<i64>(var r);
+        while args.len() > 0 {
+            let _ = args.pop();
+        }
         let head_id = collect_spine(var r, env, cur, var args);
         let head = get_term(env, head_id);
         if head.kind == TermKind::Let {
-            let val_nf = eval_data_nf(var r, var env, head.b, depth + 1);
-            if val_nf < 0 { return -1; }
+            var val_nf = head.b;
+            if !is_prop_type_hint(env, head.a) {
+                val_nf = eval_data_nf(var r, var env, head.b, depth + 1);
+                if val_nf < 0 { return -1; }
+            }
             let reduced = subst_bvar(var r, var env, head.c, 0, val_nf);
-            cur = mk_apps(var r, var env, reduced, args, 0);
+            cur = mk_apps_beta(var r, var env, reduced, args, 0);
         } else if head.kind == TermKind::Lam and args.len() > 0 {
-            let first_arg = args.get(0) orelse return -1;
-            let reduced = subst_bvar(var r, var env, head.b, 0, first_arg);
-            cur = mk_apps(var r, var env, reduced, args, 1);
+            cur = mk_apps_beta(var r, var env, head_id, args, 0);
         } else if head.kind == TermKind::Const {
             let didx = find_decl_idx(env, head.name_id);
             if didx < 0 { return cur; }
             let d = env.decls.get(didx) orelse return cur;
             if d.kind == DeclKind::Def and d.val_id >= 0 {
-                cur = mk_apps(var r, var env, d.val_id, args, 0);
+                cur = mk_apps_beta(var r, var env, d.val_id, args, 0);
             } else if d.kind == DeclKind::Recursor {
-                let reduced = eval_iota_reduce(var r, var env, head_id, d.ind_idx, args, depth);
+                let reduced = eval_iota_reduce(var r, var env, cur, head_id, d.ind_idx, args, depth);
                 if env.err.len() > 0 or is_kernel_exhausted(env) {
                     return -1;
                 }
@@ -16986,7 +17103,24 @@ fn eval_whnf(var r: mem::Region, var env: Env, term_id: i64, depth: i64) -> i64 
     return cur;
 }
 
+fn eval_nf_cache_set(var r: mem::Region, var env: Env, key: i64, val: i64) -> void {
+    if key < 0 or val < 0 { return; }
+    var target_len = key + 1;
+    if val + 1 > target_len { target_len = val + 1; }
+    while env.eval_nf_cache.len() < target_len {
+        env.eval_nf_cache.push(var r, -1);
+    }
+    let _ = env.eval_nf_cache.replace(key, val);
+    let _ = env.eval_nf_cache.replace(val, val);
+}
+
 fn eval_data_nf(var r: mem::Region, var env: Env, term_id: i64, depth: i64) -> i64 {
+    if term_id >= 0 and term_id < env.eval_nf_cache.len() {
+        let cached = env.eval_nf_cache.get(term_id) orelse -1;
+        if cached >= 0 {
+            return cached;
+        }
+    }
     if depth > 4096 or is_kernel_exhausted(env) {
         set_exhausted_err(var r, var env, "eval recursion depth or fuel exhausted");
         return -1;
@@ -16994,6 +17128,49 @@ fn eval_data_nf(var r: mem::Region, var env: Env, term_id: i64, depth: i64) -> i
     let w = eval_whnf(var r, var env, term_id, depth + 1);
     if w < 0 or env.err.len() > 0 or is_kernel_exhausted(env) {
         return -1;
+    }
+    if w < env.eval_nf_cache.len() {
+        let wc = env.eval_nf_cache.get(w) orelse -1;
+        if wc >= 0 {
+            eval_nf_cache_set(var r, var env, term_id, wc);
+            return wc;
+        }
+    }
+    let wt = get_term(env, w);
+    if wt.kind == TermKind::Const {
+        let didx0 = find_decl_idx(env, wt.name_id);
+        if didx0 >= 0 {
+            if env.decls.get(didx0) |d0| {
+                if d0.kind == DeclKind::Ctor {
+                    eval_nf_cache_set(var r, var env, term_id, w);
+                }
+            }
+        }
+        return w;
+    }
+    if wt.kind == TermKind::App and get_term(env, wt.a).kind == TermKind::Const {
+        let ht1 = get_term(env, wt.a);
+        let didx1 = find_decl_idx(env, ht1.name_id);
+        if didx1 < 0 { return w; }
+        let d1 = env.decls.get(didx1) orelse return w;
+        if d1.kind != DeclKind::Ctor { return w; }
+        let ind1 = env.inductives.get(d1.ind_idx) orelse return w;
+        if ind1.sort_level == 0 or ind1.num_params >= 1 {
+            eval_nf_cache_set(var r, var env, term_id, w);
+            return w;
+        }
+        let ctor1 = env.ctors.get(ind1.ctor_start + d1.ctor_idx) orelse return w;
+        var res1 = w;
+        if !is_ctor_field_prop(env, ctor1.ty_id, 0, 0) {
+            let nb = eval_data_nf(var r, var env, wt.b, depth + 1);
+            if nb < 0 { return -1; }
+            if nb != wt.b {
+                res1 = mk_app(var r, var env, wt.a, nb);
+            }
+        }
+        eval_nf_cache_set(var r, var env, term_id, res1);
+        eval_nf_cache_set(var r, var env, w, res1);
+        return res1;
     }
     var args = array::new<i64>(var r);
     let hid = collect_spine(var r, env, w, var args);
@@ -17011,9 +17188,11 @@ fn eval_data_nf(var r: mem::Region, var env: Env, term_id: i64, depth: i64) -> i
     }
     let ind = env.inductives.get(d.ind_idx) orelse return w;
     if ind.sort_level == 0 {
+        eval_nf_cache_set(var r, var env, term_id, w);
         return w;
     }
     if args.len() <= ind.num_params {
+        eval_nf_cache_set(var r, var env, term_id, w);
         return w;
     }
     let ctor = env.ctors.get(ind.ctor_start + d.ctor_idx) orelse return w;
@@ -17026,7 +17205,7 @@ fn eval_data_nf(var r: mem::Region, var env: Env, term_id: i64, depth: i64) -> i
             norm_args.push(var r, a);
         } else {
             let fi = i - ind.num_params;
-            if is_ctor_field_prop(var r, env, ctor.ty_id, ind.num_params, fi) {
+            if is_ctor_field_prop(env, ctor.ty_id, ind.num_params, fi) {
                 norm_args.push(var r, a);
             } else {
                 let na = eval_data_nf(var r, var env, a, depth + 1);
@@ -17037,10 +17216,13 @@ fn eval_data_nf(var r: mem::Region, var env: Env, term_id: i64, depth: i64) -> i
         }
         i = i + 1;
     }
-    if !changed {
-        return w;
+    var res = w;
+    if changed {
+        res = mk_apps(var r, var env, hid, norm_args, 0);
     }
-    return mk_apps(var r, var env, hid, norm_args, 0);
+    eval_nf_cache_set(var r, var env, term_id, res);
+    eval_nf_cache_set(var r, var env, w, res);
+    return res;
 }
 
 fn eval_decode_pos_bigint(var r: mem::Region, var env: Env, term_id: i64, depth: i64) -> ?bigint::BigInt {
@@ -17327,7 +17509,7 @@ fn append_cic_value_json(
         var fi: i64 = 0;
         var emitted: i64 = 0;
         while fi < sinfo.field_len {
-            if !is_ctor_field_prop(var r, env, ctor.ty_id, ind.num_params, fi) {
+            if !is_ctor_field_prop(env, ctor.ty_id, ind.num_params, fi) {
                 if emitted > 0 {
                     out.append_byte(var r, 44);
                 }
@@ -17361,7 +17543,7 @@ fn append_cic_value_json(
     var fi: i64 = 0;
     var emitted: i64 = 0;
     while fi < ctor.num_fields {
-        if !is_ctor_field_prop(var r, env, ctor.ty_id, ind.num_params, fi) {
+        if !is_ctor_field_prop(env, ctor.ty_id, ind.num_params, fi) {
             if emitted > 0 {
                 out.append_byte(var r, 44);
             }

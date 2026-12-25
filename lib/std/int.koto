@@ -200,17 +200,20 @@ def list_sum_z (xs : List Z) : Z :=
     }
 
 def pos_div_mod_step (d : Z) (bit : Z) (qr : Prod Z Z) : Prod Z Z :=
-    let r1 := z_add (z_double (snd qr)) bit;
-    if z_le_bool d r1 then
-        Prod { fst := z_succ_double (fst qr), snd := z_sub r1 d }
-    else
-        Prod { fst := z_double (fst qr), snd := r1 }
+    match qr {
+        | mk q r =>
+            let r1 := z_add (z_double r) bit;
+            if z_le_bool d r1 then
+                Prod { fst := z_succ_double q, snd := z_sub r1 d }
+            else
+                Prod { fst := z_double q, snd := r1 }
+    }
 
 def pos_div_mod (p : Pos) (d : Z) : Prod Z Z :=
     match p {
         | xH => pos_div_mod_step d (Z.Zpos Pos.xH) (Prod { fst := Z.Z0, snd := Z.Z0 }),
-        | xO p' => pos_div_mod_step d Z.Z0 (pos_div_mod p' d),
-        | xI p' => pos_div_mod_step d (Z.Zpos Pos.xH) (pos_div_mod p' d)
+        | xO p' => let qr := pos_div_mod p' d; pos_div_mod_step d Z.Z0 qr,
+        | xI p' => let qr := pos_div_mod p' d; pos_div_mod_step d (Z.Zpos Pos.xH) qr
     }
 
 def z_div_mod_nonneg (a d : Z) : Prod Z Z :=
