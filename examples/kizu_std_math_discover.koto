@@ -1,0 +1,97 @@
+discover KizuStdMathDiscover
+
+def kizu_exp_kernel_f64(r: Real) -> Real {
+    let rr = round_f64(r) in
+    let r2 = f64_mul(rr, rr) in
+    let r4 = f64_mul(r2, r2) in
+    let c3 = round_f64(1 / 6) in
+    let c2 = round_f64(1 / 2) in
+    let c5 = round_f64(1 / 120) in
+    let c4 = round_f64(1 / 24) in
+    let low = f64_add(f64_mul(r2, f64_add(f64_mul(rr, c3), c2)), rr) in
+    let tmp = f64_add(f64_mul(r4, f64_add(f64_mul(rr, c5), c4)), low) in
+    f64_add(1, tmp)
+}
+
+def kizu_exp2_kernel_f64(r: Real) -> Real {
+    let rr = round_f64(r) in
+    let r2 = f64_mul(rr, rr) in
+    let r4 = f64_mul(r2, r2) in
+    let c1 = round_f64(0.6931471805599453) in
+    let c2 = round_f64(0.24022650695910072) in
+    let c3 = round_f64(0.05550410866482158) in
+    let c4 = round_f64(0.009618129107628477) in
+    let c5 = round_f64(0.0013333558146428443) in
+    let low = f64_add(f64_mul(r2, f64_add(f64_mul(rr, c3), c2)), f64_mul(rr, c1)) in
+    let tmp = f64_add(f64_mul(r4, f64_add(f64_mul(rr, c5), c4)), low) in
+    f64_add(1, tmp)
+}
+
+def kizu_log_kernel_f64(r: Real) -> Real {
+    let rr = round_f64(r) in
+    let r2 = f64_mul(rr, rr) in
+    let c7 = round_f64(1 / 7) in
+    let c6 = round_f64(-1 / 6) in
+    let c5 = round_f64(1 / 5) in
+    let c4 = round_f64(-1 / 4) in
+    let c3 = round_f64(1 / 3) in
+    let high = f64_add(f64_mul(r2, c7), f64_add(f64_mul(rr, c6), c5)) in
+    let mid = f64_add(f64_mul(r2, high), f64_add(f64_mul(rr, c4), c3)) in
+    let r3 = f64_mul(rr, r2) in
+    f64_add(f64_add(f64_mul(r3, mid), f64_mul(r2, -1 / 2)), rr)
+}
+
+def kizu_cos_kernel_f64(r: Real) -> Real {
+    let rr = round_f64(r) in
+    let z = f64_mul(rr, rr) in
+    let z2 = f64_mul(z, z) in
+    let c8 = round_f64(1 / 40320) in
+    let c6 = round_f64(-1 / 720) in
+    let c4 = round_f64(1 / 24) in
+    let q = f64_mul(z, f64_add(f64_mul(z2, f64_add(f64_mul(z, c8), c6)), f64_add(f64_mul(z, c4), -1 / 2))) in
+    f64_add(1, q)
+}
+
+def kizu_exp_f32_wrapper(r: Real) -> Real {
+    round_f32(kizu_exp_kernel_f64(round_f32(r)))
+}
+
+def kizu_cos_f32_wrapper(r: Real) -> Real {
+    round_f32(kizu_cos_kernel_f64(round_f32(r)))
+}
+
+bounds exp_kernel_f64_err(r in [-270761 / 100000000, 270763 / 100000000])
+    objective kizu_exp_kernel_f64(r) - exp(r)
+    tol 5e-8
+    precision 48
+    max_boxes 16
+
+bounds exp2_kernel_f64_err(r in [-390625 / 100000000, 390627 / 100000000])
+    objective kizu_exp2_kernel_f64(r) - exp(r * ln(2))
+    tol 5e-8
+    precision 48
+    max_boxes 16
+
+bounds log_kernel_f64_err(r in [-7600 / 1000000, 7601 / 1000000])
+    objective kizu_log_kernel_f64(r) - ln(1 + r)
+    tol 2e-6
+    precision 48
+    max_boxes 16
+
+bounds cos_kernel_f64_err(r in [-245437 / 10000000, 245439 / 10000000])
+    objective kizu_cos_kernel_f64(r) - cos(r)
+    tol 4e-7
+    precision 48
+    max_boxes 16
+
+maximize exp_f32_wrapper_err(r in [-270761 / 100000000, 270763 / 100000000])
+    objective kizu_exp_f32_wrapper(r) - exp(r)
+    tol 3e-7
+    precision 48
+    max_boxes 16
+
+maximize cos_f32_wrapper_err(r in [-245437 / 10000000, 245439 / 10000000])
+    objective kizu_cos_f32_wrapper(r) - cos(r)
+    tol 7e-7
+    precision 48
+    max_boxes 16

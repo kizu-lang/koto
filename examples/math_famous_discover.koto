@@ -1,0 +1,51 @@
+discover MathFamousDiscover
+
+def six_hump_camel(x: Real, y: Real) -> Real {
+    (4 - (21 / 10) * x^2 + x^4 / 3) * x^2 + x * y + (-4 + 4 * y^2) * y^2
+}
+
+def himmelblau(x: Real, y: Real) -> Real {
+    (x^2 + y - 11)^2 + (x + y^2 - 7)^2
+}
+
+def mccormick_2d(x: Real, y: Real) -> Real {
+    sin(x + y) + (x - y)^2 - (3 / 2) * x + (5 / 2) * y + 1
+}
+
+def shifted_rastrigin_1d(x: Real) -> Real {
+    (x - 1 / 3)^2 + 1 - cos(2 * pi * x)
+}
+
+def cusa_huygens_weight(x: Real) -> Real {
+    (x - sin(x)) / (x * (1 - cos(x)))
+}
+
+minimize six_hump_camel_global_min(x in [-3 / 16, 0], y in [5 / 8, 7 / 8])
+    objective six_hump_camel(x, y)
+    tol 1 / 20
+    precision 64
+    max_boxes 24
+
+minimize himmelblau_four_wells_min(x in [2, 4], y in [0, 4])
+    objective himmelblau(x, y)
+    tol 1 / 10000
+    precision 64
+    max_boxes 64
+
+minimize mccormick_transcendental_min(x in [-5 / 8, -7 / 16], y in [-13 / 8, -23 / 16])
+    objective mccormick_2d(x, y)
+    tol 1 / 30
+    precision 64
+    max_boxes 16
+
+minimize rastrigin_multimodal_min(x in [-2, 2])
+    objective shifted_rastrigin_1d(x)
+    tol 1 / 1000
+    precision 64
+    max_boxes 64
+
+bounds cusa_huygens_sharp_constants(x in [1, 157 / 100])
+    objective cusa_huygens_weight(x)
+    tol 1 / 50
+    precision 64
+    max_boxes 16

@@ -1,0 +1,61 @@
+numeric MathFamousBounds
+
+theorem jordan_sin_bounds(x in [0, 157 / 100])
+    ensures (2 / pi) * x <= sin(x) and sin(x) <= x
+{
+    interval(max_boxes = 256, max_depth = 12)
+}
+
+theorem kober_cos_bound(x in [0, 157 / 100])
+    ensures 1 - (2 / pi) * x <= cos(x)
+{
+    interval(max_boxes = 256, max_depth = 12)
+}
+
+theorem cos_quadratic_lower(x in [-3, 3])
+    ensures 1 - x^2 / 2 <= cos(x)
+{
+    interval(max_boxes = 64, max_depth = 8)
+}
+
+theorem cusa_huygens_inequality(x in [1 / 100, 157 / 100])
+    ensures 3 * sin(x) < x * (2 + cos(x))
+{
+    interval(max_boxes = 512, max_depth = 14)
+}
+
+theorem huygens_shafer_cubic(x in [1 / 20, 157 / 100])
+    ensures sin(x)^3 > x^3 * cos(x)
+{
+    interval(max_boxes = 1024, max_depth = 16)
+}
+
+theorem wilker_inequality(x in [1 / 100, 3 / 2])
+    ensures sin(x)^2 * cos(x) + x * sin(x) > 2 * x^2 * cos(x)
+{
+    interval(max_boxes = 1024, max_depth = 16)
+}
+
+theorem shafer_fink_atan(x in [1 / 100, 4])
+    ensures 3 * x < (1 + 2 * sqrt(1 + x^2)) * atan(x)
+{
+    interval(max_boxes = 1024, max_depth = 16)
+}
+
+theorem pade_1_1_exp_upper(x in [1 / 100, 199 / 100])
+    ensures exp(x) * (2 - x) < 2 + x
+{
+    interval(max_boxes = 512, max_depth = 14)
+}
+
+theorem pade_2_2_exp_lower(x in [1 / 100, 2])
+    ensures exp(x) * (12 - 6 * x + x^2) > 12 + 6 * x + x^2
+{
+    interval(max_boxes = 1024, max_depth = 16)
+}
+
+theorem alg_mean_log_bounds(x in [1 / 100, 4])
+    ensures 2 * x / (2 + x) < ln(1 + x) and ln(1 + x) < x / sqrt(1 + x)
+{
+    interval(max_boxes = 512, max_depth = 14)
+}

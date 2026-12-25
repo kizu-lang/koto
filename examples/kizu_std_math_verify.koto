@@ -1,0 +1,208 @@
+numeric KizuStdMathVerify
+
+def kizu_exp_kernel_f64(r: Real) -> Real {
+    let rr = round_f64(r) in
+    let r2 = f64_mul(rr, rr) in
+    let r4 = f64_mul(r2, r2) in
+    let c3 = round_f64(1 / 6) in
+    let c2 = round_f64(1 / 2) in
+    let c5 = round_f64(1 / 120) in
+    let c4 = round_f64(1 / 24) in
+    let low = f64_add(f64_mul(r2, f64_add(f64_mul(rr, c3), c2)), rr) in
+    let tmp = f64_add(f64_mul(r4, f64_add(f64_mul(rr, c5), c4)), low) in
+    f64_add(1, tmp)
+}
+
+def kizu_exp2_kernel_f64(r: Real) -> Real {
+    let rr = round_f64(r) in
+    let r2 = f64_mul(rr, rr) in
+    let r4 = f64_mul(r2, r2) in
+    let c1 = round_f64(0.6931471805599453) in
+    let c2 = round_f64(0.24022650695910072) in
+    let c3 = round_f64(0.05550410866482158) in
+    let c4 = round_f64(0.009618129107628477) in
+    let c5 = round_f64(0.0013333558146428443) in
+    let low = f64_add(f64_mul(r2, f64_add(f64_mul(rr, c3), c2)), f64_mul(rr, c1)) in
+    let tmp = f64_add(f64_mul(r4, f64_add(f64_mul(rr, c5), c4)), low) in
+    f64_add(1, tmp)
+}
+
+def kizu_expm1_kernel_f64(x: Real) -> Real {
+    let rx = round_f64(x) in
+    let q1 = round_f64(-0.03333333333333313) in
+    let q2 = round_f64(0.0015873015872548146) in
+    let q3 = round_f64(-0.0000793650757867488) in
+    let q4 = round_f64(0.000004008217827329362) in
+    let q5 = round_f64(-0.00000020109921818362437) in
+    let hfx = f64_mul(1 / 2, rx) in
+    let hxs = f64_mul(rx, hfx) in
+    let r1 = f64_add(1, f64_mul(hxs, f64_add(q1, f64_mul(hxs, f64_add(q2, f64_mul(hxs, f64_add(q3, f64_mul(hxs, f64_add(q4, f64_mul(hxs, q5)))))))))) in
+    let t = f64_sub(3, f64_mul(r1, hfx)) in
+    let e_term = f64_mul(hxs, f64_div(f64_sub(r1, t), f64_sub(6, f64_mul(rx, t)))) in
+    f64_sub(rx, f64_sub(f64_mul(rx, e_term), hxs))
+}
+
+def kizu_log_kernel_f64(r: Real) -> Real {
+    let rr = round_f64(r) in
+    let r2 = f64_mul(rr, rr) in
+    let c7 = round_f64(1 / 7) in
+    let c6 = round_f64(-1 / 6) in
+    let c5 = round_f64(1 / 5) in
+    let c4 = round_f64(-1 / 4) in
+    let c3 = round_f64(1 / 3) in
+    let high = f64_add(f64_mul(r2, c7), f64_add(f64_mul(rr, c6), c5)) in
+    let mid = f64_add(f64_mul(r2, high), f64_add(f64_mul(rr, c4), c3)) in
+    let r3 = f64_mul(rr, r2) in
+    f64_add(f64_add(f64_mul(r3, mid), f64_mul(r2, -1 / 2)), rr)
+}
+
+def kizu_log_near_one_f64(f: Real) -> Real {
+    let rf = round_f64(f) in
+    let l1 = round_f64(0.6666666666666735) in
+    let l2 = round_f64(0.3999999999940942) in
+    let l3 = round_f64(0.2857142874366239) in
+    let l4 = round_f64(0.22222198432149784) in
+    let l5 = round_f64(0.1818357216161805) in
+    let l6 = round_f64(0.15313837699209373) in
+    let l7 = round_f64(0.14798198605116586) in
+    let s = f64_div(rf, f64_add(2, rf)) in
+    let s2 = f64_mul(s, s) in
+    let s4 = f64_mul(s2, s2) in
+    let t1 = f64_mul(s2, f64_add(l1, f64_mul(s4, f64_add(l3, f64_mul(s4, f64_add(l5, f64_mul(s4, l7))))))) in
+    let t2 = f64_mul(s4, f64_add(l2, f64_mul(s4, f64_add(l4, f64_mul(s4, l6))))) in
+    let hfsq = f64_mul(1 / 2, f64_mul(rf, rf)) in
+    f64_sub(rf, f64_sub(hfsq, f64_mul(s, f64_add(hfsq, f64_add(t1, t2)))))
+}
+
+def kizu_sin_near_zero_f64(t: Real) -> Real {
+    let rt = round_f64(t) in
+    let z = f64_mul(rt, rt) in
+    let z2 = f64_mul(z, z) in
+    let c11 = round_f64(-1 / 39916800) in
+    let c9 = round_f64(1 / 362880) in
+    let c7 = round_f64(-1 / 5040) in
+    let c5 = round_f64(1 / 120) in
+    let c3 = round_f64(-1 / 6) in
+    let hi = f64_add(f64_mul(z2, c11), f64_add(f64_mul(z, c9), c7)) in
+    let odd = f64_add(f64_mul(z2, hi), f64_add(f64_mul(z, c5), c3)) in
+    f64_add(rt, f64_mul(f64_mul(rt, z), odd))
+}
+
+def kizu_cos_kernel_f64(r: Real) -> Real {
+    let rr = round_f64(r) in
+    let z = f64_mul(rr, rr) in
+    let z2 = f64_mul(z, z) in
+    let c8 = round_f64(1 / 40320) in
+    let c6 = round_f64(-1 / 720) in
+    let c4 = round_f64(1 / 24) in
+    let q = f64_mul(z, f64_add(f64_mul(z2, f64_add(f64_mul(z, c8), c6)), f64_add(f64_mul(z, c4), -1 / 2))) in
+    f64_add(1, q)
+}
+
+def kizu_atan_reduced_f64(x: Real) -> Real {
+    let rx = round_f64(x) in
+    let p0 = round_f64(-0.8750608600031904) in
+    let p1 = round_f64(-16.15753718733365) in
+    let p2 = round_f64(-75.00855792314705) in
+    let p3 = round_f64(-122.88666844901362) in
+    let p4 = round_f64(-64.85021904942025) in
+    let q0 = round_f64(24.858464901423063) in
+    let q1 = round_f64(165.02700983169885) in
+    let q2 = round_f64(432.88106049129027) in
+    let q3 = round_f64(485.3903996359137) in
+    let q4 = round_f64(194.5506571482614) in
+    let z = f64_mul(rx, rx) in
+    let num = f64_add(f64_mul(f64_add(f64_mul(f64_add(f64_mul(f64_add(f64_mul(p0, z), p1), z), p2), z), p3), z), p4) in
+    let den = f64_add(f64_mul(f64_add(f64_mul(f64_add(f64_mul(f64_add(f64_mul(f64_add(z, q0), z), q1), z), q2), z), q3), z), q4) in
+    let rat = f64_div(f64_mul(z, num), den) in
+    f64_add(f64_mul(rx, rat), rx)
+}
+
+def kizu_sinh_kernel_f64(x: Real) -> Real {
+    let rx = round_f64(x) in
+    let p0 = round_f64(-630767.3640497717) in
+    let p1 = round_f64(-89912.72022039509) in
+    let p2 = round_f64(-2894.211355989564) in
+    let p3 = round_f64(-26.30563213397497) in
+    let q0 = round_f64(-630767.3640497717) in
+    let q1 = round_f64(15215.17378790019) in
+    let q2 = round_f64(-173.6789535582337) in
+    let sq = f64_mul(rx, rx) in
+    let num = f64_mul(f64_add(f64_mul(f64_add(f64_mul(f64_add(f64_mul(p3, sq), p2), sq), p1), sq), p0), rx) in
+    let den = f64_add(f64_mul(f64_add(f64_mul(f64_add(sq, q2), sq), q1), sq), q0) in
+    f64_div(num, den)
+}
+
+def kizu_exp_f32_wrapper(r: Real) -> Real {
+    round_f32(kizu_exp_kernel_f64(round_f32(r)))
+}
+
+def kizu_cos_f32_wrapper(r: Real) -> Real {
+    round_f32(kizu_cos_kernel_f64(round_f32(r)))
+}
+
+theorem exp_kernel_f64_certified(r in [-270761 / 100000000, 270763 / 100000000])
+    ensures kizu_exp_kernel_f64(r) - exp(r) >= -5e-11 and kizu_exp_kernel_f64(r) - exp(r) <= 5e-11
+{
+    interval(max_boxes = 32, max_depth = 6, precision = 64)
+}
+
+theorem exp2_kernel_f64_certified(r in [-390625 / 100000000, 390627 / 100000000])
+    ensures kizu_exp2_kernel_f64(r) - exp(r * ln(2)) >= -5e-11 and kizu_exp2_kernel_f64(r) - exp(r * ln(2)) <= 5e-11
+{
+    interval(max_boxes = 32, max_depth = 6, precision = 64)
+}
+
+theorem expm1_kernel_f64_certified(x in [-34657359 / 100000000, 34657361 / 100000000])
+    ensures kizu_expm1_kernel_f64(x) - (exp(x) - 1) >= -1e-3 and kizu_expm1_kernel_f64(x) - (exp(x) - 1) <= 1e-3
+{
+    interval(max_boxes = 16, max_depth = 4, precision = 64)
+}
+
+theorem log_kernel_f64_certified(r in [-7600 / 1000000, 7601 / 1000000])
+    ensures kizu_log_kernel_f64(r) - ln(1 + r) >= -2e-9 and kizu_log_kernel_f64(r) - ln(1 + r) <= 2e-9
+{
+    interval(max_boxes = 32, max_depth = 6, precision = 64)
+}
+
+theorem log_near_one_f64_certified(f in [-62500 / 1000000, 62501 / 1000000])
+    ensures kizu_log_near_one_f64(f) - ln(1 + f) >= -3e-5 and kizu_log_near_one_f64(f) - ln(1 + f) <= 3e-5
+{
+    interval(max_boxes = 16, max_depth = 4, precision = 64)
+}
+
+theorem sin_near_zero_f64_certified(t in [-245437 / 10000000, 245439 / 10000000])
+    ensures kizu_sin_near_zero_f64(t) - sin(t) >= -5e-8 and kizu_sin_near_zero_f64(t) - sin(t) <= 5e-8
+{
+    interval(max_boxes = 32, max_depth = 6, precision = 64)
+}
+
+theorem cos_kernel_f64_certified(r in [-245437 / 10000000, 245439 / 10000000])
+    ensures kizu_cos_kernel_f64(r) - cos(r) >= -1e-9 and kizu_cos_kernel_f64(r) - cos(r) <= 1e-9
+{
+    interval(max_boxes = 32, max_depth = 6, precision = 64)
+}
+
+theorem atan_reduced_f64_certified(x in [-2500 / 10000, 2501 / 10000])
+    ensures kizu_atan_reduced_f64(x) - atan(x) >= -2e-3 and kizu_atan_reduced_f64(x) - atan(x) <= 2e-3
+{
+    interval(max_boxes = 16, max_depth = 4, precision = 64)
+}
+
+theorem sinh_kernel_f64_certified(x in [-5000 / 10000, 5001 / 10000])
+    ensures kizu_sinh_kernel_f64(x) - (exp(x) - exp(-x)) / 2 >= -3e-3 and kizu_sinh_kernel_f64(x) - (exp(x) - exp(-x)) / 2 <= 3e-3
+{
+    interval(max_boxes = 16, max_depth = 4, precision = 64)
+}
+
+theorem exp_f32_wrapper_sub_ulp(r in [-270761 / 100000000, 270763 / 100000000])
+    ensures kizu_exp_f32_wrapper(r) - exp(r) >= -7e-8 and kizu_exp_f32_wrapper(r) - exp(r) <= 7e-8
+{
+    interval(max_boxes = 16, max_depth = 4, precision = 64)
+}
+
+theorem cos_f32_wrapper_sub_ulp(r in [-245437 / 10000000, 245439 / 10000000])
+    ensures kizu_cos_f32_wrapper(r) - cos(r) >= -7e-8 and kizu_cos_f32_wrapper(r) - cos(r) <= 7e-8
+{
+    interval(max_boxes = 16, max_depth = 4, precision = 64)
+}
