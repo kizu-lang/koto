@@ -1,15 +1,22 @@
 import std::array;
+import std::crypto;
 import std::fmt;
 import std::fs;
 import std::mem;
 import std::process;
 import std::string;
 
+pub struct LoadedDep {
+    pub path: string::String,
+    pub digest: [32]u8,
+}
+
 /// Result of loading a .koto file and expanding its include and import directives.
 pub struct LoadResult {
     pub ok: bool,
     pub content: string::String,
     pub error_msg: string::String,
+    pub deps: array::Array<LoadedDep>,
 }
 
 struct ImportDirective {
@@ -748,6 +755,7 @@ fn expand_rec(
     var out: string::String,
     var active: array::Array<string::String>,
     var loaded: array::Array<string::String>,
+    var deps: array::Array<LoadedDep>,
     var err_msg: string::String,
 ) -> bool {
     let norm = normalize_path(var r, file_path);
@@ -784,6 +792,16 @@ fn expand_rec(
 
     if fs::read_file(io, var r, key_b, mem::Limit::Bytes(4 * 1024 * 1024)) |raw| {
         let bytes = raw.as_bytes();
+        var file_digest = [32]u8{};
+        {
+            let file_digest_mut = file_digest.as_mut_bytes();
+            crypto::blake3(bytes, var file_digest_mut);
+        }
+        let dep_entry = LoadedDep {
+            path: string::from_bytes(var r, key_b),
+            digest: file_digest,
+        };
+        deps.push(var r, move dep_entry);
         let base_dir = dirname_bytes(key_b);
         let n = mem::len(bytes);
         var header_done = false;
@@ -808,12 +826,12 @@ fn expand_rec(
                     }
                     let inc_path = join_rel_path(var r, base_dir, inc.target.as_bytes());
                     if is_root and !header_done {
-                        if !expand_rec(io, var r, inc_path.as_bytes(), false, false, depth + 1, norm_b, line_no, var pre_imports, var active, var loaded, var err_msg) {
+                        if !expand_rec(io, var r, inc_path.as_bytes(), false, false, depth + 1, norm_b, line_no, var pre_imports, var active, var loaded, var deps, var err_msg) {
                             return false;
                         }
                         pre_imports.append_byte(var r, 10);
                     } else {
-                        if !expand_rec(io, var r, inc_path.as_bytes(), false, false, depth + 1, norm_b, line_no, var out, var active, var loaded, var err_msg) {
+                        if !expand_rec(io, var r, inc_path.as_bytes(), false, false, depth + 1, norm_b, line_no, var out, var active, var loaded, var deps, var err_msg) {
                             return false;
                         }
                         out.append_byte(var r, 10);
@@ -836,12 +854,12 @@ fn expand_rec(
                             }
                         }
                         if is_root and !header_done {
-                            if !expand_rec(io, var r, imp_path.as_bytes(), false, true, depth + 1, norm_b, line_no, var pre_imports, var active, var loaded, var err_msg) {
+                            if !expand_rec(io, var r, imp_path.as_bytes(), false, true, depth + 1, norm_b, line_no, var pre_imports, var active, var loaded, var deps, var err_msg) {
                                 return false;
                             }
                             pre_imports.append_byte(var r, 10);
                         } else {
-                            if !expand_rec(io, var r, imp_path.as_bytes(), false, true, depth + 1, norm_b, line_no, var out, var active, var loaded, var err_msg) {
+                            if !expand_rec(io, var r, imp_path.as_bytes(), false, true, depth + 1, norm_b, line_no, var out, var active, var loaded, var deps, var err_msg) {
                                 return false;
                             }
                             out.append_byte(var r, 10);
@@ -921,11 +939,12 @@ pub fn load_with_includes_result(io: Io, var r: mem::Region, path: []u8) -> Load
     var out = string::new(var r);
     var active = array::new<string::String>(var r);
     var loaded = array::new<string::String>(var r);
+    var deps = array::new<LoadedDep>(var r);
     var err_msg = string::new(var r);
-    if expand_rec(io, var r, path, true, false, 0, "", 0, var out, var active, var loaded, var err_msg) {
-        return LoadResult { ok: true, content: move out, error_msg: move err_msg };
+    if expand_rec(io, var r, path, true, false, 0, "", 0, var out, var active, var loaded, var deps, var err_msg) {
+        return LoadResult { ok: true, content: move out, error_msg: move err_msg, deps: move deps };
     }
-    return LoadResult { ok: false, content: move out, error_msg: move err_msg };
+    return LoadResult { ok: false, content: move out, error_msg: move err_msg, deps: move deps };
 }
 
 /// Loads a .koto file and expands any `include "..."` or `import ...` directives into one source buffer.

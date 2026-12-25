@@ -1,4 +1,5 @@
 import koto::bigint;
+import koto::cache;
 import koto::check;
 import koto::cic;
 import koto::eval;
@@ -15,11 +16,13 @@ import koto::sim;
 import koto::suite;
 import koto::theorem;
 import std::array;
+import std::fmt;
 import std::fs;
 import std::io;
 import std::mem;
 import std::string;
 import std::testing;
+import std::time;
 
 test "typechecker catches undefined vars, type mismatches, and non-terminating rec def" {
     region r(mem::page_backing()) {
@@ -1899,5 +1902,292 @@ test "Phase C2 import-machine --format cic and CIC tactics/syntax/rec/omega" {
         let ev = cic::eval_cic_source(var r, src.as_bytes(), "ho_rec_sample", 0, 0);
         testing::expect(ev.ok);
         testing::expect(mem::equal_bytes(ev.json_out.as_bytes(), "0"));
+    }
+}
+
+test "cache: digest sensitivity for binary, flags, suite entry, and transitive imports" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        let loaded = loader::load_with_includes_result(io_h, var r, "examples/kizu_lean/core_safety.koto");
+        testing::expect(loaded.ok);
+        testing::expect(loaded.deps.len() >= 5);
+
+        let f1 = cache::compute_file_deps_digest(var r, loaded);
+        let f2 = cache::compute_file_deps_digest(var r, loaded);
+        testing::expect(cache::digests_equal(f1, f2));
+
+        let bin1 = cache::blake3_bytes("koto-bin-v1");
+        let bin2 = cache::blake3_bytes("koto-bin-v2");
+
+        let d_check_1 = cache::digest_check_cmd(bin1, "check", 0, 0, false, "", f1);
+        let d_check_bin2 = cache::digest_check_cmd(bin2, "check", 0, 0, false, "", f1);
+        let d_prove_1 = cache::digest_check_cmd(bin1, "prove", 0, 0, false, "", f1);
+        let d_fuel = cache::digest_check_cmd(bin1, "check", 500, 0, false, "", f1);
+        let d_edges = cache::digest_check_cmd(bin1, "check", 0, 1000, false, "", f1);
+        let d_trunc = cache::digest_check_cmd(bin1, "check", 0, 0, true, "", f1);
+        let d_mut = cache::digest_check_cmd(bin1, "check", 0, 0, false, "m1", f1);
+        testing::expect(!cache::digests_equal(d_check_1, d_check_bin2));
+        testing::expect(!cache::digests_equal(d_check_1, d_prove_1));
+        testing::expect(!cache::digests_equal(d_check_1, d_fuel));
+        testing::expect(!cache::digests_equal(d_check_1, d_edges));
+        testing::expect(!cache::digests_equal(d_check_1, d_trunc));
+        testing::expect(!cache::digests_equal(d_check_1, d_mut));
+
+        let t1 = cache::digest_test_cmd(bin1, "", f1);
+        let t2 = cache::digest_test_cmd(bin1, "foo", f1);
+        let t_bin2 = cache::digest_test_cmd(bin2, "", f1);
+        testing::expect(!cache::digests_equal(t1, t2));
+        testing::expect(!cache::digests_equal(t1, t_bin2));
+        testing::expect(!cache::digests_equal(t1, d_check_1));
+
+        let s1 = cache::digest_suite_entry(bin1, "breaks", "ab", "c", false, 0, f1);
+        let s2 = cache::digest_suite_entry(bin1, "breaks", "a", "bc", false, 0, f1);
+        let s3 = cache::digest_suite_entry(bin1, "holds", "ab", "c", false, 0, f1);
+        let s4 = cache::digest_suite_entry(bin1, "breaks", "ab", "c", true, 0, f1);
+        let s5 = cache::digest_suite_entry(bin1, "breaks", "ab", "c", false, 99, f1);
+        testing::expect(!cache::digests_equal(s1, s2));
+        testing::expect(!cache::digests_equal(s1, s3));
+        testing::expect(!cache::digests_equal(s1, s4));
+        testing::expect(!cache::digests_equal(s1, s5));
+    }
+}
+
+test "cache: encode/decode roundtrip, corruption/truncation/OOM fallback, and LRU updates" {
+    region r(mem::page_backing()) {
+        let bin_id = cache::BinaryIdentity {
+            valid: true,
+            dev: 17,
+            ino: 9001,
+            size: 2630000,
+            mtime_ms: 1766660000000,
+            digest: cache::blake3_bytes("bin-image"),
+        };
+        var store = cache::CacheStore {
+            enabled: true,
+            cache_path: string::new(var r),
+            bin: bin_id,
+            entries: array::new<cache::CacheEntry>(var r),
+            next_tick: 1,
+            dirty: false,
+        };
+        let k1 = cache::blake3_bytes("entry-1");
+        let k2 = cache::blake3_bytes("entry-2");
+        let k3 = cache::blake3_bytes("entry-3");
+        store.record_pass(var r, k1, "10 states, 20 edges");
+        store.record_pass(var r, k2, "cic 57 theorems");
+        store.record_pass(var r, k3, "8 passed, 0 failed");
+        store.record_pass(var r, k2, "cic 57 theorems updated");
+        testing::expect_equal<i64>(3, store.entries.len());
+
+        if store.lookup(var r, k2) |det| {
+            testing::expect(mem::equal_bytes(det.as_bytes(), "cic 57 theorems updated"));
+        } else {
+            testing::expect(false);
+        }
+
+        let raw = cache::encode_store_bytes(var r, store);
+        var dec_bin = cache::BinaryIdentity {
+            valid: false,
+            dev: 0,
+            ino: 0,
+            size: 0,
+            mtime_ms: 0,
+            digest: [32]u8{},
+        };
+        let decoded = cache::decode_store_bytes(var r, raw.as_bytes(), var dec_bin);
+        testing::expect(dec_bin.valid);
+        testing::expect_equal<i64>(3, decoded.len());
+        testing::expect(dec_bin.dev == 17 and dec_bin.ino == 9001 and dec_bin.size == 2630000);
+        testing::expect(cache::digests_equal(dec_bin.digest, bin_id.digest));
+
+        var flipped_body = string::from_bytes(var r, raw.as_bytes());
+        {
+            let fb = flipped_body.as_mut_bytes();
+            fb[mem::len(fb) - 1] = fb[mem::len(fb) - 1] ^ 1;
+        }
+        let bad_body = cache::decode_store_bytes(var r, flipped_body.as_bytes(), var dec_bin);
+        testing::expect_equal<i64>(0, bad_body.len());
+        testing::expect(!dec_bin.valid);
+
+        var flipped_hdr = string::from_bytes(var r, raw.as_bytes());
+        {
+            let fh = flipped_hdr.as_mut_bytes();
+            fh[20] = fh[20] ^ 1;
+        }
+        let bad_hdr = cache::decode_store_bytes(var r, flipped_hdr.as_bytes(), var dec_bin);
+        testing::expect_equal<i64>(0, bad_hdr.len());
+
+        let raw_b = raw.as_bytes();
+        if mem::slice(raw_b, 0, 115) |trunc_short| {
+            let dec_ts = cache::decode_store_bytes(var r, trunc_short, var dec_bin);
+            testing::expect_equal<i64>(0, dec_ts.len());
+        }
+        if mem::slice(raw_b, 0, 125) |trunc_mid| {
+            let dec_tm = cache::decode_store_bytes(var r, trunc_mid, var dec_bin);
+            testing::expect_equal<i64>(0, dec_tm.len());
+        }
+
+        var huge_hdr = string::from_bytes(var r, raw_b);
+        if mem::slice(raw_b, 0, 116) |h116| {
+            huge_hdr = string::from_bytes(var r, h116);
+            {
+                let hb = huge_hdr.as_mut_bytes();
+                hb[16] = 255;
+                hb[17] = 255;
+                hb[18] = 255;
+                hb[19] = 255;
+            }
+            let dec_oom1 = cache::decode_store_bytes(var r, huge_hdr.as_bytes(), var dec_bin);
+            testing::expect_equal<i64>(0, dec_oom1.len());
+
+            {
+                let hb2 = huge_hdr.as_mut_bytes();
+                hb2[16] = 0;
+                hb2[17] = 32;
+                hb2[18] = 0;
+                hb2[19] = 0;
+            }
+            let dec_oom2 = cache::decode_store_bytes(var r, huge_hdr.as_bytes(), var dec_bin);
+            testing::expect_equal<i64>(0, dec_oom2.len());
+        }
+
+        var trailing = string::from_bytes(var r, raw.as_bytes());
+        trailing.append_byte(var r, 42);
+        let dec_trail = cache::decode_store_bytes(var r, trailing.as_bytes(), var dec_bin);
+        testing::expect_equal<i64>(0, dec_trail.len());
+    }
+}
+
+test "cache: suite selective caching, failure non-caching, and transitive import invalidation" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        var base_dir = string::from_bytes(var r, "/tmp/koto_cache_ut_");
+        fmt::append_i64(var r, var base_dir, time::monotonic_nanos(io_h));
+        let base_b = base_dir.as_bytes();
+        var cdir = string::from_bytes(var r, base_b);
+        cdir.append_bytes(var r, "/cache");
+        var dep_path = string::from_bytes(var r, base_b);
+        dep_path.append_bytes(var r, "/dep.koto");
+        var spec_a_path = string::from_bytes(var r, base_b);
+        spec_a_path.append_bytes(var r, "/spec_a.koto");
+        var spec_b_path = string::from_bytes(var r, base_b);
+        spec_b_path.append_bytes(var r, "/spec_b.koto");
+
+        let mk_ok = if fs::create_dir(io_h, base_b) { true } else |_| { false };
+        testing::expect(mk_ok);
+
+        let dep_good =
+            \\def max_val() -> int { 2 }
+        ;
+        let dep_bad =
+            \\def max_val() -> int { 99 }
+        ;
+        let spec_a_good =
+            \\spec SpecA
+            \\include "dep.koto"
+            \\var x: int
+            \\init { x == 0 }
+            \\action inc { require x < max_val(); x' = x + 1 }
+            \\invariant bounded { x <= 2 }
+        ;
+        let spec_a_bad =
+            \\spec SpecA
+            \\include "dep.koto"
+            \\var x: int
+            \\init { x == 0 }
+            \\action inc { require x < max_val(); x' = x + 1 }
+            \\invariant bounded { x <= 1 }
+        ;
+        let spec_a_fixed2 =
+            \\spec SpecA
+            \\include "dep.koto"
+            \\var x: int
+            \\init { x == 0 }
+            \\action inc { require x < max_val(); x' = x + 1 }
+            \\invariant bounded { x >= 0 and x <= 2 }
+        ;
+        let spec_b_src =
+            \\spec SpecB
+            \\var y: int
+            \\init { y == 0 }
+            \\action step { require y < 1; y' = y + 1 }
+            \\invariant ok_b { y <= 1 }
+        ;
+
+        let w1 = if fs::write_file(io_h, dep_path.as_bytes(), dep_good) { true } else |_| { false };
+        let w2 = if fs::write_file(io_h, spec_a_path.as_bytes(), spec_a_good) { true } else |_| { false };
+        let w3 = if fs::write_file(io_h, spec_b_path.as_bytes(), spec_b_src) { true } else |_| { false };
+        testing::expect(w1 and w2 and w3);
+
+        let manifest =
+            \\holds a spec_a.koto bounded
+            \\holds b spec_b.koto ok_b
+        ;
+        let empty_sel = array::new<string::String>(var r);
+
+        let r_cold = suite::run_suite_from_source_cached(io_h, var r, base_b, manifest, empty_sel, false, 0, true, cdir.as_bytes());
+        testing::expect(r_cold.ok);
+        testing::expect_equal<i64>(2, r_cold.passed_count);
+        testing::expect_equal<i64>(0, r_cold.cached_count);
+        testing::expect_equal<i64>(2, r_cold.ran_count);
+
+        let r_warm = suite::run_suite_from_source_cached(io_h, var r, base_b, manifest, empty_sel, false, 0, true, cdir.as_bytes());
+        testing::expect(r_warm.ok);
+        testing::expect_equal<i64>(2, r_warm.passed_count);
+        testing::expect_equal<i64>(2, r_warm.cached_count);
+        testing::expect_equal<i64>(0, r_warm.ran_count);
+
+        let r_nocache = suite::run_suite_from_source_cached(io_h, var r, base_b, manifest, empty_sel, false, 0, false, cdir.as_bytes());
+        testing::expect(r_nocache.ok);
+        testing::expect_equal<i64>(0, r_nocache.cached_count);
+        testing::expect_equal<i64>(2, r_nocache.ran_count);
+
+        let w_bad = if fs::write_file(io_h, spec_a_path.as_bytes(), spec_a_bad) { true } else |_| { false };
+        testing::expect(w_bad);
+        let r_fail1 = suite::run_suite_from_source_cached(io_h, var r, base_b, manifest, empty_sel, false, 0, true, cdir.as_bytes());
+        testing::expect(!r_fail1.ok);
+        testing::expect_equal<i64>(1, r_fail1.passed_count);
+        testing::expect_equal<i64>(1, r_fail1.failed_count);
+        testing::expect_equal<i64>(1, r_fail1.cached_count);
+        testing::expect_equal<i64>(1, r_fail1.ran_count);
+
+        let r_fail2 = suite::run_suite_from_source_cached(io_h, var r, base_b, manifest, empty_sel, false, 0, true, cdir.as_bytes());
+        testing::expect(!r_fail2.ok);
+        testing::expect_equal<i64>(1, r_fail2.failed_count);
+        testing::expect_equal<i64>(1, r_fail2.cached_count);
+        testing::expect_equal<i64>(1, r_fail2.ran_count);
+
+        let w_fix = if fs::write_file(io_h, spec_a_path.as_bytes(), spec_a_fixed2) { true } else |_| { false };
+        testing::expect(w_fix);
+        let r_fix = suite::run_suite_from_source_cached(io_h, var r, base_b, manifest, empty_sel, false, 0, true, cdir.as_bytes());
+        testing::expect(r_fix.ok);
+        testing::expect_equal<i64>(2, r_fix.passed_count);
+        testing::expect_equal<i64>(1, r_fix.cached_count);
+        testing::expect_equal<i64>(1, r_fix.ran_count);
+
+        let w_dep_bad = if fs::write_file(io_h, dep_path.as_bytes(), dep_bad) { true } else |_| { false };
+        testing::expect(w_dep_bad);
+        let r_dep_fail = suite::run_suite_from_source_cached(io_h, var r, base_b, manifest, empty_sel, false, 0, true, cdir.as_bytes());
+        testing::expect(!r_dep_fail.ok);
+        testing::expect_equal<i64>(1, r_dep_fail.failed_count);
+        testing::expect_equal<i64>(1, r_dep_fail.cached_count);
+        testing::expect_equal<i64>(1, r_dep_fail.ran_count);
+
+        let w_dep_ok = if fs::write_file(io_h, dep_path.as_bytes(), dep_good) { true } else |_| { false };
+        testing::expect(w_dep_ok);
+        let cfile = cache::cache_file_path(var r, cdir.as_bytes());
+        let w_corrupt = if fs::write_file(io_h, cfile.as_bytes(), "corrupted-garbage-bytes") { true } else |_| { false };
+        testing::expect(w_corrupt);
+        let r_rec = suite::run_suite_from_source_cached(io_h, var r, base_b, manifest, empty_sel, false, 0, true, cdir.as_bytes());
+        testing::expect(r_rec.ok);
+        testing::expect_equal<i64>(0, r_rec.cached_count);
+        testing::expect_equal<i64>(2, r_rec.ran_count);
+
+        if fs::remove_file(io_h, cfile.as_bytes()) {} else |_| {}
+        if fs::remove_dir(io_h, cdir.as_bytes()) {} else |_| {}
+        if fs::remove_file(io_h, dep_path.as_bytes()) {} else |_| {}
+        if fs::remove_file(io_h, spec_a_path.as_bytes()) {} else |_| {}
+        if fs::remove_file(io_h, spec_b_path.as_bytes()) {} else |_| {}
+        if fs::remove_dir(io_h, base_b) {} else |_| {}
     }
 }

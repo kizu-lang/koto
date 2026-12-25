@@ -1,4 +1,5 @@
 import koto::ast;
+import koto::cache;
 import koto::check;
 import koto::cic;
 import koto::eval;
@@ -40,6 +41,7 @@ pub struct SuiteParseResult {
 
 pub struct SuiteRow {
     pub passed: bool,
+    pub cached: bool,
     pub target: string::String,
     pub kind_name: string::String,
     pub file_path: string::String,
@@ -55,6 +57,8 @@ pub struct SuiteReport {
     pub total: i64,
     pub passed_count: i64,
     pub failed_count: i64,
+    pub cached_count: i64,
+    pub ran_count: i64,
     pub elapsed_ms: i64,
     pub rows: array::Array<SuiteRow>,
     pub error_msg: string::String,
@@ -388,6 +392,22 @@ pub fn run_suite_from_source(
     allow_truncated: bool,
     max_liveness_edges: i64,
 ) -> SuiteReport {
+    return run_suite_from_source_cached(
+        handle, var r, manifest_dir, manifest_src, selected_targets, allow_truncated, max_liveness_edges, false, "",
+    );
+}
+
+pub fn run_suite_from_source_cached(
+    handle: Io,
+    var r: mem::Region,
+    manifest_dir: []u8,
+    manifest_src: []u8,
+    selected_targets: array::Array<string::String>,
+    allow_truncated: bool,
+    max_liveness_edges: i64,
+    use_cache: bool,
+    cache_dir_override: []u8,
+) -> SuiteReport {
     let t_start = time::monotonic_millis(handle);
     let parsed_m = parse_manifest(var r, manifest_src);
     if !parsed_m.ok {
@@ -397,6 +417,8 @@ pub fn run_suite_from_source(
             total: 0,
             passed_count: 0,
             failed_count: 0,
+            cached_count: 0,
+            ran_count: 0,
             elapsed_ms: time::monotonic_millis(handle) - t_start,
             rows: array::new<SuiteRow>(var r),
             error_msg: string::from_bytes(var r, parsed_m.error_msg.as_bytes()),
@@ -423,6 +445,8 @@ pub fn run_suite_from_source(
                 total: 0,
                 passed_count: 0,
                 failed_count: 0,
+                cached_count: 0,
+                ran_count: 0,
                 elapsed_ms: time::monotonic_millis(handle) - t_start,
                 rows: array::new<SuiteRow>(var r),
                 error_msg: move msg,
@@ -463,10 +487,14 @@ pub fn run_suite_from_source(
 
     let total_sel = sel_indices.len();
     var rows = array::with_capacity<SuiteRow>(var r, total_sel);
+    var row_digests = array::with_capacity<[32]u8>(var r, total_sel);
+    var row_has_digest = array::with_capacity<bool>(var r, total_sel);
+    var row_hit = array::with_capacity<bool>(var r, total_sel);
     var init_i: i64 = 0;
     while init_i < total_sel {
         let empty_row = SuiteRow {
             passed: false,
+            cached: false,
             target: string::new(var r),
             kind_name: string::new(var r),
             file_path: string::new(var r),
@@ -476,8 +504,13 @@ pub fn run_suite_from_source(
             elapsed_ms: 0,
         };
         rows.push(var r, move empty_row);
+        row_digests.push(var r, [32]u8{});
+        row_has_digest.push(var r, false);
+        row_hit.push(var r, false);
         init_i = init_i + 1;
     }
+
+    var store = cache::open_store(handle, var r, use_cache, cache_dir_override);
 
     var ui: i64 = 0;
     while unique_files.at(ui) |ufile| {
@@ -496,6 +529,7 @@ pub fn run_suite_from_source(
                         if parsed_m.entries.at(orig_idx) |ent| {
                             if rows.at_mut(si) |var row| {
                                 row.passed = false;
+                                row.cached = false;
                                 row.target = string::from_bytes(var r, ent.target.as_bytes());
                                 row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
                                 row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
@@ -507,10 +541,9 @@ pub fn run_suite_from_source(
                     si = si + 1;
                 }
             } else {
-                let src_bytes = loaded.content.as_bytes();
-                if cic::is_cic_source(src_bytes) {
-                    let crep = cic::check_cic_source(var file_r, src_bytes);
-                    let fms = time::monotonic_millis(handle) - ft0;
+                var all_hits = store.enabled and store.bin.valid;
+                if store.enabled and store.bin.valid {
+                    let file_digest = cache::compute_file_deps_digest(var file_r, loaded);
                     var si: i64 = 0;
                     while si < total_sel {
                         var fid: i64 = -1;
@@ -519,25 +552,88 @@ pub fn run_suite_from_source(
                             var orig_idx: i64 = -1;
                             if sel_indices.get(si) |v| { orig_idx = v; }
                             if parsed_m.entries.at(orig_idx) |ent| {
+                                let ed = cache::digest_suite_entry(
+                                    store.bin.digest,
+                                    kind_label(ent.kind),
+                                    ent.prop_name.as_bytes(),
+                                    ent.expect_prop.as_bytes(),
+                                    allow_truncated,
+                                    max_liveness_edges,
+                                    file_digest,
+                                );
+                                if row_digests.at_mut(si) |var dslot| { dslot = ed; }
+                                if row_has_digest.at_mut(si) |var hslot| { hslot = true; }
+                                if store.lookup(var r, ed) |cdet| {
+                                    if row_hit.at_mut(si) |var hit_s| { hit_s = true; }
+                                    if rows.at_mut(si) |var row| {
+                                        row.passed = true;
+                                        row.cached = true;
+                                        row.target = string::from_bytes(var r, ent.target.as_bytes());
+                                        row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
+                                        row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
+                                        row.detail = move cdet;
+                                        row.states = 0;
+                                        row.edges = 0;
+                                        row.elapsed_ms = 0;
+                                    }
+                                } else {
+                                    all_hits = false;
+                                }
+                            }
+                        }
+                        si = si + 1;
+                    }
+                } else {
+                    all_hits = false;
+                }
+
+                if !all_hits {
+                let src_bytes = loaded.content.as_bytes();
+                if cic::is_cic_source(src_bytes) {
+                    let crep = cic::check_cic_source(var file_r, src_bytes);
+                    let fms = time::monotonic_millis(handle) - ft0;
+                    var si: i64 = 0;
+                    while si < total_sel {
+                        var fid: i64 = -1;
+                        if entry_file_idx.get(si) |v| { fid = v; }
+                        var was_hit = false;
+                        if row_hit.get(si) |h| { was_hit = h; }
+                        if fid == ui and !was_hit {
+                            var orig_idx: i64 = -1;
+                            if sel_indices.get(si) |v| { orig_idx = v; }
+                            if parsed_m.entries.at(orig_idx) |ent| {
+                                var rpass = false;
+                                var rdet = string::new(var r);
+                                if ent.kind == SuiteKind::Check and crep.ok {
+                                    rpass = true;
+                                    rdet.append_bytes(var r, "cic (");
+                                    fmt::append_i64(var r, var rdet, crep.decls_checked);
+                                    rdet.append_bytes(var r, " decls)");
+                                } else {
+                                    rpass = false;
+                                    rdet = if crep.ok {
+                                        string::from_bytes(var r, "cic module only supports check/proof directive")
+                                    } else {
+                                        string::from_bytes(var r, crep.error_msg.as_bytes())
+                                    };
+                                }
+                                if rpass {
+                                    var has_d = false;
+                                    if row_has_digest.get(si) |hd| { has_d = hd; }
+                                    if has_d {
+                                        if row_digests.get(si) |ed| {
+                                            store.record_pass(var r, ed, rdet.as_bytes());
+                                        }
+                                    }
+                                }
                                 if rows.at_mut(si) |var row| {
+                                    row.passed = rpass;
+                                    row.cached = false;
                                     row.target = string::from_bytes(var r, ent.target.as_bytes());
                                     row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
                                     row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
+                                    row.detail = move rdet;
                                     row.elapsed_ms = fms;
-                                    if ent.kind == SuiteKind::Check and crep.ok {
-                                        row.passed = true;
-                                        var d = string::from_bytes(var r, "cic (");
-                                        fmt::append_i64(var r, var d, crep.decls_checked);
-                                        d.append_bytes(var r, " decls)");
-                                        row.detail = move d;
-                                    } else {
-                                        row.passed = false;
-                                        row.detail = if crep.ok {
-                                            string::from_bytes(var r, "cic module only supports check/proof directive")
-                                        } else {
-                                            string::from_bytes(var r, crep.error_msg.as_bytes())
-                                        };
-                                    }
                                 }
                             }
                         }
@@ -550,29 +646,44 @@ pub fn run_suite_from_source(
                     while si < total_sel {
                         var fid: i64 = -1;
                         if entry_file_idx.get(si) |v| { fid = v; }
-                        if fid == ui {
+                        var was_hit = false;
+                        if row_hit.get(si) |h| { was_hit = h; }
+                        if fid == ui and !was_hit {
                             var orig_idx: i64 = -1;
                             if sel_indices.get(si) |v| { orig_idx = v; }
                             if parsed_m.entries.at(orig_idx) |ent| {
+                                var rpass = false;
+                                var rdet = string::new(var r);
+                                if ent.kind == SuiteKind::Check and nrep.ok {
+                                    rpass = true;
+                                    rdet.append_bytes(var r, "numeric (");
+                                    fmt::append_i64(var r, var rdet, nrep.results.len());
+                                    rdet.append_bytes(var r, " theorems)");
+                                } else {
+                                    rpass = false;
+                                    rdet = if nrep.ok {
+                                        string::from_bytes(var r, "numeric module only supports check/proof directive")
+                                    } else {
+                                        string::from_bytes(var r, nrep.error_msg.as_bytes())
+                                    };
+                                }
+                                if rpass {
+                                    var has_d = false;
+                                    if row_has_digest.get(si) |hd| { has_d = hd; }
+                                    if has_d {
+                                        if row_digests.get(si) |ed| {
+                                            store.record_pass(var r, ed, rdet.as_bytes());
+                                        }
+                                    }
+                                }
                                 if rows.at_mut(si) |var row| {
+                                    row.passed = rpass;
+                                    row.cached = false;
                                     row.target = string::from_bytes(var r, ent.target.as_bytes());
                                     row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
                                     row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
+                                    row.detail = move rdet;
                                     row.elapsed_ms = fms;
-                                    if ent.kind == SuiteKind::Check and nrep.ok {
-                                        row.passed = true;
-                                        var d = string::from_bytes(var r, "numeric (");
-                                        fmt::append_i64(var r, var d, nrep.results.len());
-                                        d.append_bytes(var r, " theorems)");
-                                        row.detail = move d;
-                                    } else {
-                                        row.passed = false;
-                                        row.detail = if nrep.ok {
-                                            string::from_bytes(var r, "numeric module only supports check/proof directive")
-                                        } else {
-                                            string::from_bytes(var r, nrep.error_msg.as_bytes())
-                                        };
-                                    }
                                 }
                             }
                         }
@@ -585,29 +696,44 @@ pub fn run_suite_from_source(
                     while si < total_sel {
                         var fid: i64 = -1;
                         if entry_file_idx.get(si) |v| { fid = v; }
-                        if fid == ui {
+                        var was_hit = false;
+                        if row_hit.get(si) |h| { was_hit = h; }
+                        if fid == ui and !was_hit {
                             var orig_idx: i64 = -1;
                             if sel_indices.get(si) |v| { orig_idx = v; }
                             if parsed_m.entries.at(orig_idx) |ent| {
+                                var rpass = false;
+                                var rdet = string::new(var r);
+                                if ent.kind == SuiteKind::Check and drep.ok {
+                                    rpass = true;
+                                    rdet.append_bytes(var r, "discover (");
+                                    fmt::append_i64(var r, var rdet, drep.results.len());
+                                    rdet.append_bytes(var r, " objectives)");
+                                } else {
+                                    rpass = false;
+                                    rdet = if drep.ok {
+                                        string::from_bytes(var r, "discover module only supports check/proof directive")
+                                    } else {
+                                        string::from_bytes(var r, drep.error_msg.as_bytes())
+                                    };
+                                }
+                                if rpass {
+                                    var has_d = false;
+                                    if row_has_digest.get(si) |hd| { has_d = hd; }
+                                    if has_d {
+                                        if row_digests.get(si) |ed| {
+                                            store.record_pass(var r, ed, rdet.as_bytes());
+                                        }
+                                    }
+                                }
                                 if rows.at_mut(si) |var row| {
+                                    row.passed = rpass;
+                                    row.cached = false;
                                     row.target = string::from_bytes(var r, ent.target.as_bytes());
                                     row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
                                     row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
+                                    row.detail = move rdet;
                                     row.elapsed_ms = fms;
-                                    if ent.kind == SuiteKind::Check and drep.ok {
-                                        row.passed = true;
-                                        var d = string::from_bytes(var r, "discover (");
-                                        fmt::append_i64(var r, var d, drep.results.len());
-                                        d.append_bytes(var r, " objectives)");
-                                        row.detail = move d;
-                                    } else {
-                                        row.passed = false;
-                                        row.detail = if drep.ok {
-                                            string::from_bytes(var r, "discover module only supports check/proof directive")
-                                        } else {
-                                            string::from_bytes(var r, drep.error_msg.as_bytes())
-                                        };
-                                    }
                                 }
                             }
                         }
@@ -621,12 +747,15 @@ pub fn run_suite_from_source(
                         while si < total_sel {
                             var fid: i64 = -1;
                             if entry_file_idx.get(si) |v| { fid = v; }
-                            if fid == ui {
+                            var was_hit = false;
+                            if row_hit.get(si) |h| { was_hit = h; }
+                            if fid == ui and !was_hit {
                                 var orig_idx: i64 = -1;
                                 if sel_indices.get(si) |v| { orig_idx = v; }
                                 if parsed_m.entries.at(orig_idx) |ent| {
                                     if rows.at_mut(si) |var row| {
                                         row.passed = false;
+                                        row.cached = false;
                                         row.target = string::from_bytes(var r, ent.target.as_bytes());
                                         row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
                                         row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
@@ -654,12 +783,15 @@ pub fn run_suite_from_source(
                             while si < total_sel {
                                 var fid: i64 = -1;
                                 if entry_file_idx.get(si) |v| { fid = v; }
-                                if fid == ui {
+                                var was_hit = false;
+                                if row_hit.get(si) |h| { was_hit = h; }
+                                if fid == ui and !was_hit {
                                     var orig_idx: i64 = -1;
                                     if sel_indices.get(si) |v| { orig_idx = v; }
                                     if parsed_m.entries.at(orig_idx) |ent| {
                                         if rows.at_mut(si) |var row| {
                                             row.passed = false;
+                                            row.cached = false;
                                             row.target = string::from_bytes(var r, ent.target.as_bytes());
                                             row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
                                             row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
@@ -677,7 +809,9 @@ pub fn run_suite_from_source(
                             while si < total_sel {
                                 var fid: i64 = -1;
                                 if entry_file_idx.get(si) |v| { fid = v; }
-                                if fid == ui {
+                                var was_hit = false;
+                                if row_hit.get(si) |h| { was_hit = h; }
+                                if fid == ui and !was_hit {
                                     var orig_idx: i64 = -1;
                                     if sel_indices.get(si) |v| { orig_idx = v; }
                                     if parsed_m.entries.at(orig_idx) |ent| {
@@ -760,7 +894,9 @@ pub fn run_suite_from_source(
                             while si < total_sel {
                                 var fid: i64 = -1;
                                 if entry_file_idx.get(si) |v| { fid = v; }
-                                if fid == ui {
+                                var was_hit = false;
+                                if row_hit.get(si) |h| { was_hit = h; }
+                                if fid == ui and !was_hit {
                                     var orig_idx: i64 = -1;
                                     if sel_indices.get(si) |v| { orig_idx = v; }
                                     if parsed_m.entries.at(orig_idx) |ent| {
@@ -914,8 +1050,18 @@ pub fn run_suite_from_source(
                                             },
                                         }
 
+                                        if row_pass {
+                                            var has_d = false;
+                                            if row_has_digest.get(si) |hd| { has_d = hd; }
+                                            if has_d {
+                                                if row_digests.get(si) |ed| {
+                                                    store.record_pass(var r, ed, row_detail.as_bytes());
+                                                }
+                                            }
+                                        }
                                         if rows.at_mut(si) |var row| {
                                             row.passed = row_pass;
+                                            row.cached = false;
                                             row.target = string::from_bytes(var r, ent.target.as_bytes());
                                             row.kind_name = string::from_bytes(var r, kind_label(ent.kind));
                                             row.file_path = string::from_bytes(var r, ent.file_path.as_bytes());
@@ -931,19 +1077,29 @@ pub fn run_suite_from_source(
                         }
                     }
                 }
+                }
             }
         }
         ui = ui + 1;
     }
 
+    cache::save_store(handle, var r, store);
+
     var passed_cnt: i64 = 0;
     var failed_cnt: i64 = 0;
+    var cached_cnt: i64 = 0;
+    var ran_cnt: i64 = 0;
     var ri: i64 = 0;
     while rows.at(ri) |row| {
         if row.passed {
             passed_cnt = passed_cnt + 1;
         } else {
             failed_cnt = failed_cnt + 1;
+        }
+        if row.cached {
+            cached_cnt = cached_cnt + 1;
+        } else {
+            ran_cnt = ran_cnt + 1;
         }
         ri = ri + 1;
     }
@@ -954,6 +1110,8 @@ pub fn run_suite_from_source(
         total: total_sel,
         passed_count: passed_cnt,
         failed_count: failed_cnt,
+        cached_count: cached_cnt,
+        ran_count: ran_cnt,
         elapsed_ms: time::monotonic_millis(handle) - t_start,
         rows: move rows,
         error_msg: if total_sel == 0 {
@@ -964,17 +1122,21 @@ pub fn run_suite_from_source(
     };
 }
 
-pub fn run_suite_file(
+pub fn run_suite_file_cached(
     handle: Io,
     var r: mem::Region,
     manifest_path: []u8,
     selected_targets: array::Array<string::String>,
     allow_truncated: bool,
     max_liveness_edges: i64,
+    use_cache: bool,
+    cache_dir_override: []u8,
 ) -> SuiteReport {
     if fs::read_file(handle, var r, manifest_path, mem::Limit::Bytes(4 * 1024 * 1024)) |raw| {
         let mdir = dir_of_path(manifest_path);
-        return run_suite_from_source(handle, var r, mdir, raw.as_bytes(), selected_targets, allow_truncated, max_liveness_edges);
+        return run_suite_from_source_cached(
+            handle, var r, mdir, raw.as_bytes(), selected_targets, allow_truncated, max_liveness_edges, use_cache, cache_dir_override,
+        );
     } else |_| {
         var msg = string::from_bytes(var r, "cannot read suite manifest: ");
         msg.append_bytes(var r, manifest_path);
@@ -984,11 +1146,26 @@ pub fn run_suite_file(
             total: 0,
             passed_count: 0,
             failed_count: 0,
+            cached_count: 0,
+            ran_count: 0,
             elapsed_ms: 0,
             rows: array::new<SuiteRow>(var r),
             error_msg: move msg,
         };
     }
+}
+
+pub fn run_suite_file(
+    handle: Io,
+    var r: mem::Region,
+    manifest_path: []u8,
+    selected_targets: array::Array<string::String>,
+    allow_truncated: bool,
+    max_liveness_edges: i64,
+) -> SuiteReport {
+    return run_suite_file_cached(
+        handle, var r, manifest_path, selected_targets, allow_truncated, max_liveness_edges, true, "",
+    );
 }
 
 fn append_padded(var r: mem::Region, var out: string::String, text: []u8, width: i64) -> void {
@@ -1008,7 +1185,11 @@ pub fn format_suite_terminal(var r: mem::Region, manifest_path: []u8, rep: Suite
     fmt::append_i64(var r, var out, rep.passed_count);
     out.append_byte(var r, 47);
     fmt::append_i64(var r, var out, rep.total);
-    out.append_bytes(var r, " passed, ");
+    out.append_bytes(var r, " passed (");
+    fmt::append_i64(var r, var out, rep.cached_count);
+    out.append_bytes(var r, " cached, ");
+    fmt::append_i64(var r, var out, rep.ran_count);
+    out.append_bytes(var r, " ran), ");
     fmt::append_i64(var r, var out, rep.failed_count);
     out.append_bytes(var r, " failed, ");
     fmt::append_i64(var r, var out, rep.elapsed_ms);
@@ -1043,9 +1224,13 @@ pub fn format_suite_terminal(var r: mem::Region, manifest_path: []u8, rep: Suite
         append_padded(var r, var out, row.kind_name.as_bytes(), w_kind);
         append_padded(var r, var out, row.file_path.as_bytes(), w_file);
         out.append_bytes(var r, row.detail.as_bytes());
-        out.append_bytes(var r, " [");
-        fmt::append_i64(var r, var out, row.elapsed_ms);
-        out.append_bytes(var r, "ms]\n");
+        if row.cached {
+            out.append_bytes(var r, " [cached]\n");
+        } else {
+            out.append_bytes(var r, " [");
+            fmt::append_i64(var r, var out, row.elapsed_ms);
+            out.append_bytes(var r, "ms]\n");
+        }
         i = i + 1;
     }
     if rep.error_msg.len() > 0 {

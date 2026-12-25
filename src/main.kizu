@@ -1,4 +1,5 @@
 import koto::ast;
+import koto::cache;
 import koto::check;
 import koto::cic;
 import koto::eval;
@@ -214,18 +215,18 @@ fn expand_itf_path(var r: mem::Region, pattern: []u8, seq: i64, total: i64) -> s
 
 fn print_usage(handle: Io) -> io::Error!void {
     try io::write_stdout_line(handle, "Usage:");
-    try io::write_stdout_line(handle, "  koto check          <file.koto> [--jobs N] [--fuel N] [--max-liveness-edges N] [--html <out.html>] [--cert <out.json>] [--mermaid] [--allow-truncated]");
-    try io::write_stdout_line(handle, "  koto prove          <file.koto> [--fuel N] [--cert <out.json>]");
+    try io::write_stdout_line(handle, "  koto check          <file.koto> [--jobs N] [--fuel N] [--max-liveness-edges N] [--html <out.html>] [--cert <out.json>] [--mermaid] [--allow-truncated] [--no-cache]");
+    try io::write_stdout_line(handle, "  koto prove          <file.koto> [--fuel N] [--cert <out.json>] [--no-cache]");
     try io::write_stdout_line(handle, "  koto eval-cic       <file.koto> <expr> [--fuel N] [--eval-fuel N] [-o <out.json>]");
-    try io::write_stdout_line(handle, "  koto test           <file.koto> [--filter <substr>]");
-    try io::write_stdout_line(handle, "  koto suite          <manifest.txt> [--target <name>]... [--max-liveness-edges N] [--allow-truncated] [target...]");
+    try io::write_stdout_line(handle, "  koto test           <file.koto> [--filter <substr>] [--no-cache]");
+    try io::write_stdout_line(handle, "  koto suite          <manifest.txt> [--target <name>]... [--max-liveness-edges N] [--allow-truncated] [--no-cache] [target...]");
     try io::write_stdout_line(handle, "  koto discover       <file.koto> [--jobs N] [--cert <out.json>] [--emit-num <out.koto>]");
     try io::write_stdout_line(handle, "  koto sim            <file.koto> [--init <name>] [--step <name>] [--mutant <name>] [--invariant <name|none>] [--witnesses <w>...] [--seed N|0xH] [--max-samples N] [--max-steps N] [--n-traces N] [--out-itf <path>] [--out-json <path>] [--json]");
     try io::write_stdout_line(handle, "  koto trace          <file.koto> [--init <name>] [--step <name>] [--mutant <name>] [--seed N|0xH] [--count N] [--steps N] [--itf] [-o <out.json>]");
     try io::write_stdout_line(handle, "  koto smt2           <file.koto> [-o <out.smt2>]");
     try io::write_stdout_line(handle, "  koto export-cert    <file.koto> [--jobs N] [-o <out.json>]");
-    try io::write_stdout_line(handle, "  koto import-machine [--format spec|cic] [--applied <a[,b...]>] [--check] [--module] <table.json|-> <out1.koto> [<out2.koto> ...]");
-    try io::write_stdout_line(handle, "  koto import-machine [--format spec|cic] [--applied <a[,b...]>] [--check] [--module] <name[,name2...]> <table.json|-> [-o <out.koto>]...");
+    try io::write_stdout_line(handle, "  koto import-machine [--format spec|cic] [--applied <a[,b...]>] [--check] [--module] [--no-cache] <table.json|-> <out1.koto> [<out2.koto> ...]");
+    try io::write_stdout_line(handle, "  koto import-machine [--format spec|cic] [--applied <a[,b...]>] [--check] [--module] [--no-cache] <name[,name2...]> <table.json|-> [-o <out.koto>]...");
     return;
 }
 
@@ -270,6 +271,7 @@ fn main() -> io::Error!process::ExitStatus {
             var check_mode = false;
             var module_only = false;
             var cic_format = false;
+            var im_no_cache = false;
             var applied_names = array::new<string::String>(var r);
             var out_paths = array::new<string::String>(var r);
             var pos_args = array::new<string::String>(var r);
@@ -280,6 +282,8 @@ fn main() -> io::Error!process::ExitStatus {
                     check_mode = true;
                 } else if mem::equal_bytes(ab, "--module") {
                     module_only = true;
+                } else if mem::equal_bytes(ab, "--no-cache") {
+                    im_no_cache = true;
                 } else if mem::equal_bytes(ab, "--format") {
                     idx = idx + 1;
                     if argv.at(idx) |fv| {
@@ -447,6 +451,58 @@ fn main() -> io::Error!process::ExitStatus {
                 }
             }
 
+            var im_store = cache::open_store(
+                handle,
+                var r,
+                check_mode and !im_no_cache and !mem::equal_bytes(jpath.as_bytes(), "-"),
+                "",
+            );
+            var im_cache_active = false;
+            var im_digest = [32]u8{};
+            if im_store.enabled and im_store.bin.valid {
+                var out_deps = array::new<loader::LoadedDep>(var r);
+                var all_readable = true;
+                var oi: i64 = 0;
+                while final_outs.at(oi) |op| {
+                    if fs::read_file(handle, var r, op.as_bytes(), mem::Limit::Bytes(16 * 1024 * 1024)) |existing| {
+                        let od = cache::blake3_bytes(existing.as_bytes());
+                        var rp_str = string::from_bytes(var r, op.as_bytes());
+                        if fs::real_path(handle, var r, op.as_bytes()) |rp| {
+                            rp_str = move rp;
+                        } else |_| {}
+                        let dep = loader::LoadedDep {
+                            path: move rp_str,
+                            digest: od,
+                        };
+                        out_deps.push(var r, move dep);
+                    } else |_| {
+                        all_readable = false;
+                    }
+                    oi = oi + 1;
+                }
+                if all_readable {
+                    var j_real = string::from_bytes(var r, jpath.as_bytes());
+                    if fs::real_path(handle, var r, jpath.as_bytes()) |jrp| {
+                        j_real = move jrp;
+                    } else |_| {}
+                    im_digest = cache::digest_import_machine_check(
+                        im_store.bin.digest,
+                        cic_format,
+                        module_only,
+                        applied_names,
+                        spec_names,
+                        j_real.as_bytes(),
+                        raw_json.as_bytes(),
+                        out_deps,
+                    );
+                    im_cache_active = true;
+                    if im_store.lookup(var r, im_digest) |_| {
+                        cache::save_store(handle, var r, im_store);
+                        return process::ExitStatus::Specific(0);
+                    }
+                }
+            }
+
             let batch = if cic_format {
                 machine::table_json_to_cic_all(var r, spec_names, applied_names, raw_json.as_bytes())
             } else {
@@ -490,6 +546,10 @@ fn main() -> io::Error!process::ExitStatus {
                 if stale {
                     return process::ExitStatus::Specific(1);
                 }
+                if im_cache_active {
+                    im_store.record_pass(var r, im_digest, "import-machine-check");
+                    cache::save_store(handle, var r, im_store);
+                }
                 return process::ExitStatus::Specific(0);
             }
 
@@ -512,6 +572,7 @@ fn main() -> io::Error!process::ExitStatus {
             var manifest_path = string::new(var r);
             var selected_targets = array::new<string::String>(var r);
             var suite_allow_truncated = false;
+            var suite_no_cache = false;
             var suite_max_live_edges: i64 = 0;
             var idx: i64 = 1;
             while argv.at(idx) |arg| {
@@ -527,6 +588,8 @@ fn main() -> io::Error!process::ExitStatus {
                     }
                 } else if mem::equal_bytes(s, "--allow-truncated") {
                     suite_allow_truncated = true;
+                } else if mem::equal_bytes(s, "--no-cache") {
+                    suite_no_cache = true;
                 } else if mem::equal_bytes(s, "--max-liveness-edges") {
                     idx = idx + 1;
                     if argv.at(idx) |mv| {
@@ -556,8 +619,15 @@ fn main() -> io::Error!process::ExitStatus {
                 try print_usage(handle);
                 return process::ExitStatus::Specific(2);
             }
-            let srep = suite::run_suite_file(
-                handle, var r, manifest_path.as_bytes(), selected_targets, suite_allow_truncated, suite_max_live_edges,
+            let srep = suite::run_suite_file_cached(
+                handle,
+                var r,
+                manifest_path.as_bytes(),
+                selected_targets,
+                suite_allow_truncated,
+                suite_max_live_edges,
+                !suite_no_cache,
+                "",
             );
             if srep.parse_error {
                 try io::write_stderr(handle, "error: ");
@@ -610,6 +680,7 @@ fn main() -> io::Error!process::ExitStatus {
         var emit_json = false;
         var emit_itf = false;
         var allow_truncated = false;
+        var no_cache = false;
         var max_liveness_edges: i64 = 0;
         var seed_u64: u64 = 1;
         var count: i64 = 100;
@@ -819,6 +890,8 @@ fn main() -> io::Error!process::ExitStatus {
                 emit_mermaid = true;
             } else if mem::equal_bytes(s, "--allow-truncated") {
                 allow_truncated = true;
+            } else if mem::equal_bytes(s, "--no-cache") {
+                no_cache = true;
             } else if mem::equal_bytes(s, "--fuel") {
                 i = i + 1;
                 if argv.at(i) |fv| {
@@ -890,6 +963,7 @@ fn main() -> io::Error!process::ExitStatus {
             return process::ExitStatus::Specific(2);
         }
 
+        let t_cmd0 = time::monotonic_millis(handle);
         let loaded = loader::load_with_includes_result(handle, var r, spec_bytes);
         if !loaded.ok {
             try io::write_stderr(handle, "error: ");
@@ -929,6 +1003,61 @@ fn main() -> io::Error!process::ExitStatus {
             }
             try io::write_stdout_line(handle, erep.json_out.as_bytes());
             return process::ExitStatus::Specific(0);
+        }
+
+        let is_check_or_prove = is_check or (!is_eval_cic and !is_test and !is_discover and !is_trace and !is_sim and !is_smt2 and !is_cert);
+        let has_side_effects = html_path.len() > 0
+            or cert_path.len() > 0
+            or emit_num_path.len() > 0
+            or out_path.len() > 0
+            or out_itf_path.len() > 0
+            or out_json_path.len() > 0
+            or emit_mermaid
+            or emit_json
+            or emit_itf;
+        let is_non_spec_src = cic::is_cic_source(src_bytes) or search::is_discover_source(src_bytes) or num::is_num_source(src_bytes);
+        let check_cacheable = is_check_or_prove and !no_cache and !has_side_effects;
+        let test_cacheable = is_test and !is_non_spec_src and !no_cache and !has_side_effects;
+        var cache_store = cache::open_store(handle, var r, check_cacheable or test_cacheable, "");
+        var cache_active = false;
+        var job_digest = [32]u8{};
+        let subcmd_tag = if test_cacheable {
+            "test"
+        } else if mem::equal_bytes(cmd_bytes, "prove") {
+            "prove"
+        } else {
+            "check"
+        };
+        if cache_store.enabled and cache_store.bin.valid {
+            let file_deps_digest = cache::compute_file_deps_digest(var r, loaded);
+            if test_cacheable {
+                job_digest = cache::digest_test_cmd(cache_store.bin.digest, test_filter.as_bytes(), file_deps_digest);
+            } else {
+                job_digest = cache::digest_check_cmd(
+                    cache_store.bin.digest,
+                    subcmd_tag,
+                    cic_fuel,
+                    max_liveness_edges,
+                    allow_truncated,
+                    sim_mutant_name.as_bytes(),
+                    file_deps_digest,
+                );
+            }
+            cache_active = true;
+            if cache_store.lookup(var r, job_digest) |cdet| {
+                let elapsed_c = time::monotonic_millis(handle) - t_cmd0;
+                cache::save_store(handle, var r, cache_store);
+                var hit_line = string::from_bytes(var r, subcmd_tag);
+                hit_line.append_byte(var r, 32);
+                hit_line.append_bytes(var r, spec_bytes);
+                hit_line.append_bytes(var r, "  PASS (cached: ");
+                hit_line.append_bytes(var r, cdet.as_bytes());
+                hit_line.append_bytes(var r, ", ");
+                fmt::append_i64(var r, var hit_line, elapsed_c);
+                hit_line.append_bytes(var r, "ms)\n");
+                try io::write_stdout(handle, hit_line.as_bytes());
+                return process::ExitStatus::Specific(0);
+            }
         }
         if cic::is_cic_source(src_bytes) {
             let t0 = time::monotonic_millis(handle);
@@ -987,7 +1116,18 @@ fn main() -> io::Error!process::ExitStatus {
                     return process::ExitStatus::Specific(2);
                 }
             }
-            if crep.ok { return process::ExitStatus::Specific(0); }
+            if crep.ok {
+                if cache_active {
+                    var cdet = string::from_bytes(var r, "cic ");
+                    fmt::append_i64(var r, var cdet, crep.results.len());
+                    cdet.append_bytes(var r, " theorems, ");
+                    fmt::append_i64(var r, var cdet, crep.decls_checked);
+                    cdet.append_bytes(var r, " decls");
+                    cache_store.record_pass(var r, job_digest, cdet.as_bytes());
+                    cache::save_store(handle, var r, cache_store);
+                }
+                return process::ExitStatus::Specific(0);
+            }
             return process::ExitStatus::Specific(1);
         }
 
@@ -1067,7 +1207,16 @@ fn main() -> io::Error!process::ExitStatus {
                     return process::ExitStatus::Specific(2);
                 }
             }
-            if drep.ok { return process::ExitStatus::Specific(0); }
+            if drep.ok {
+                if cache_active {
+                    var ddet = string::from_bytes(var r, "discover ");
+                    fmt::append_i64(var r, var ddet, drep.results.len());
+                    ddet.append_bytes(var r, " objectives");
+                    cache_store.record_pass(var r, job_digest, ddet.as_bytes());
+                    cache::save_store(handle, var r, cache_store);
+                }
+                return process::ExitStatus::Specific(0);
+            }
             return process::ExitStatus::Specific(1);
         }
 
@@ -1128,7 +1277,16 @@ fn main() -> io::Error!process::ExitStatus {
                     return process::ExitStatus::Specific(2);
                 }
             }
-            if nrep.ok { return process::ExitStatus::Specific(0); }
+            if nrep.ok {
+                if cache_active {
+                    var ndet = string::from_bytes(var r, "numeric ");
+                    fmt::append_i64(var r, var ndet, nrep.results.len());
+                    ndet.append_bytes(var r, " theorems");
+                    cache_store.record_pass(var r, job_digest, ndet.as_bytes());
+                    cache::save_store(handle, var r, cache_store);
+                }
+                return process::ExitStatus::Specific(0);
+            }
             return process::ExitStatus::Specific(1);
         }
 
@@ -1181,6 +1339,13 @@ fn main() -> io::Error!process::ExitStatus {
             }
             try io::write_stdout(handle, summary.as_bytes());
             if trep.ok {
+                if cache_active {
+                    var tdet = string::new(var r);
+                    fmt::append_i64(var r, var tdet, trep.passed);
+                    tdet.append_bytes(var r, " passed, 0 failed");
+                    cache_store.record_pass(var r, job_digest, tdet.as_bytes());
+                    cache::save_store(handle, var r, cache_store);
+                }
                 return process::ExitStatus::Specific(0);
             }
             return process::ExitStatus::Specific(1);
@@ -1550,6 +1715,15 @@ fn main() -> io::Error!process::ExitStatus {
         }
 
         if all_passed(parsed.spec, exp, prv, thm, allow_truncated) {
+            if cache_active {
+                var sdet = string::from_bytes(var r, "spec ");
+                fmt::append_i64(var r, var sdet, exp.nodes.len());
+                sdet.append_bytes(var r, " states, ");
+                fmt::append_i64(var r, var sdet, exp.total_edges);
+                sdet.append_bytes(var r, " edges");
+                cache_store.record_pass(var r, job_digest, sdet.as_bytes());
+                cache::save_store(handle, var r, cache_store);
+            }
             return process::ExitStatus::Specific(0);
         }
         return process::ExitStatus::Specific(1);
