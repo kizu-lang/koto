@@ -3,5 +3,6 @@ module StdPrelude
 import std.logic
 import std.nat
 import std.data
+import std.int
 import std.algebra
 import std.real

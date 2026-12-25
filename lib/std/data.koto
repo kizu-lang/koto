@@ -80,6 +80,137 @@ theorem list_map_id {A : Type} (xs : List A) : Eq (list_map (fun (x : A) => x) x
     { intros x tl ih; rw [ih]; rfl }
 }
 
+def option_is_some {A : Type} (o : Option A) : Bool :=
+    match o {
+        | none => Bool.false,
+        | some _ => Bool.true
+    }
+
+def option_is_none {A : Type} (o : Option A) : Bool :=
+    match o {
+        | none => Bool.true,
+        | some _ => Bool.false
+    }
+
+def list_get_d {A : Type} (xs : List A) (i : Nat) (d : A) : A :=
+    match xs {
+        | nil => d,
+        | cons x tl => match i {
+            | zero => x,
+            | succ n => list_get_d tl n d
+        }
+    }
+
+def list_set {A : Type} (xs : List A) (i : Nat) (v : A) : List A :=
+    match xs {
+        | nil => List.nil A,
+        | cons x tl => match i {
+            | zero => List.cons A v tl,
+            | succ n => List.cons A x (list_set tl n v)
+        }
+    }
+
+def list_replicate {A : Type} (n : Nat) (v : A) : List A :=
+    match n {
+        | zero => List.nil A,
+        | succ k => List.cons A v (list_replicate k v)
+    }
+
+def list_filter {A : Type} (f : A -> Bool) (xs : List A) : List A :=
+    match xs {
+        | nil => List.nil A,
+        | cons x tl => if f x then List.cons A x (list_filter f tl) else list_filter f tl
+    }
+
+theorem list_length_set {A : Type} (xs : List A) (i : Nat) (v : A)
+    : Eq (list_length (list_set xs i v)) (list_length xs)
+{
+    induction xs generalizing i;
+    { intro i'; rfl }
+    { intros x tl ih i';
+      cases i';
+      { rfl }
+      { intro n; rw [ih n]; rfl } }
+}
+
+theorem list_length_replicate {A : Type} (n : Nat) (v : A)
+    : Eq (list_length (list_replicate n v)) n
+{
+    induction n;
+    { rfl }
+    { intros k ih; rw [ih]; rfl }
+}
+
+structure Fin (n : Nat) : Type {
+    val : Nat,
+    isLt : NatLt val n
+}
+
+def ListMem {A : Type} (x : A) (xs : List A) : Prop :=
+    match xs {
+        | nil => False,
+        | cons y tl => Or (Eq x y) (ListMem x tl)
+    }
+
+theorem list_mem_cons_self {A : Type} (x : A) (xs : List A) : ListMem x (List.cons A x xs) {
+    left;
+    rfl
+}
+
+theorem list_mem_cons_of_mem {A : Type} (x y : A) (xs : List A) (h : ListMem x xs)
+    : ListMem x (List.cons A y xs)
+{
+    right;
+    exact h
+}
+
+def list_mem_nat (x : Nat) (xs : List Nat) : Bool :=
+    match xs {
+        | nil => Bool.false,
+        | cons y tl => if nat_beq x y then Bool.true else list_mem_nat x tl
+    }
+
+theorem list_mem_nat_true_iff (x : Nat) (xs : List Nat)
+    : Iff (Eq (list_mem_nat x xs) Bool.true) (ListMem x xs)
+{
+    induction xs;
+    { split;
+      { intro h; simp_all }
+      { intro h; exact ex_falso h } }
+    { intros y tl ih;
+      split;
+      { intro h;
+        unfold list_mem_nat at h;
+        by_cases hb : nat_beq x y;
+        { left; exact nat_beq_eq hb }
+        { rw [hb] at h;
+          right;
+          exact and_left ih h } }
+      { intro h;
+        cases h;
+        { intro heq; unfold list_mem_nat; rw [nat_eq_beq heq]; rfl }
+        { intro hm;
+          unfold list_mem_nat;
+          by_cases hb : nat_beq x y;
+          { rw [hb]; rfl }
+          { rw [hb]; exact and_right ih hm } } } }
+}
+
+theorem list_mem_nat_false_not (x : Nat) (xs : List Nat)
+    (h : Eq (list_mem_nat x xs) Bool.false) : Not (ListMem x xs)
+{
+    intro hm;
+    have ht : Eq (list_mem_nat x xs) Bool.true := and_right (list_mem_nat_true_iff x xs) hm;
+    rw [ht] at h;
+    exact bool_true_ne_false h
+}
+
+instance dec_list_mem_nat (x : Nat) (xs : List Nat) : Decidable (ListMem x xs) := Decidable {
+    dec := dec_from_bool (ListMem x xs) (list_mem_nat x xs)
+        (fun (h : Eq (list_mem_nat x xs) Bool.true) => and_left (list_mem_nat_true_iff x xs) h)
+        (fun (h : Eq (list_mem_nat x xs) Bool.false) => list_mem_nat_false_not x xs h)
+}
+
 inductive Vec (A : Type) : Nat -> Type {
     vnil : Vec A Nat.zero,
     vcons : {n : Nat} -> A -> Vec A n -> Vec A (Nat.succ n)

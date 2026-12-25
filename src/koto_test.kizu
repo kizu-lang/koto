@@ -1642,3 +1642,146 @@ test "phase b: lazy nondet simulator, witnesses, mutants, and ITF JSON" {
         testing::expect(mem::equal_bytes(res3.first_violation_inv.as_bytes(), "soundness"));
     }
 }
+
+test "Phase C1 CIC syntax, state-carrying recursion, tactics, and eval-cic" {
+    region r(mem::page_backing()) {
+        let src =
+            \\module PhaseC1Core
+            \\inductive False : Prop {}
+            \\inductive True : Prop { intro : True }
+            \\def Not (P : Prop) : Prop := P -> False
+            \\inductive And (P Q : Prop) : Prop { intro : P -> Q -> And P Q }
+            \\inductive Or (P Q : Prop) : Prop { inl : P -> Or P Q, inr : Q -> Or P Q }
+            \\inductive Eq {A : Type} (x : A) : A -> Prop { refl : Eq x x }
+            \\inductive Bool : Type { false : Bool, true : Bool }
+            \\inductive Nat : Type { zero : Nat, succ : Nat -> Nat }
+            \\inductive List (A : Type) : Type { nil : List A, cons : A -> List A -> List A }
+            \\inductive Option (A : Type) : Type { none : Option A, some : A -> Option A }
+            \\inductive Phase : Type { idle : Phase, busy : Phase, done : Phase }
+            \\inductive Ev : Type { start : Ev, finish : Ev }
+            \\structure Box : Type { phase : Phase, ticks : Nat, active : Bool }
+            \\def add (m n : Nat) : Nat := match m { | zero => n, | succ k => Nat.succ (add k n) }
+            \\def step_phase (p : Phase) (e : Ev) : Phase :=
+            \\    match p, e {
+            \\        | .idle, .start => Phase.busy,
+            \\        | .busy, .finish => Phase.done,
+            \\        | .done, _ => Phase.done,
+            \\        | _, _ => p
+            \\    }
+            \\def step_box (b : Box) (e : Ev) : Box :=
+            \\    let next_p := step_phase (Box.phase b) e;
+            \\    { b with phase := next_p, ticks := add (Box.ticks b) 1 }
+            \\def run_box (b : Box) (es : List Ev) : Box :=
+            \\    match es {
+            \\        | nil => b,
+            \\        | cons e rest => run_box (step_box b e) rest
+            \\    }
+            \\def run_phases (p : Phase) (es : List Ev) : Phase :=
+            \\    match es {
+            \\        | nil => p,
+            \\        | cons e rest => run_phases (step_phase p e) rest
+            \\    }
+            \\def toggle_ok (b : Bool) : Nat := if b then 2 else 5
+            \\theorem done_absorbing (e : Ev) : Eq (step_phase Phase.done e) Phase.done {
+            \\    cases e <;> rfl
+            \\}
+            \\theorem done_stays (es : List Ev) : Eq (run_phases Phase.done es) Phase.done {
+            \\    induction es;
+            \\    { rfl }
+            \\    { intros e rest ih; unfold run_phases; rw [done_absorbing e]; exact ih }
+            \\}
+            \\theorem busy_needs_start (p : Phase) (e : Ev) (h1 : Not (Eq p Phase.busy)) (h2 : Eq (step_phase p e) Phase.busy)
+            \\    : Eq e Ev.start
+            \\{
+            \\    cases p <;> { cases e <;> { intros h1' h2'; simp_all } }
+            \\}
+            \\theorem split_if_demo (b : Bool) : Or (Eq (toggle_ok b) 2) (Eq (toggle_ok b) 5) {
+            \\    unfold toggle_ok;
+            \\    split;
+            \\    { left; rfl }
+            \\    { right; rfl }
+            \\}
+            \\theorem by_cases_subst_demo (x y : Phase) (h : Eq x y) : Eq (step_phase x Ev.start) (step_phase y Ev.start) {
+            \\    subst h;
+            \\    rfl
+            \\}
+            \\theorem cases_expr_demo (p : Phase) (e : Ev) (h : Eq (step_phase p e) Phase.done) : Eq (step_phase (step_phase p e) Ev.start) Phase.done {
+            \\    cases hs : step_phase p e;
+            \\    { simp_all }
+            \\    { simp_all }
+            \\    { rfl }
+            \\}
+            \\theorem decide_enum_all (e : Ev) : Eq (step_phase Phase.done e) Phase.done {
+            \\    decide
+            \\}
+            \\def sample_box : Box := run_box (Box { phase := Phase.idle, ticks := 0, active := Bool.true }) [Ev.start, Ev.finish]
+        ;
+        let rep = cic::check_cic_source(var r, src);
+        testing::expect(rep.ok);
+        testing::expect(rep.decls_checked >= 20);
+
+        let ev = cic::eval_cic_source(var r, src, "sample_box", 0, 0);
+        testing::expect(ev.ok);
+        testing::expect(mem::equal_bytes(ev.json_out.as_bytes(), "{\"phase\":\"done\",\"ticks\":2,\"active\":true}"));
+
+        let ev_opt = cic::eval_cic_source(var r, src, "Option.some Nat (toggle_ok Bool.false)", 0, 0);
+        testing::expect(ev_opt.ok);
+        testing::expect(mem::equal_bytes(ev_opt.json_out.as_bytes(), "5"));
+
+        let bad_decide =
+            \\module BadDecide
+            \\inductive False : Prop {}
+            \\inductive Eq {A : Type} (x : A) : A -> Prop { refl : Eq x x }
+            \\inductive Bool : Type { false : Bool, true : Bool }
+            \\theorem bad : Eq Bool.true Bool.false { decide }
+        ;
+        testing::expect(!cic::check_cic_source(var r, bad_decide).ok);
+    }
+}
+
+test "Phase C1 CIC omega linear arithmetic and eval-cic Z/Str" {
+    region r(mem::page_backing()) {
+        let io_h = io::blocking();
+        let loaded = loader::load_with_includes_result(io_h, var r, "lib/std/int.koto");
+        testing::expect(loaded.ok);
+        var src = string::from_bytes(var r, loaded.content.as_bytes());
+        src.append_bytes(var r,
+            \\
+            \\theorem omega_z_balance (s t amt : Z)
+            \\    : Eq (z_add (z_sub s amt) (z_add t amt)) (z_add s t)
+            \\{
+            \\    omega
+            \\}
+            \\theorem omega_z_trans (a b c : Z) (h1 : ZLe a b) (h2 : ZLe b c) : ZLe a c {
+            \\    omega
+            \\}
+            \\theorem omega_z_strict (a b c : Z) (h1 : ZLt a b) (h2 : ZLe b c) : ZLt a c {
+            \\    omega
+            \\}
+            \\theorem omega_z_contra (a b : Z) (h1 : ZLe a b) (h2 : ZLt b a) : False {
+            \\    omega
+            \\}
+            \\theorem omega_z_ne_lt (a b : Z) (h1 : ZLe a b) (h2 : Not (Eq a b)) : ZLt a b {
+            \\    omega
+            \\}
+            \\theorem omega_nat_arith (a b c : Nat) (h1 : NatLe a b) (h2 : NatLt b c) : NatLt a c {
+            \\    omega
+            \\}
+            \\theorem omega_nat_eq (a b : Nat) : Eq (add a (add b 3)) (add 3 (add b a)) {
+            \\    omega
+            \\}
+            \\structure Summary : Type { label : Str, total : Z, items : List Z }
+            \\def sample_summary : Summary := Summary { label := "ok", total := z_add 1000 (-263), items := [1000, -263, 737] }
+        );
+        let ev = cic::eval_cic_source(var r, src.as_bytes(), "sample_summary", 0, 0);
+        testing::expect(ev.ok);
+        testing::expect(mem::equal_bytes(ev.json_out.as_bytes(), "{\"label\":\"ok\",\"total\":737,\"items\":[1000,-263,737]}"));
+
+        var bad_src = string::from_bytes(var r, loaded.content.as_bytes());
+        bad_src.append_bytes(var r,
+            \\
+            \\theorem omega_bad (a b : Z) (h : ZLe a b) : ZLt a b { omega }
+        );
+        testing::expect(!cic::check_cic_source(var r, bad_src.as_bytes()).ok);
+    }
+}

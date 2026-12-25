@@ -214,7 +214,9 @@ fn expand_itf_path(var r: mem::Region, pattern: []u8, seq: i64, total: i64) -> s
 
 fn print_usage(handle: Io) -> io::Error!void {
     try io::write_stdout_line(handle, "Usage:");
-    try io::write_stdout_line(handle, "  koto check          <file.koto> [--jobs N] [--max-liveness-edges N] [--html <out.html>] [--cert <out.json>] [--mermaid] [--allow-truncated]");
+    try io::write_stdout_line(handle, "  koto check          <file.koto> [--jobs N] [--fuel N] [--max-liveness-edges N] [--html <out.html>] [--cert <out.json>] [--mermaid] [--allow-truncated]");
+    try io::write_stdout_line(handle, "  koto prove          <file.koto> [--fuel N] [--cert <out.json>]");
+    try io::write_stdout_line(handle, "  koto eval-cic       <file.koto> <expr> [--fuel N] [--eval-fuel N] [-o <out.json>]");
     try io::write_stdout_line(handle, "  koto test           <file.koto> [--filter <substr>]");
     try io::write_stdout_line(handle, "  koto suite          <manifest.txt> [--target <name>]... [--max-liveness-edges N] [--allow-truncated] [target...]");
     try io::write_stdout_line(handle, "  koto discover       <file.koto> [--jobs N] [--cert <out.json>] [--emit-num <out.koto>]");
@@ -533,7 +535,8 @@ fn main() -> io::Error!process::ExitStatus {
             return process::ExitStatus::Specific(1);
         }
 
-        let is_check = mem::equal_bytes(cmd_bytes, "check");
+        let is_check = mem::equal_bytes(cmd_bytes, "check") or mem::equal_bytes(cmd_bytes, "prove");
+        let is_eval_cic = mem::equal_bytes(cmd_bytes, "eval-cic");
         let is_test = mem::equal_bytes(cmd_bytes, "test");
         let is_discover = mem::equal_bytes(cmd_bytes, "discover");
         let is_trace = mem::equal_bytes(cmd_bytes, "trace");
@@ -541,7 +544,7 @@ fn main() -> io::Error!process::ExitStatus {
         let is_smt2 = mem::equal_bytes(cmd_bytes, "smt2");
         let is_cert = mem::equal_bytes(cmd_bytes, "export-cert");
         var start_idx: i64 = 0;
-        if is_check or is_test or is_discover or is_trace or is_sim or is_smt2 or is_cert {
+        if is_check or is_eval_cic or is_test or is_discover or is_trace or is_sim or is_smt2 or is_cert {
             start_idx = 1;
         } else if !mem::ends_with(cmd_bytes, ".koto") and !mem::ends_with(cmd_bytes, ".kspec") {
             try io::write_stderr(handle, "error: unknown subcommand ");
@@ -551,6 +554,9 @@ fn main() -> io::Error!process::ExitStatus {
         }
 
         var spec_path = string::new(var r);
+        var eval_expr = string::new(var r);
+        var cic_fuel: i64 = 0;
+        var cic_eval_fuel: i64 = 0;
         var html_path = string::new(var r);
         var cert_path = string::new(var r);
         var emit_num_path = string::new(var r);
@@ -776,6 +782,40 @@ fn main() -> io::Error!process::ExitStatus {
                 emit_mermaid = true;
             } else if mem::equal_bytes(s, "--allow-truncated") {
                 allow_truncated = true;
+            } else if mem::equal_bytes(s, "--fuel") {
+                i = i + 1;
+                if argv.at(i) |fv| {
+                    if parse_strict_i64(fv.as_bytes()) |v| {
+                        if v < 1 {
+                            try io::write_stderr_line(handle, "error: --fuel must be at least 1");
+                            return process::ExitStatus::Specific(2);
+                        }
+                        cic_fuel = v;
+                    } else {
+                        try io::write_stderr_line(handle, "error: invalid integer for --fuel");
+                        return process::ExitStatus::Specific(2);
+                    }
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --fuel");
+                    return process::ExitStatus::Specific(2);
+                }
+            } else if mem::equal_bytes(s, "--eval-fuel") {
+                i = i + 1;
+                if argv.at(i) |fv| {
+                    if parse_strict_i64(fv.as_bytes()) |v| {
+                        if v < 1 {
+                            try io::write_stderr_line(handle, "error: --eval-fuel must be at least 1");
+                            return process::ExitStatus::Specific(2);
+                        }
+                        cic_eval_fuel = v;
+                    } else {
+                        try io::write_stderr_line(handle, "error: invalid integer for --eval-fuel");
+                        return process::ExitStatus::Specific(2);
+                    }
+                } else {
+                    try io::write_stderr_line(handle, "error: missing argument for --eval-fuel");
+                    return process::ExitStatus::Specific(2);
+                }
             } else if mem::equal_bytes(s, "--max-liveness-edges") {
                 i = i + 1;
                 if argv.at(i) |mv| {
@@ -794,12 +834,15 @@ fn main() -> io::Error!process::ExitStatus {
                 try io::write_stderr_line(handle, s);
                 return process::ExitStatus::Specific(2);
             } else {
-                if spec_path.len() > 0 {
+                if spec_path.len() == 0 {
+                    spec_path.append_bytes(var r, s);
+                } else if is_eval_cic and eval_expr.len() == 0 {
+                    eval_expr.append_bytes(var r, s);
+                } else {
                     try io::write_stderr(handle, "error: unexpected positional argument ");
                     try io::write_stderr_line(handle, s);
                     return process::ExitStatus::Specific(2);
                 }
-                spec_path.append_bytes(var r, s);
             }
             i = i + 1;
         }
@@ -822,9 +865,37 @@ fn main() -> io::Error!process::ExitStatus {
             try io::write_stderr_line(handle, "error: input file is not a `discover` specification");
             return process::ExitStatus::Specific(2);
         }
+        if is_eval_cic {
+            if eval_expr.len() == 0 {
+                try io::write_stderr_line(handle, "error: eval-cic requires <file.koto> <expr>");
+                return process::ExitStatus::Specific(2);
+            }
+            if !cic::is_cic_source(src_bytes) {
+                try io::write_stderr_line(handle, "error: input file is not a CIC specification");
+                return process::ExitStatus::Specific(2);
+            }
+            let erep = cic::eval_cic_source(var r, src_bytes, eval_expr.as_bytes(), cic_fuel, cic_eval_fuel);
+            if !erep.ok {
+                try io::write_stderr(handle, "eval-cic error: ");
+                try io::write_stderr_line(handle, erep.error_msg.as_bytes());
+                return process::ExitStatus::Specific(1);
+            }
+            if out_path.len() > 0 {
+                var fbuf = string::from_bytes(var r, erep.json_out.as_bytes());
+                fbuf.append_byte(var r, 10);
+                if fs::write_file(handle, out_path.as_bytes(), fbuf.as_bytes()) {
+                    return process::ExitStatus::Specific(0);
+                } else |_| {
+                    try io::write_stderr_line(handle, "error: failed to write eval-cic JSON");
+                    return process::ExitStatus::Specific(2);
+                }
+            }
+            try io::write_stdout_line(handle, erep.json_out.as_bytes());
+            return process::ExitStatus::Specific(0);
+        }
         if cic::is_cic_source(src_bytes) {
             let t0 = time::monotonic_millis(handle);
-            let crep = cic::check_cic_source(var r, src_bytes);
+            let crep = cic::check_cic_source_with_fuel(var r, src_bytes, cic_fuel);
             let elapsed = time::monotonic_millis(handle) - t0;
             if is_cert {
                 if !crep.ok {

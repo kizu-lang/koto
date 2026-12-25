@@ -1,0 +1,1853 @@
+module StdInt
+
+import std.data
+
+inductive Pos : Type {
+    xH : Pos,
+    xO : Pos -> Pos,
+    xI : Pos -> Pos
+}
+
+inductive Z : Type {
+    Z0 : Z,
+    Zpos : Pos -> Z,
+    Zneg : Pos -> Z
+}
+
+def Int : Type := Z
+
+inductive Str : Type {
+    empty : Str,
+    cons : Z -> Str -> Str
+}
+
+def pos_succ (p : Pos) : Pos :=
+    match p {
+        | xH => Pos.xO Pos.xH,
+        | xO p' => Pos.xI p',
+        | xI p' => Pos.xO (pos_succ p')
+    }
+
+def pos_pred_double (p : Pos) : Pos :=
+    match p {
+        | xH => Pos.xH,
+        | xO p' => Pos.xI (pos_pred_double p'),
+        | xI p' => Pos.xI (Pos.xO p')
+    }
+
+def pos_add_c (c : Bool) (p q : Pos) : Pos :=
+    match p {
+        | xH => match c {
+            | false => pos_succ q,
+            | true => pos_succ (pos_succ q)
+        },
+        | xO p' => match q {
+            | xH => match c {
+                | false => Pos.xI p',
+                | true => Pos.xO (pos_succ p')
+            },
+            | xO q' => match c {
+                | false => Pos.xO (pos_add_c Bool.false p' q'),
+                | true => Pos.xI (pos_add_c Bool.false p' q')
+            },
+            | xI q' => match c {
+                | false => Pos.xI (pos_add_c Bool.false p' q'),
+                | true => Pos.xO (pos_add_c Bool.true p' q')
+            }
+        },
+        | xI p' => match q {
+            | xH => match c {
+                | false => Pos.xO (pos_succ p'),
+                | true => Pos.xI (pos_succ p')
+            },
+            | xO q' => match c {
+                | false => Pos.xI (pos_add_c Bool.false p' q'),
+                | true => Pos.xO (pos_add_c Bool.true p' q')
+            },
+            | xI q' => match c {
+                | false => Pos.xO (pos_add_c Bool.true p' q'),
+                | true => Pos.xI (pos_add_c Bool.true p' q')
+            }
+        }
+    }
+
+def pos_add (p q : Pos) : Pos := pos_add_c Bool.false p q
+
+def pos_mul (p q : Pos) : Pos :=
+    match p {
+        | xH => q,
+        | xO p' => Pos.xO (pos_mul p' q),
+        | xI p' => pos_add q (Pos.xO (pos_mul p' q))
+    }
+
+def pos_to_nat (p : Pos) : Nat :=
+    match p {
+        | xH => Nat.succ Nat.zero,
+        | xO p' => add (pos_to_nat p') (pos_to_nat p'),
+        | xI p' => Nat.succ (add (pos_to_nat p') (pos_to_nat p'))
+    }
+
+def bool_to_nat (b : Bool) : Nat :=
+    match b {
+        | false => Nat.zero,
+        | true => Nat.succ Nat.zero
+    }
+
+def z_neg (z : Z) : Z :=
+    match z {
+        | Z0 => Z.Z0,
+        | Zpos p => Z.Zneg p,
+        | Zneg p => Z.Zpos p
+    }
+
+def z_double (z : Z) : Z :=
+    match z {
+        | Z0 => Z.Z0,
+        | Zpos p => Z.Zpos (Pos.xO p),
+        | Zneg p => Z.Zneg (Pos.xO p)
+    }
+
+def z_succ_double (z : Z) : Z :=
+    match z {
+        | Z0 => Z.Zpos Pos.xH,
+        | Zpos p => Z.Zpos (Pos.xI p),
+        | Zneg p => Z.Zneg (pos_pred_double p)
+    }
+
+def z_pred_double (z : Z) : Z :=
+    match z {
+        | Z0 => Z.Zneg Pos.xH,
+        | Zpos p => Z.Zpos (pos_pred_double p),
+        | Zneg p => Z.Zneg (Pos.xI p)
+    }
+
+def z_pos_sub (p q : Pos) : Z :=
+    match p, q {
+        | xH, xH => Z.Z0,
+        | xH, xO q' => Z.Zneg (pos_pred_double q'),
+        | xH, xI q' => Z.Zneg (Pos.xO q'),
+        | xO p', xH => Z.Zpos (pos_pred_double p'),
+        | xO p', xO q' => z_double (z_pos_sub p' q'),
+        | xO p', xI q' => z_pred_double (z_pos_sub p' q'),
+        | xI p', xH => Z.Zpos (Pos.xO p'),
+        | xI p', xO q' => z_succ_double (z_pos_sub p' q'),
+        | xI p', xI q' => z_double (z_pos_sub p' q')
+    }
+
+def z_add (x y : Z) : Z :=
+    match x, y {
+        | Z0, _ => y,
+        | _, Z0 => x,
+        | Zpos p, Zpos q => Z.Zpos (pos_add p q),
+        | Zpos p, Zneg q => z_pos_sub p q,
+        | Zneg p, Zpos q => z_pos_sub q p,
+        | Zneg p, Zneg q => Z.Zneg (pos_add p q)
+    }
+
+def z_sub (x y : Z) : Z := z_add x (z_neg y)
+
+def z_mul (x y : Z) : Z :=
+    match x, y {
+        | Z0, _ => Z.Z0,
+        | _, Z0 => Z.Z0,
+        | Zpos p, Zpos q => Z.Zpos (pos_mul p q),
+        | Zpos p, Zneg q => Z.Zneg (pos_mul p q),
+        | Zneg p, Zpos q => Z.Zneg (pos_mul p q),
+        | Zneg p, Zneg q => Z.Zpos (pos_mul p q)
+    }
+
+def z_nonneg_bool (z : Z) : Bool :=
+    match z {
+        | Z0 => Bool.true,
+        | Zpos _ => Bool.true,
+        | Zneg _ => Bool.false
+    }
+
+def z_pos_bool (z : Z) : Bool :=
+    match z {
+        | Z0 => Bool.false,
+        | Zpos _ => Bool.true,
+        | Zneg _ => Bool.false
+    }
+
+def z_is_zero (z : Z) : Bool :=
+    match z {
+        | Z0 => Bool.true,
+        | Zpos _ => Bool.false,
+        | Zneg _ => Bool.false
+    }
+
+def z_le_bool (x y : Z) : Bool := z_nonneg_bool (z_sub y x)
+
+def z_lt_bool (x y : Z) : Bool := z_pos_bool (z_sub y x)
+
+def z_beq (x y : Z) : Bool := z_is_zero (z_sub x y)
+
+def ZLe (a b : Z) : Prop := Eq (z_le_bool a b) Bool.true
+
+def ZLt (a b : Z) : Prop := ZLe (z_add a (Z.Zpos Pos.xH)) b
+
+def nat_to_z (n : Nat) : Z :=
+    match n {
+        | zero => Z.Z0,
+        | succ k => z_add (nat_to_z k) (Z.Zpos Pos.xH)
+    }
+
+def list_sum_z (xs : List Z) : Z :=
+    match xs {
+        | nil => Z.Z0,
+        | cons x tl => z_add x (list_sum_z tl)
+    }
+
+def pos_div_mod_step (d : Z) (bit : Z) (qr : Prod Z Z) : Prod Z Z :=
+    let r1 := z_add (z_double (snd qr)) bit;
+    if z_le_bool d r1 then
+        Prod { fst := z_succ_double (fst qr), snd := z_sub r1 d }
+    else
+        Prod { fst := z_double (fst qr), snd := r1 }
+
+def pos_div_mod (p : Pos) (d : Z) : Prod Z Z :=
+    match p {
+        | xH => pos_div_mod_step d (Z.Zpos Pos.xH) (Prod { fst := Z.Z0, snd := Z.Z0 }),
+        | xO p' => pos_div_mod_step d Z.Z0 (pos_div_mod p' d),
+        | xI p' => pos_div_mod_step d (Z.Zpos Pos.xH) (pos_div_mod p' d)
+    }
+
+def z_div_mod_nonneg (a d : Z) : Prod Z Z :=
+    match a {
+        | Z0 => Prod { fst := Z.Z0, snd := Z.Z0 },
+        | Zpos p => pos_div_mod p d,
+        | Zneg _ => Prod { fst := Z.Z0, snd := Z.Z0 }
+    }
+
+def z_mod_nonneg (a d : Z) : Z := snd (z_div_mod_nonneg a d)
+
+def z_div_nonneg (a d : Z) : Z := fst (z_div_mod_nonneg a d)
+
+def pos_take_bits (n : Nat) (p : Pos) : Z :=
+    match n {
+        | zero => Z.Z0,
+        | succ k => match p {
+            | xH => Z.Zpos Pos.xH,
+            | xO p' => z_double (pos_take_bits k p'),
+            | xI p' => z_succ_double (pos_take_bits k p')
+        }
+    }
+
+def z_take_bits (n : Nat) (z : Z) : Z :=
+    match z {
+        | Z0 => Z.Z0,
+        | Zpos p => pos_take_bits n p,
+        | Zneg _ => Z.Z0
+    }
+
+def z_to_nat (z : Z) : Nat :=
+    match z {
+        | Z0 => Nat.zero,
+        | Zpos p => pos_to_nat p,
+        | Zneg _ => Nat.zero
+    }
+
+theorem pos_to_nat_pos (p : Pos) : NatLt Nat.zero (pos_to_nat p) {
+    induction p;
+    { rfl }
+    { intros p' ih;
+      have h1 : NatLe (Nat.succ Nat.zero) (add (pos_to_nat p') (pos_to_nat p')) :=
+          nat_leb_add_compat (Nat.succ Nat.zero) (pos_to_nat p') Nat.zero (pos_to_nat p') ih (nat_leb_zero (pos_to_nat p'));
+      rw [add_zero_right (Nat.succ Nat.zero)] at h1;
+      exact h1 }
+    { intros p' _; rfl }
+}
+
+theorem pos_to_nat_ne_zero (p : Pos) (h : Eq (pos_to_nat p) Nat.zero) : False {
+    have hlt : NatLt Nat.zero (pos_to_nat p) := pos_to_nat_pos p;
+    rw [h] at hlt;
+    simp_all
+}
+
+theorem pos_to_nat_succ (p : Pos) : Eq (pos_to_nat (pos_succ p)) (Nat.succ (pos_to_nat p)) {
+    induction p;
+    { rfl }
+    { intros p' _; rfl }
+    { intros p' ih;
+      unfold pos_succ;
+      unfold pos_to_nat;
+      rw [ih, add_succ_right (pos_to_nat p') (pos_to_nat p')];
+      rfl }
+}
+
+theorem pos_to_nat_pred_double (p : Pos)
+    : Eq (Nat.succ (pos_to_nat (pos_pred_double p))) (add (pos_to_nat p) (pos_to_nat p))
+{
+    induction p;
+    { rfl }
+    { intros p' ih;
+      unfold pos_pred_double;
+      unfold pos_to_nat;
+      rw [<- add_succ_right (pos_to_nat (pos_pred_double p')) (pos_to_nat (pos_pred_double p'))];
+      have h2 : Eq (add (Nat.succ (pos_to_nat (pos_pred_double p'))) (Nat.succ (pos_to_nat (pos_pred_double p'))))
+                   (add (add (pos_to_nat p') (pos_to_nat p')) (add (pos_to_nat p') (pos_to_nat p'))) {
+          rw [ih]; rfl
+      };
+      exact h2 }
+    { intros p' _;
+      unfold pos_pred_double;
+      unfold pos_to_nat;
+      rw [add_succ_right (add (pos_to_nat p') (pos_to_nat p')) (add (pos_to_nat p') (pos_to_nat p'))];
+      rfl }
+}
+
+theorem pos_to_nat_add_c (p : Pos) (c : Bool) (q : Pos)
+    : Eq (pos_to_nat (pos_add_c c p q)) (add (pos_to_nat p) (add (pos_to_nat q) (bool_to_nat c)))
+{
+    induction p generalizing c q;
+    { intros c' q';
+      cases c';
+      { unfold pos_add_c;
+        rw [pos_to_nat_succ q', add_zero_right (pos_to_nat q')];
+        rfl }
+      { unfold pos_add_c;
+        rw [pos_to_nat_succ (pos_succ q'), pos_to_nat_succ q', add_succ_right (pos_to_nat q') Nat.zero, add_zero_right (pos_to_nat q')];
+        rfl } }
+    { intros p' ih c' q';
+      cases q';
+      { cases c';
+        { unfold pos_add_c;
+          unfold pos_to_nat;
+          rw [add_zero_right (Nat.succ Nat.zero), add_succ_right (add (pos_to_nat p') (pos_to_nat p')) Nat.zero, add_zero_right (add (pos_to_nat p') (pos_to_nat p'))];
+          rfl }
+        { unfold pos_add_c;
+          unfold pos_to_nat;
+          rw [pos_to_nat_succ p', add_succ_right (pos_to_nat p') (pos_to_nat p'),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat p')) (Nat.succ Nat.zero),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat p')) Nat.zero,
+              add_zero_right (add (pos_to_nat p') (pos_to_nat p'))];
+          rfl } }
+      { intro q'';
+        cases c';
+        { unfold pos_add_c;
+          unfold pos_to_nat;
+          rw [ih Bool.false q'', add_zero_right (pos_to_nat q''), add_zero_right (add (pos_to_nat q'') (pos_to_nat q'')),
+              add_assoc (pos_to_nat p') (pos_to_nat q'') (add (pos_to_nat p') (pos_to_nat q'')),
+              add_left_comm (pos_to_nat q'') (pos_to_nat p') (pos_to_nat q''),
+              <- add_assoc (pos_to_nat p') (pos_to_nat p') (add (pos_to_nat q'') (pos_to_nat q''))];
+          rfl }
+        { unfold pos_add_c;
+          unfold pos_to_nat;
+          rw [ih Bool.false q'', add_zero_right (pos_to_nat q''),
+              add_succ_right (add (pos_to_nat q'') (pos_to_nat q'')) Nat.zero,
+              add_zero_right (add (pos_to_nat q'') (pos_to_nat q'')),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat p')) (add (pos_to_nat q'') (pos_to_nat q'')),
+              add_assoc (pos_to_nat p') (pos_to_nat q'') (add (pos_to_nat p') (pos_to_nat q'')),
+              add_left_comm (pos_to_nat q'') (pos_to_nat p') (pos_to_nat q''),
+              <- add_assoc (pos_to_nat p') (pos_to_nat p') (add (pos_to_nat q'') (pos_to_nat q''))];
+          rfl } }
+      { intro q'';
+        cases c';
+        { unfold pos_add_c;
+          unfold pos_to_nat;
+          rw [ih Bool.false q'', add_zero_right (pos_to_nat q''),
+              add_zero_right (Nat.succ (add (pos_to_nat q'') (pos_to_nat q''))),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat p')) (add (pos_to_nat q'') (pos_to_nat q'')),
+              add_assoc (pos_to_nat p') (pos_to_nat q'') (add (pos_to_nat p') (pos_to_nat q'')),
+              add_left_comm (pos_to_nat q'') (pos_to_nat p') (pos_to_nat q''),
+              <- add_assoc (pos_to_nat p') (pos_to_nat p') (add (pos_to_nat q'') (pos_to_nat q''))];
+          rfl }
+        { unfold pos_add_c;
+          unfold pos_to_nat;
+          rw [ih Bool.true q'',
+              add_succ_right (pos_to_nat q'') Nat.zero, add_zero_right (pos_to_nat q''),
+              add_succ_right (pos_to_nat p') (pos_to_nat q''),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat q'')) (add (pos_to_nat p') (pos_to_nat q'')),
+              add_succ_right (add (pos_to_nat q'') (pos_to_nat q'')) Nat.zero,
+              add_zero_right (add (pos_to_nat q'') (pos_to_nat q'')),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat p')) (Nat.succ (add (pos_to_nat q'') (pos_to_nat q''))),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat p')) (add (pos_to_nat q'') (pos_to_nat q'')),
+              add_assoc (pos_to_nat p') (pos_to_nat q'') (add (pos_to_nat p') (pos_to_nat q'')),
+              add_left_comm (pos_to_nat q'') (pos_to_nat p') (pos_to_nat q''),
+              <- add_assoc (pos_to_nat p') (pos_to_nat p') (add (pos_to_nat q'') (pos_to_nat q''))];
+          rfl } } }
+    { intros p' ih c' q';
+      cases q';
+      { cases c';
+        { unfold pos_add_c;
+          unfold pos_to_nat;
+          rw [pos_to_nat_succ p', add_zero_right (Nat.succ Nat.zero),
+              add_succ_right (pos_to_nat p') (pos_to_nat p'),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat p')) Nat.zero,
+              add_zero_right (add (pos_to_nat p') (pos_to_nat p'))];
+          rfl }
+        { unfold pos_add_c;
+          unfold pos_to_nat;
+          rw [pos_to_nat_succ p',
+              add_succ_right (pos_to_nat p') (pos_to_nat p'),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat p')) (Nat.succ Nat.zero),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat p')) Nat.zero,
+              add_zero_right (add (pos_to_nat p') (pos_to_nat p'))];
+          rfl } }
+      { intro q'';
+        cases c';
+        { unfold pos_add_c;
+          unfold pos_to_nat;
+          rw [ih Bool.false q'', add_zero_right (pos_to_nat q''),
+              add_zero_right (add (pos_to_nat q'') (pos_to_nat q'')),
+              add_assoc (pos_to_nat p') (pos_to_nat q'') (add (pos_to_nat p') (pos_to_nat q'')),
+              add_left_comm (pos_to_nat q'') (pos_to_nat p') (pos_to_nat q''),
+              <- add_assoc (pos_to_nat p') (pos_to_nat p') (add (pos_to_nat q'') (pos_to_nat q''))];
+          rfl }
+        { unfold pos_add_c;
+          unfold pos_to_nat;
+          rw [ih Bool.true q'',
+              add_succ_right (pos_to_nat q'') Nat.zero, add_zero_right (pos_to_nat q''),
+              add_succ_right (pos_to_nat p') (pos_to_nat q''),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat q'')) (add (pos_to_nat p') (pos_to_nat q'')),
+              add_succ_right (add (pos_to_nat q'') (pos_to_nat q'')) Nat.zero,
+              add_zero_right (add (pos_to_nat q'') (pos_to_nat q'')),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat p')) (add (pos_to_nat q'') (pos_to_nat q'')),
+              add_assoc (pos_to_nat p') (pos_to_nat q'') (add (pos_to_nat p') (pos_to_nat q'')),
+              add_left_comm (pos_to_nat q'') (pos_to_nat p') (pos_to_nat q''),
+              <- add_assoc (pos_to_nat p') (pos_to_nat p') (add (pos_to_nat q'') (pos_to_nat q''))];
+          rfl } }
+      { intro q'';
+        cases c';
+        { unfold pos_add_c;
+          unfold pos_to_nat;
+          rw [ih Bool.true q'',
+              add_succ_right (pos_to_nat q'') Nat.zero, add_zero_right (pos_to_nat q''),
+              add_succ_right (pos_to_nat p') (pos_to_nat q''),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat q'')) (add (pos_to_nat p') (pos_to_nat q'')),
+              add_zero_right (Nat.succ (add (pos_to_nat q'') (pos_to_nat q''))),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat p')) (add (pos_to_nat q'') (pos_to_nat q'')),
+              add_assoc (pos_to_nat p') (pos_to_nat q'') (add (pos_to_nat p') (pos_to_nat q'')),
+              add_left_comm (pos_to_nat q'') (pos_to_nat p') (pos_to_nat q''),
+              <- add_assoc (pos_to_nat p') (pos_to_nat p') (add (pos_to_nat q'') (pos_to_nat q''))];
+          rfl }
+        { unfold pos_add_c;
+          unfold pos_to_nat;
+          rw [ih Bool.true q'',
+              add_succ_right (pos_to_nat q'') Nat.zero, add_zero_right (pos_to_nat q''),
+              add_succ_right (pos_to_nat p') (pos_to_nat q''),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat q'')) (add (pos_to_nat p') (pos_to_nat q'')),
+              add_succ_right (add (pos_to_nat q'') (pos_to_nat q'')) Nat.zero,
+              add_zero_right (add (pos_to_nat q'') (pos_to_nat q'')),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat p')) (Nat.succ (add (pos_to_nat q'') (pos_to_nat q''))),
+              add_succ_right (add (pos_to_nat p') (pos_to_nat p')) (add (pos_to_nat q'') (pos_to_nat q'')),
+              add_assoc (pos_to_nat p') (pos_to_nat q'') (add (pos_to_nat p') (pos_to_nat q'')),
+              add_left_comm (pos_to_nat q'') (pos_to_nat p') (pos_to_nat q''),
+              <- add_assoc (pos_to_nat p') (pos_to_nat p') (add (pos_to_nat q'') (pos_to_nat q''))];
+          rfl } } }
+}
+
+theorem pos_to_nat_add (p q : Pos) : Eq (pos_to_nat (pos_add p q)) (add (pos_to_nat p) (pos_to_nat q)) {
+    unfold pos_add;
+    rw [pos_to_nat_add_c p Bool.false q, add_zero_right (pos_to_nat q)];
+    rfl
+}
+
+theorem pos_to_nat_mul (p q : Pos) : Eq (pos_to_nat (pos_mul p q)) (mul (pos_to_nat p) (pos_to_nat q)) {
+    induction p;
+    { rw [mul_one_left (pos_to_nat q)]; rfl }
+    { intros p' ih;
+      unfold pos_mul;
+      unfold pos_to_nat;
+      rw [ih, mul_add_right (pos_to_nat p') (pos_to_nat p') (pos_to_nat q)];
+      rfl }
+    { intros p' ih;
+      unfold pos_mul;
+      rw [pos_to_nat_add q (Pos.xO (pos_mul p' q))];
+      unfold pos_to_nat;
+      rw [ih, mul_add_right (pos_to_nat p') (pos_to_nat p') (pos_to_nat q)];
+      rfl }
+}
+
+theorem pos_to_nat_inj (p q : Pos) (h : Eq (pos_to_nat p) (pos_to_nat q)) : Eq p q {
+    induction p generalizing q;
+    { intro q';
+      cases q';
+      { intro _; rfl }
+      { intros q'' h0;
+        exact ex_falso (nat_double_ne_succ_double (pos_to_nat q'') Nat.zero (eq_symm h0)) }
+      { intros q'' h0;
+        have hz : Eq Nat.zero (add (pos_to_nat q'') (pos_to_nat q'')) := succ_inj h0;
+        have hlt : NatLt Nat.zero (add (pos_to_nat q'') (pos_to_nat q'')) :=
+            nat_leb_add_compat (Nat.succ Nat.zero) (pos_to_nat q'') Nat.zero (pos_to_nat q'')
+                (pos_to_nat_pos q'') (nat_leb_zero (pos_to_nat q''));
+        rw [add_zero_right (Nat.succ Nat.zero)] at hlt;
+        rw [<- hz] at hlt;
+        simp_all } }
+    { intros p' ih q';
+      cases q';
+      { intro h0;
+        exact ex_falso (nat_double_ne_succ_double (pos_to_nat p') Nat.zero h0) }
+      { intros q'' h0;
+        rw [ih q'' (nat_double_inj (pos_to_nat p') (pos_to_nat q'') h0)];
+        rfl }
+      { intros q'' h0;
+        exact ex_falso (nat_double_ne_succ_double (pos_to_nat p') (pos_to_nat q'') h0) } }
+    { intros p' ih q';
+      cases q';
+      { intro h0;
+        have hz : Eq (add (pos_to_nat p') (pos_to_nat p')) Nat.zero := succ_inj h0;
+        have hlt : NatLt Nat.zero (add (pos_to_nat p') (pos_to_nat p')) :=
+            nat_leb_add_compat (Nat.succ Nat.zero) (pos_to_nat p') Nat.zero (pos_to_nat p')
+                (pos_to_nat_pos p') (nat_leb_zero (pos_to_nat p'));
+        rw [add_zero_right (Nat.succ Nat.zero)] at hlt;
+        rw [hz] at hlt;
+        simp_all }
+      { intros q'' h0;
+        exact ex_falso (nat_double_ne_succ_double (pos_to_nat q'') (pos_to_nat p') (eq_symm h0)) }
+      { intros q'' h0;
+        rw [ih q'' (nat_double_inj (pos_to_nat p') (pos_to_nat q'') (succ_inj h0))];
+        rfl } }
+}
+
+def z_pos_part (z : Z) : Nat :=
+    match z {
+        | Z0 => Nat.zero,
+        | Zpos p => pos_to_nat p,
+        | Zneg _ => Nat.zero
+    }
+
+def z_neg_part (z : Z) : Nat :=
+    match z {
+        | Z0 => Nat.zero,
+        | Zpos _ => Nat.zero,
+        | Zneg p => pos_to_nat p
+    }
+
+def ZEqDiff (x y : Z) : Prop :=
+    Eq (add (z_pos_part x) (z_neg_part y)) (add (z_pos_part y) (z_neg_part x))
+
+theorem z_eq_of_diff (x y : Z) (h : ZEqDiff x y) : Eq x y {
+    cases x;
+    { cases y;
+      { intro _; rfl }
+      { intros q h0;
+        unfold ZEqDiff at h0;
+        rw [add_zero_right (pos_to_nat q)] at h0;
+        exact ex_falso (pos_to_nat_ne_zero q (eq_symm h0)) }
+      { intros q h0;
+        unfold ZEqDiff at h0;
+        exact ex_falso (pos_to_nat_ne_zero q h0) } }
+    { intro p;
+      cases y;
+      { intro h0;
+        unfold ZEqDiff at h0;
+        rw [add_zero_right (pos_to_nat p)] at h0;
+        exact ex_falso (pos_to_nat_ne_zero p h0) }
+      { intros q h0;
+        unfold ZEqDiff at h0;
+        rw [add_zero_right (pos_to_nat p), add_zero_right (pos_to_nat q)] at h0;
+        rw [pos_to_nat_inj p q h0];
+        rfl }
+      { intros q h0;
+        unfold ZEqDiff at h0;
+        have hlt : NatLt Nat.zero (add (pos_to_nat p) (pos_to_nat q)) :=
+            nat_leb_add_compat (Nat.succ Nat.zero) (pos_to_nat p) Nat.zero (pos_to_nat q)
+                (pos_to_nat_pos p) (nat_leb_zero (pos_to_nat q));
+        rw [add_zero_right (Nat.succ Nat.zero)] at hlt;
+        rw [h0] at hlt;
+        simp_all } }
+    { intro p;
+      cases y;
+      { intro h0;
+        unfold ZEqDiff at h0;
+        exact ex_falso (pos_to_nat_ne_zero p (eq_symm h0)) }
+      { intros q h0;
+        unfold ZEqDiff at h0;
+        have hlt : NatLt Nat.zero (add (pos_to_nat q) (pos_to_nat p)) :=
+            nat_leb_add_compat (Nat.succ Nat.zero) (pos_to_nat q) Nat.zero (pos_to_nat p)
+                (pos_to_nat_pos q) (nat_leb_zero (pos_to_nat p));
+        rw [add_zero_right (Nat.succ Nat.zero)] at hlt;
+        rw [<- h0] at hlt;
+        simp_all }
+      { intros q h0;
+        unfold ZEqDiff at h0;
+        rw [pos_to_nat_inj q p h0];
+        rfl } }
+}
+
+theorem z_double_diff (z : Z) (a b : Nat)
+    (h : Eq (add (z_pos_part z) b) (add a (z_neg_part z)))
+    : Eq (add (z_pos_part (z_double z)) (add b b)) (add (add a a) (z_neg_part (z_double z)))
+{
+    cases z;
+    { intro h0;
+      rw [add_zero_right a] at h0;
+      rw [add_zero_right (add a a), <- h0];
+      rfl }
+    { intros p h0;
+      unfold z_double;
+      unfold z_pos_part;
+      unfold z_neg_part;
+      unfold pos_to_nat;
+      rw [add_zero_right a] at h0;
+      rw [add_zero_right (add a a), add_assoc (pos_to_nat p) (pos_to_nat p) (add b b),
+          add_left_comm (pos_to_nat p) b b, <- add_assoc (pos_to_nat p) b (add (pos_to_nat p) b), h0];
+      rfl }
+    { intros p h0;
+      unfold z_double;
+      unfold z_pos_part;
+      unfold z_neg_part;
+      unfold pos_to_nat;
+      rw [add_assoc a a (add (pos_to_nat p) (pos_to_nat p)),
+          add_left_comm a (pos_to_nat p) (pos_to_nat p),
+          <- add_assoc a (pos_to_nat p) (add a (pos_to_nat p)), <- h0];
+      rfl }
+}
+
+theorem z_succ_double_diff (z : Z) (a b : Nat)
+    (h : Eq (add (z_pos_part z) b) (add a (z_neg_part z)))
+    : Eq (add (z_pos_part (z_succ_double z)) (add b b)) (add (Nat.succ (add a a)) (z_neg_part (z_succ_double z)))
+{
+    cases z;
+    { intro h0;
+      rw [add_zero_right a] at h0;
+      rw [add_zero_right (Nat.succ (add a a)), <- h0];
+      rfl }
+    { intros p h0;
+      unfold z_succ_double;
+      unfold z_pos_part;
+      unfold z_neg_part;
+      unfold pos_to_nat;
+      rw [add_zero_right a] at h0;
+      rw [add_zero_right (Nat.succ (add a a)),
+          add_assoc (pos_to_nat p) (pos_to_nat p) (add b b),
+          add_left_comm (pos_to_nat p) b b,
+          <- add_assoc (pos_to_nat p) b (add (pos_to_nat p) b), h0];
+      rfl }
+    { intros p h0;
+      unfold z_succ_double;
+      unfold z_pos_part;
+      unfold z_neg_part;
+      have hd : Eq (add (add b b) (Nat.succ Nat.zero))
+                   (add (Nat.succ (add a a)) (Nat.succ (pos_to_nat (pos_pred_double p)))) {
+          rw [pos_to_nat_pred_double p,
+              add_succ_right (add b b) Nat.zero, add_zero_right (add b b),
+              add_assoc a a (add (pos_to_nat p) (pos_to_nat p)),
+              add_left_comm a (pos_to_nat p) (pos_to_nat p),
+              <- add_assoc a (pos_to_nat p) (add a (pos_to_nat p)), <- h0];
+          rfl
+      };
+      rw [add_succ_right (add b b) Nat.zero, add_zero_right (add b b),
+          add_succ_right (Nat.succ (add a a)) (pos_to_nat (pos_pred_double p))] at hd;
+      exact succ_inj hd }
+}
+
+theorem z_pred_double_diff (z : Z) (a b : Nat)
+    (h : Eq (add (z_pos_part z) b) (add a (z_neg_part z)))
+    : Eq (add (z_pos_part (z_pred_double z)) (Nat.succ (add b b))) (add (add a a) (z_neg_part (z_pred_double z)))
+{
+    cases z;
+    { intro h0;
+      rw [add_zero_right a] at h0;
+      rw [add_succ_right (add a a) Nat.zero, add_zero_right (add a a), <- h0];
+      rfl }
+    { intros p h0;
+      unfold z_pred_double;
+      unfold z_pos_part;
+      unfold z_neg_part;
+      rw [add_zero_right a] at h0;
+      rw [add_zero_right (add a a), add_succ_right (pos_to_nat (pos_pred_double p)) (add b b)];
+      have hd : Eq (Nat.succ (add (pos_to_nat (pos_pred_double p)) (add b b)))
+                   (add (Nat.succ (pos_to_nat (pos_pred_double p))) (add b b)) { rfl };
+      rw [hd, pos_to_nat_pred_double p,
+          add_assoc (pos_to_nat p) (pos_to_nat p) (add b b),
+          add_left_comm (pos_to_nat p) b b,
+          <- add_assoc (pos_to_nat p) b (add (pos_to_nat p) b), h0];
+      rfl }
+    { intros p h0;
+      unfold z_pred_double;
+      unfold z_pos_part;
+      unfold z_neg_part;
+      unfold pos_to_nat;
+      rw [add_succ_right (add a a) (add (pos_to_nat p) (pos_to_nat p)),
+          add_assoc a a (add (pos_to_nat p) (pos_to_nat p)),
+          add_left_comm a (pos_to_nat p) (pos_to_nat p),
+          <- add_assoc a (pos_to_nat p) (add a (pos_to_nat p)), <- h0];
+      rfl }
+}
+
+theorem z_pos_sub_diff (p q : Pos)
+    : Eq (add (z_pos_part (z_pos_sub p q)) (pos_to_nat q))
+         (add (pos_to_nat p) (z_neg_part (z_pos_sub p q)))
+{
+    induction p generalizing q;
+    { intro q';
+      cases q';
+      { rfl }
+      { intro q'';
+        unfold z_pos_sub;
+        unfold z_pos_part;
+        unfold z_neg_part;
+        unfold pos_to_nat;
+        exact eq_symm (pos_to_nat_pred_double q'') }
+      { intro q''; rfl } }
+    { intros p' ih q';
+      cases q';
+      { unfold z_pos_sub;
+        unfold z_pos_part;
+        unfold z_neg_part;
+        unfold pos_to_nat;
+        rw [add_succ_right (pos_to_nat (pos_pred_double p')) Nat.zero,
+            add_zero_right (pos_to_nat (pos_pred_double p')),
+            add_zero_right (add (pos_to_nat p') (pos_to_nat p'))];
+        exact pos_to_nat_pred_double p' }
+      { intro q'';
+        exact z_double_diff (z_pos_sub p' q'') (pos_to_nat p') (pos_to_nat q'') (ih q'') }
+      { intro q'';
+        exact z_pred_double_diff (z_pos_sub p' q'') (pos_to_nat p') (pos_to_nat q'') (ih q'') } }
+    { intros p' ih q';
+      cases q';
+      { unfold z_pos_sub;
+        unfold z_pos_part;
+        unfold z_neg_part;
+        unfold pos_to_nat;
+        rw [add_succ_right (add (pos_to_nat p') (pos_to_nat p')) Nat.zero,
+            add_zero_right (add (pos_to_nat p') (pos_to_nat p')),
+            add_zero_right (Nat.succ (add (pos_to_nat p') (pos_to_nat p')))];
+        rfl }
+      { intro q'';
+        exact z_succ_double_diff (z_pos_sub p' q'') (pos_to_nat p') (pos_to_nat q'') (ih q'') }
+      { intro q'';
+        have hd := z_double_diff (z_pos_sub p' q'') (pos_to_nat p') (pos_to_nat q'') (ih q'');
+        unfold z_pos_sub;
+        unfold pos_to_nat;
+        rw [add_succ_right (z_pos_part (z_double (z_pos_sub p' q''))) (add (pos_to_nat q'') (pos_to_nat q'')), hd];
+        rfl } }
+}
+
+theorem z_add_diff (x y : Z)
+    : Eq (add (z_pos_part (z_add x y)) (add (z_neg_part x) (z_neg_part y)))
+         (add (add (z_pos_part x) (z_pos_part y)) (z_neg_part (z_add x y)))
+{
+    cases x;
+    { cases y;
+      { rfl }
+      { intro q; rfl }
+      { intro q; rfl } }
+    { intro p;
+      cases y;
+      { unfold z_add; unfold z_pos_part; unfold z_neg_part; unfold add;
+        rw [add_zero_right (pos_to_nat p), add_zero_right (pos_to_nat p)]; rfl }
+      { intro q;
+        unfold z_add;
+        unfold z_pos_part;
+        unfold z_neg_part;
+        rw [pos_to_nat_add p q];
+        rfl }
+      { intro q;
+        unfold z_add;
+        unfold z_pos_part;
+        unfold z_neg_part;
+        rw [add_zero_right (pos_to_nat p)];
+        exact z_pos_sub_diff p q } }
+    { intro p;
+      cases y;
+      { unfold z_add; unfold z_pos_part; unfold z_neg_part;
+        rw [add_zero_right (pos_to_nat p)]; rfl }
+      { intro q;
+        unfold z_add;
+        unfold z_pos_part;
+        unfold z_neg_part;
+        rw [add_zero_right (pos_to_nat p)];
+        exact z_pos_sub_diff q p }
+      { intro q;
+        unfold z_add;
+        unfold z_pos_part;
+        unfold z_neg_part;
+        rw [pos_to_nat_add p q];
+        rfl } }
+}
+
+theorem z_neg_pos_part (x : Z) : Eq (z_pos_part (z_neg x)) (z_neg_part x) {
+    cases x <;> { intros; rfl }
+}
+
+theorem z_neg_neg_part (x : Z) : Eq (z_neg_part (z_neg x)) (z_pos_part x) {
+    cases x <;> { intros; rfl }
+}
+
+theorem z_add_zero_left (x : Z) : Eq (z_add Z.Z0 x) x {
+    cases x <;> { intros; rfl }
+}
+
+theorem z_add_zero_right (x : Z) : Eq (z_add x Z.Z0) x {
+    cases x <;> { intros; rfl }
+}
+
+theorem z_add_comm (x y : Z) : Eq (z_add x y) (z_add y x) {
+    apply z_eq_of_diff;
+    unfold ZEqDiff;
+    have hx := z_add_diff x y;
+    have hy := z_add_diff y x;
+    have hsum : Eq (add (add (z_pos_part (z_add x y)) (z_neg_part (z_add y x))) (add (z_neg_part x) (z_neg_part y)))
+                   (add (add (z_pos_part (z_add y x)) (z_neg_part (z_add x y))) (add (z_neg_part x) (z_neg_part y))) {
+        rw [add_right_comm (z_pos_part (z_add x y)) (z_neg_part (z_add y x)) (add (z_neg_part x) (z_neg_part y)),
+            hx,
+            add_right_comm (z_pos_part (z_add y x)) (z_neg_part (z_add x y)) (add (z_neg_part x) (z_neg_part y)),
+            add_comm (z_neg_part x) (z_neg_part y),
+            hy,
+            add_comm (z_pos_part y) (z_pos_part x),
+            add_right_comm (add (z_pos_part x) (z_pos_part y)) (z_neg_part (z_add x y)) (z_neg_part (z_add y x))];
+        rfl
+    };
+    exact add_cancel_right (add (z_pos_part (z_add x y)) (z_neg_part (z_add y x)))
+                           (add (z_pos_part (z_add y x)) (z_neg_part (z_add x y)))
+                           (add (z_neg_part x) (z_neg_part y)) hsum
+}
+
+theorem z_add_assoc (a b c : Z) : Eq (z_add (z_add a b) c) (z_add a (z_add b c)) {
+    apply z_eq_of_diff;
+    unfold ZEqDiff;
+    have hab := z_add_diff a b;
+    have hbc := z_add_diff b c;
+    have hl := z_add_diff (z_add a b) c;
+    have hr := z_add_diff a (z_add b c);
+    have s1 : Eq (add (z_pos_part (z_add (z_add a b) c)) (add (add (z_neg_part a) (z_neg_part b)) (z_neg_part c)))
+                 (add (add (add (z_pos_part a) (z_pos_part b)) (z_pos_part c)) (z_neg_part (z_add (z_add a b) c))) {
+        have hstep : Eq (add (add (z_pos_part (z_add (z_add a b) c)) (add (add (z_neg_part a) (z_neg_part b)) (z_neg_part c))) (z_neg_part (z_add a b)))
+                        (add (add (add (add (z_pos_part a) (z_pos_part b)) (z_pos_part c)) (z_neg_part (z_add (z_add a b) c))) (z_neg_part (z_add a b))) {
+            rw [add_assoc (z_pos_part (z_add (z_add a b) c)) (add (add (z_neg_part a) (z_neg_part b)) (z_neg_part c)) (z_neg_part (z_add a b)),
+                add_comm (add (add (z_neg_part a) (z_neg_part b)) (z_neg_part c)) (z_neg_part (z_add a b)),
+                <- add_assoc (z_neg_part (z_add a b)) (add (z_neg_part a) (z_neg_part b)) (z_neg_part c),
+                add_right_comm (z_neg_part (z_add a b)) (add (z_neg_part a) (z_neg_part b)) (z_neg_part c),
+                <- add_assoc (z_pos_part (z_add (z_add a b) c)) (add (z_neg_part (z_add a b)) (z_neg_part c)) (add (z_neg_part a) (z_neg_part b)),
+                hl,
+                add_right_comm (add (z_pos_part (z_add a b)) (z_pos_part c)) (z_neg_part (z_add (z_add a b) c)) (add (z_neg_part a) (z_neg_part b)),
+                add_right_comm (z_pos_part (z_add a b)) (z_pos_part c) (add (z_neg_part a) (z_neg_part b)),
+                hab,
+                add_right_comm (add (z_pos_part a) (z_pos_part b)) (z_neg_part (z_add a b)) (z_pos_part c),
+                add_right_comm (add (add (z_pos_part a) (z_pos_part b)) (z_pos_part c)) (z_neg_part (z_add a b)) (z_neg_part (z_add (z_add a b) c))];
+            rfl
+        };
+        exact add_cancel_right _ _ (z_neg_part (z_add a b)) hstep
+    };
+    have s2 : Eq (add (z_pos_part (z_add a (z_add b c))) (add (add (z_neg_part a) (z_neg_part b)) (z_neg_part c)))
+                 (add (add (add (z_pos_part a) (z_pos_part b)) (z_pos_part c)) (z_neg_part (z_add a (z_add b c)))) {
+        have hstep : Eq (add (add (z_pos_part (z_add a (z_add b c))) (add (add (z_neg_part a) (z_neg_part b)) (z_neg_part c))) (z_neg_part (z_add b c)))
+                        (add (add (add (add (z_pos_part a) (z_pos_part b)) (z_pos_part c)) (z_neg_part (z_add a (z_add b c)))) (z_neg_part (z_add b c))) {
+            rw [add_assoc (z_neg_part a) (z_neg_part b) (z_neg_part c),
+                add_assoc (z_pos_part (z_add a (z_add b c))) (add (z_neg_part a) (add (z_neg_part b) (z_neg_part c))) (z_neg_part (z_add b c)),
+                add_assoc (z_neg_part a) (add (z_neg_part b) (z_neg_part c)) (z_neg_part (z_add b c)),
+                add_comm (add (z_neg_part b) (z_neg_part c)) (z_neg_part (z_add b c)),
+                <- add_assoc (z_neg_part a) (z_neg_part (z_add b c)) (add (z_neg_part b) (z_neg_part c)),
+                <- add_assoc (z_pos_part (z_add a (z_add b c))) (add (z_neg_part a) (z_neg_part (z_add b c))) (add (z_neg_part b) (z_neg_part c)),
+                hr,
+                add_right_comm (add (z_pos_part a) (z_pos_part (z_add b c))) (z_neg_part (z_add a (z_add b c))) (add (z_neg_part b) (z_neg_part c)),
+                add_assoc (z_pos_part a) (z_pos_part (z_add b c)) (add (z_neg_part b) (z_neg_part c)),
+                hbc,
+                <- add_assoc (z_pos_part a) (add (z_pos_part b) (z_pos_part c)) (z_neg_part (z_add b c)),
+                <- add_assoc (z_pos_part a) (z_pos_part b) (z_pos_part c),
+                add_right_comm (add (add (z_pos_part a) (z_pos_part b)) (z_pos_part c)) (z_neg_part (z_add b c)) (z_neg_part (z_add a (z_add b c)))];
+            rfl
+        };
+        exact add_cancel_right _ _ (z_neg_part (z_add b c)) hstep
+    };
+    have hfin : Eq (add (add (z_pos_part (z_add (z_add a b) c)) (z_neg_part (z_add a (z_add b c)))) (add (add (z_neg_part a) (z_neg_part b)) (z_neg_part c)))
+                   (add (add (z_pos_part (z_add a (z_add b c))) (z_neg_part (z_add (z_add a b) c))) (add (add (z_neg_part a) (z_neg_part b)) (z_neg_part c))) {
+        rw [add_right_comm (z_pos_part (z_add (z_add a b) c)) (z_neg_part (z_add a (z_add b c))) (add (add (z_neg_part a) (z_neg_part b)) (z_neg_part c)),
+            s1,
+            add_right_comm (z_pos_part (z_add a (z_add b c))) (z_neg_part (z_add (z_add a b) c)) (add (add (z_neg_part a) (z_neg_part b)) (z_neg_part c)),
+            s2,
+            add_right_comm (add (add (z_pos_part a) (z_pos_part b)) (z_pos_part c)) (z_neg_part (z_add (z_add a b) c)) (z_neg_part (z_add a (z_add b c)))];
+        rfl
+    };
+    exact add_cancel_right _ _ (add (add (z_neg_part a) (z_neg_part b)) (z_neg_part c)) hfin
+}
+
+theorem z_add_neg_cancel (x : Z) : Eq (z_add x (z_neg x)) Z.Z0 {
+    apply z_eq_of_diff;
+    unfold ZEqDiff;
+    have hd := z_add_diff x (z_neg x);
+    rw [z_neg_pos_part x, z_neg_neg_part x, add_comm (z_neg_part x) (z_pos_part x)] at hd;
+    rw [add_zero_right (z_pos_part (z_add x (z_neg x)))];
+    exact add_cancel_right (z_pos_part (z_add x (z_neg x))) (z_neg_part (z_add x (z_neg x))) (add (z_pos_part x) (z_neg_part x))
+        (eq_trans hd (add_comm (add (z_pos_part x) (z_neg_part x)) (z_neg_part (z_add x (z_neg x)))))
+}
+
+theorem z_neg_neg (x : Z) : Eq (z_neg (z_neg x)) x {
+    cases x <;> { intros; rfl }
+}
+
+theorem z_neg_add (x y : Z) : Eq (z_neg (z_add x y)) (z_add (z_neg x) (z_neg y)) {
+    apply z_eq_of_diff;
+    unfold ZEqDiff;
+    rw [z_neg_pos_part (z_add x y), z_neg_neg_part (z_add x y)];
+    have h1 := z_add_diff x y;
+    have h2 := z_add_diff (z_neg x) (z_neg y);
+    rw [z_neg_pos_part x, z_neg_pos_part y, z_neg_neg_part x, z_neg_neg_part y] at h2;
+    have hsum : Eq (add (add (z_neg_part (z_add x y)) (z_neg_part (z_add (z_neg x) (z_neg y)))) (add (z_pos_part x) (z_pos_part y)))
+                   (add (add (z_pos_part (z_add (z_neg x) (z_neg y))) (z_pos_part (z_add x y))) (add (z_pos_part x) (z_pos_part y))) {
+        rw [add_right_comm (z_neg_part (z_add x y)) (z_neg_part (z_add (z_neg x) (z_neg y))) (add (z_pos_part x) (z_pos_part y)),
+            add_comm (z_neg_part (z_add x y)) (add (z_pos_part x) (z_pos_part y)),
+            <- h1,
+            add_right_comm (z_pos_part (z_add (z_neg x) (z_neg y))) (z_pos_part (z_add x y)) (add (z_pos_part x) (z_pos_part y)),
+            h2,
+            add_comm (add (z_neg_part x) (z_neg_part y)) (z_neg_part (z_add (z_neg x) (z_neg y))),
+            add_assoc (z_pos_part (z_add x y)) (add (z_neg_part x) (z_neg_part y)) (z_neg_part (z_add (z_neg x) (z_neg y))),
+            add_comm (add (z_neg_part x) (z_neg_part y)) (z_neg_part (z_add (z_neg x) (z_neg y))),
+            <- add_assoc (z_pos_part (z_add x y)) (z_neg_part (z_add (z_neg x) (z_neg y))) (add (z_neg_part x) (z_neg_part y)),
+            add_comm (z_pos_part (z_add x y)) (z_neg_part (z_add (z_neg x) (z_neg y))),
+            add_assoc (z_neg_part (z_add (z_neg x) (z_neg y))) (z_pos_part (z_add x y)) (add (z_neg_part x) (z_neg_part y)),
+            add_comm (z_pos_part (z_add x y)) (add (z_neg_part x) (z_neg_part y)),
+            <- add_assoc (z_neg_part (z_add (z_neg x) (z_neg y))) (add (z_neg_part x) (z_neg_part y)) (z_pos_part (z_add x y))];
+        rfl
+    };
+    exact add_cancel_right _ _ (add (z_pos_part x) (z_pos_part y)) hsum
+}
+
+theorem z_mul_zero_left (x : Z) : Eq (z_mul Z.Z0 x) Z.Z0 {
+    rfl
+}
+
+theorem z_mul_zero_right (x : Z) : Eq (z_mul x Z.Z0) Z.Z0 {
+    cases x <;> { intros; rfl }
+}
+
+theorem z_mul_one_left (x : Z) : Eq (z_mul (Z.Zpos Pos.xH) x) x {
+    cases x <;> { intros; rfl }
+}
+
+theorem pos_mul_comm (p q : Pos) : Eq (pos_mul p q) (pos_mul q p) {
+    apply pos_to_nat_inj;
+    rw [pos_to_nat_mul p q, pos_to_nat_mul q p, mul_comm (pos_to_nat p) (pos_to_nat q)];
+    rfl
+}
+
+theorem pos_mul_assoc (p q r0 : Pos) : Eq (pos_mul (pos_mul p q) r0) (pos_mul p (pos_mul q r0)) {
+    apply pos_to_nat_inj;
+    rw [pos_to_nat_mul (pos_mul p q) r0, pos_to_nat_mul p q,
+        pos_to_nat_mul p (pos_mul q r0), pos_to_nat_mul q r0,
+        mul_assoc (pos_to_nat p) (pos_to_nat q) (pos_to_nat r0)];
+    rfl
+}
+
+theorem z_mul_comm (x y : Z) : Eq (z_mul x y) (z_mul y x) {
+    cases x;
+    { cases y <;> { intros; rfl } }
+    { intro p;
+      cases y;
+      { rfl }
+      { intro q; unfold z_mul; rw [pos_mul_comm p q]; rfl }
+      { intro q; unfold z_mul; rw [pos_mul_comm p q]; rfl } }
+    { intro p;
+      cases y;
+      { rfl }
+      { intro q; unfold z_mul; rw [pos_mul_comm p q]; rfl }
+      { intro q; unfold z_mul; rw [pos_mul_comm p q]; rfl } }
+}
+
+theorem z_mul_one_right (x : Z) : Eq (z_mul x (Z.Zpos Pos.xH)) x {
+    rw [z_mul_comm x (Z.Zpos Pos.xH)];
+    exact z_mul_one_left x
+}
+
+theorem z_mul_neg_right (x y : Z) : Eq (z_mul x (z_neg y)) (z_neg (z_mul x y)) {
+    cases x;
+    { rfl }
+    { intro p; cases y <;> { intros; rfl } }
+    { intro p; cases y <;> { intros; rfl } }
+}
+
+theorem z_mul_neg_left (x y : Z) : Eq (z_mul (z_neg x) y) (z_neg (z_mul x y)) {
+    rw [z_mul_comm (z_neg x) y, z_mul_neg_right y x, z_mul_comm y x];
+    rfl
+}
+
+theorem z_mul_diff (x y : Z)
+    : Eq (add (z_pos_part (z_mul x y)) (add (mul (z_pos_part x) (z_neg_part y)) (mul (z_neg_part x) (z_pos_part y))))
+         (add (add (mul (z_pos_part x) (z_pos_part y)) (mul (z_neg_part x) (z_neg_part y))) (z_neg_part (z_mul x y)))
+{
+    cases x;
+    { rfl }
+    { intro p;
+      cases y;
+      { unfold z_mul; unfold z_pos_part; unfold z_neg_part;
+        rw [mul_zero_right (pos_to_nat p)]; rfl }
+      { intro q;
+        unfold z_mul; unfold z_pos_part; unfold z_neg_part;
+        rw [pos_to_nat_mul p q, mul_zero_right (pos_to_nat p), add_zero_right (mul (pos_to_nat p) (pos_to_nat q)),
+            add_zero_right (mul (pos_to_nat p) (pos_to_nat q))];
+        rfl }
+      { intro q;
+        unfold z_mul; unfold z_pos_part; unfold z_neg_part;
+        rw [pos_to_nat_mul p q, mul_zero_right (pos_to_nat p), add_zero_right (mul (pos_to_nat p) (pos_to_nat q))];
+        rfl } }
+    { intro p;
+      cases y;
+      { unfold z_mul; unfold z_pos_part; unfold z_neg_part;
+        rw [mul_zero_right (pos_to_nat p)]; rfl }
+      { intro q;
+        unfold z_mul; unfold z_pos_part; unfold z_neg_part;
+        rw [pos_to_nat_mul p q, mul_zero_right (pos_to_nat p)];
+        rfl }
+      { intro q;
+        unfold z_mul; unfold z_pos_part; unfold z_neg_part;
+        rw [pos_to_nat_mul p q, mul_zero_right (pos_to_nat p)];
+        rfl } }
+}
+
+theorem z_mul_pos_add (k : Pos) (a b : Z) : Eq (z_mul (Z.Zpos k) (z_add a b)) (z_add (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b)) {
+    apply z_eq_of_diff;
+    unfold ZEqDiff;
+    have hab := z_add_diff a b;
+    have hm1 := z_mul_diff (Z.Zpos k) (z_add a b);
+    have hma := z_mul_diff (Z.Zpos k) a;
+    have hmb := z_mul_diff (Z.Zpos k) b;
+    have hr := z_add_diff (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b);
+    unfold z_pos_part at hm1;
+    unfold z_pos_part at hma;
+    unfold z_pos_part at hmb;
+    unfold z_neg_part at hm1;
+    unfold z_neg_part at hma;
+    unfold z_neg_part at hmb;
+    rw [add_zero_right (mul (pos_to_nat k) (z_neg_part (z_add a b))), add_zero_right (mul (pos_to_nat k) (z_pos_part (z_add a b)))] at hm1;
+    rw [add_zero_right (mul (pos_to_nat k) (z_neg_part a)), add_zero_right (mul (pos_to_nat k) (z_pos_part a))] at hma;
+    rw [add_zero_right (mul (pos_to_nat k) (z_neg_part b)), add_zero_right (mul (pos_to_nat k) (z_pos_part b))] at hmb;
+    have hk : Eq (add (mul (pos_to_nat k) (z_pos_part (z_add a b))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b))))
+                 (add (add (mul (pos_to_nat k) (z_pos_part a)) (mul (pos_to_nat k) (z_pos_part b))) (mul (pos_to_nat k) (z_neg_part (z_add a b)))) {
+        have hkm : Eq (mul (pos_to_nat k) (add (z_pos_part (z_add a b)) (add (z_neg_part a) (z_neg_part b))))
+                      (mul (pos_to_nat k) (add (add (z_pos_part a) (z_pos_part b)) (z_neg_part (z_add a b)))) {
+            rw [hab]; rfl
+        };
+        rw [mul_add_left (pos_to_nat k) (z_pos_part (z_add a b)) (add (z_neg_part a) (z_neg_part b)),
+            mul_add_left (pos_to_nat k) (z_neg_part a) (z_neg_part b),
+            mul_add_left (pos_to_nat k) (add (z_pos_part a) (z_pos_part b)) (z_neg_part (z_add a b)),
+            mul_add_left (pos_to_nat k) (z_pos_part a) (z_pos_part b)] at hkm;
+        exact hkm
+    };
+    have hM : Eq (add (z_pos_part (z_mul (Z.Zpos k) (z_add a b))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b))))
+                 (add (add (mul (pos_to_nat k) (z_pos_part a)) (mul (pos_to_nat k) (z_pos_part b))) (z_neg_part (z_mul (Z.Zpos k) (z_add a b)))) {
+        have hM1 : Eq (add (add (z_pos_part (z_mul (Z.Zpos k) (z_add a b))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b)))) (mul (pos_to_nat k) (z_neg_part (z_add a b))))
+                      (add (add (add (mul (pos_to_nat k) (z_pos_part a)) (mul (pos_to_nat k) (z_pos_part b))) (z_neg_part (z_mul (Z.Zpos k) (z_add a b)))) (mul (pos_to_nat k) (z_neg_part (z_add a b)))) {
+            rw [add_right_comm (z_pos_part (z_mul (Z.Zpos k) (z_add a b))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b))) (mul (pos_to_nat k) (z_neg_part (z_add a b))),
+                hm1,
+                add_right_comm (mul (pos_to_nat k) (z_pos_part (z_add a b))) (z_neg_part (z_mul (Z.Zpos k) (z_add a b))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b))),
+                hk,
+                add_right_comm (add (mul (pos_to_nat k) (z_pos_part a)) (mul (pos_to_nat k) (z_pos_part b))) (mul (pos_to_nat k) (z_neg_part (z_add a b))) (z_neg_part (z_mul (Z.Zpos k) (z_add a b)))];
+            rfl
+        };
+        exact add_cancel_right _ _ (mul (pos_to_nat k) (z_neg_part (z_add a b))) hM1
+    };
+    have hka : Eq (add (add (z_pos_part (z_mul (Z.Zpos k) a)) (z_pos_part (z_mul (Z.Zpos k) b))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b))))
+                  (add (add (mul (pos_to_nat k) (z_pos_part a)) (mul (pos_to_nat k) (z_pos_part b))) (add (z_neg_part (z_mul (Z.Zpos k) a)) (z_neg_part (z_mul (Z.Zpos k) b)))) {
+        rw [add_assoc (z_pos_part (z_mul (Z.Zpos k) a)) (z_pos_part (z_mul (Z.Zpos k) b)) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b))),
+            add_left_comm (z_pos_part (z_mul (Z.Zpos k) b)) (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b)),
+            <- add_assoc (z_pos_part (z_mul (Z.Zpos k) a)) (mul (pos_to_nat k) (z_neg_part a)) (add (z_pos_part (z_mul (Z.Zpos k) b)) (mul (pos_to_nat k) (z_neg_part b))),
+            hma, hmb,
+            add_assoc (mul (pos_to_nat k) (z_pos_part a)) (z_neg_part (z_mul (Z.Zpos k) a)) (add (mul (pos_to_nat k) (z_pos_part b)) (z_neg_part (z_mul (Z.Zpos k) b))),
+            add_left_comm (z_neg_part (z_mul (Z.Zpos k) a)) (mul (pos_to_nat k) (z_pos_part b)) (z_neg_part (z_mul (Z.Zpos k) b)),
+            <- add_assoc (mul (pos_to_nat k) (z_pos_part a)) (mul (pos_to_nat k) (z_pos_part b)) (add (z_neg_part (z_mul (Z.Zpos k) a)) (z_neg_part (z_mul (Z.Zpos k) b)))];
+        rfl
+    };
+    have hS : Eq (add (z_pos_part (z_add (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b))))
+                 (add (add (mul (pos_to_nat k) (z_pos_part a)) (mul (pos_to_nat k) (z_pos_part b))) (z_neg_part (z_add (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b)))) {
+        have hS1 : Eq (add (add (z_pos_part (z_add (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b)))) (add (z_neg_part (z_mul (Z.Zpos k) a)) (z_neg_part (z_mul (Z.Zpos k) b))))
+                      (add (add (add (mul (pos_to_nat k) (z_pos_part a)) (mul (pos_to_nat k) (z_pos_part b))) (z_neg_part (z_add (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b)))) (add (z_neg_part (z_mul (Z.Zpos k) a)) (z_neg_part (z_mul (Z.Zpos k) b)))) {
+            rw [add_right_comm (z_pos_part (z_add (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b))) (add (z_neg_part (z_mul (Z.Zpos k) a)) (z_neg_part (z_mul (Z.Zpos k) b))),
+                hr,
+                add_right_comm (add (z_pos_part (z_mul (Z.Zpos k) a)) (z_pos_part (z_mul (Z.Zpos k) b))) (z_neg_part (z_add (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b))),
+                hka,
+                add_right_comm (add (mul (pos_to_nat k) (z_pos_part a)) (mul (pos_to_nat k) (z_pos_part b))) (add (z_neg_part (z_mul (Z.Zpos k) a)) (z_neg_part (z_mul (Z.Zpos k) b))) (z_neg_part (z_add (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b)))];
+            rfl
+        };
+        exact add_cancel_right _ _ (add (z_neg_part (z_mul (Z.Zpos k) a)) (z_neg_part (z_mul (Z.Zpos k) b))) hS1
+    };
+    have hfin : Eq (add (add (z_pos_part (z_mul (Z.Zpos k) (z_add a b))) (z_neg_part (z_add (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b)))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b))))
+                   (add (add (z_pos_part (z_add (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b))) (z_neg_part (z_mul (Z.Zpos k) (z_add a b)))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b)))) {
+        rw [add_right_comm (z_pos_part (z_mul (Z.Zpos k) (z_add a b))) (z_neg_part (z_add (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b))),
+            hM,
+            add_right_comm (z_pos_part (z_add (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b))) (z_neg_part (z_mul (Z.Zpos k) (z_add a b))) (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b))),
+            hS,
+            add_right_comm (add (mul (pos_to_nat k) (z_pos_part a)) (mul (pos_to_nat k) (z_pos_part b))) (z_neg_part (z_mul (Z.Zpos k) (z_add a b))) (z_neg_part (z_add (z_mul (Z.Zpos k) a) (z_mul (Z.Zpos k) b)))];
+        rfl
+    };
+    exact add_cancel_right _ _ (add (mul (pos_to_nat k) (z_neg_part a)) (mul (pos_to_nat k) (z_neg_part b))) hfin
+}
+
+theorem z_mul_add_left (k a b : Z) : Eq (z_mul k (z_add a b)) (z_add (z_mul k a) (z_mul k b)) {
+    cases k;
+    { rfl }
+    { intro p; exact z_mul_pos_add p a b }
+    { intro p;
+      have h1 : Eq (Z.Zneg p) (z_neg (Z.Zpos p)) { rfl };
+      rw [h1, z_mul_neg_left (Z.Zpos p) (z_add a b), z_mul_neg_left (Z.Zpos p) a,
+          z_mul_neg_left (Z.Zpos p) b, z_mul_pos_add p a b, z_neg_add (z_mul (Z.Zpos p) a) (z_mul (Z.Zpos p) b)];
+      rfl }
+}
+
+theorem z_mul_add_right (a b k : Z) : Eq (z_mul (z_add a b) k) (z_add (z_mul a k) (z_mul b k)) {
+    rw [z_mul_comm (z_add a b) k, z_mul_add_left k a b, z_mul_comm k a, z_mul_comm k b];
+    rfl
+}
+
+theorem z_mul_assoc (a b c : Z) : Eq (z_mul (z_mul a b) c) (z_mul a (z_mul b c)) {
+    cases a;
+    { rfl }
+    { intro p;
+      cases b;
+      { rfl }
+      { intro q;
+        cases c;
+        { rfl }
+        { intro r0; unfold z_mul; rw [pos_mul_assoc p q r0]; rfl }
+        { intro r0; unfold z_mul; rw [pos_mul_assoc p q r0]; rfl } }
+      { intro q;
+        cases c;
+        { rfl }
+        { intro r0; unfold z_mul; rw [pos_mul_assoc p q r0]; rfl }
+        { intro r0; unfold z_mul; rw [pos_mul_assoc p q r0]; rfl } } }
+    { intro p;
+      cases b;
+      { rfl }
+      { intro q;
+        cases c;
+        { rfl }
+        { intro r0; unfold z_mul; rw [pos_mul_assoc p q r0]; rfl }
+        { intro r0; unfold z_mul; rw [pos_mul_assoc p q r0]; rfl } }
+      { intro q;
+        cases c;
+        { rfl }
+        { intro r0; unfold z_mul; rw [pos_mul_assoc p q r0]; rfl }
+        { intro r0; unfold z_mul; rw [pos_mul_assoc p q r0]; rfl } } }
+}
+
+theorem z_nonneg_to_nat_le (z : Z) (h : Eq (z_nonneg_bool z) Bool.true)
+    : NatLe (z_neg_part z) (z_pos_part z)
+{
+    cases z;
+    { intro _; rfl }
+    { intros p _; rfl }
+    { intros p h0; simp_all }
+}
+
+theorem nat_le_to_z_nonneg (z : Z) (h : NatLe (z_neg_part z) (z_pos_part z))
+    : Eq (z_nonneg_bool z) Bool.true
+{
+    cases z;
+    { intro _; rfl }
+    { intros p _; rfl }
+    { intros p h0;
+      have hpos : NatLt Nat.zero (pos_to_nat p) := pos_to_nat_pos p;
+      exact ex_falso (nat_le_not_lt (pos_to_nat p) Nat.zero h0 hpos) }
+}
+
+theorem z_le_to_nat_diff (a b : Z) (h : ZLe a b)
+    : NatLe (add (z_pos_part a) (z_neg_part b)) (add (z_pos_part b) (z_neg_part a))
+{
+    have hn : NatLe (z_neg_part (z_sub b a)) (z_pos_part (z_sub b a)) := z_nonneg_to_nat_le (z_sub b a) h;
+    have hd := z_add_diff b (z_neg a);
+    rw [z_neg_pos_part a, z_neg_neg_part a] at hd;
+    have h1 : NatLe (add (z_neg_part (z_sub b a)) (add (z_pos_part b) (z_neg_part a)))
+                    (add (z_pos_part (z_sub b a)) (add (z_pos_part b) (z_neg_part a))) {
+        unfold NatLe;
+        rw [nat_leb_add_right (z_neg_part (z_sub b a)) (z_pos_part (z_sub b a)) (add (z_pos_part b) (z_neg_part a))];
+        exact hn
+    };
+    have h2 : NatLe (add (z_pos_part (z_sub b a)) (add (z_neg_part b) (z_pos_part a)))
+                    (add (z_pos_part (z_sub b a)) (add (z_pos_part b) (z_neg_part a))) {
+        unfold z_sub at h1;
+        rw [add_comm (z_neg_part (z_add b (z_neg a))) (add (z_pos_part b) (z_neg_part a)), <- hd] at h1;
+        exact h1
+    };
+    unfold NatLe at h2;
+    rw [nat_leb_add_left (z_pos_part (z_sub b a)) (add (z_neg_part b) (z_pos_part a)) (add (z_pos_part b) (z_neg_part a)),
+        add_comm (z_neg_part b) (z_pos_part a)] at h2;
+    exact h2
+}
+
+theorem nat_diff_to_z_le (a b : Z)
+    (h : NatLe (add (z_pos_part a) (z_neg_part b)) (add (z_pos_part b) (z_neg_part a)))
+    : ZLe a b
+{
+    apply nat_le_to_z_nonneg;
+    have hd := z_add_diff b (z_neg a);
+    rw [z_neg_pos_part a, z_neg_neg_part a] at hd;
+    have h1 : NatLe (add (z_pos_part (z_sub b a)) (add (z_neg_part b) (z_pos_part a)))
+                    (add (z_pos_part (z_sub b a)) (add (z_pos_part b) (z_neg_part a))) {
+        unfold NatLe;
+        rw [nat_leb_add_left (z_pos_part (z_sub b a)) (add (z_neg_part b) (z_pos_part a)) (add (z_pos_part b) (z_neg_part a)),
+            add_comm (z_neg_part b) (z_pos_part a)];
+        exact h
+    };
+    unfold z_sub at h1;
+    rw [hd, add_comm (add (z_pos_part b) (z_neg_part a)) (z_neg_part (z_add b (z_neg a)))] at h1;
+    unfold NatLe at h1;
+    rw [nat_leb_add_right (z_neg_part (z_add b (z_neg a))) (z_pos_part (z_add b (z_neg a))) (add (z_pos_part b) (z_neg_part a))] at h1;
+    exact h1
+}
+
+theorem z_eq_symm (a b : Z) (h : Eq a b) : Eq b a {
+    rw [h]; rfl
+}
+
+theorem z_eq_trans (a b c : Z) (h1 : Eq a b) (h2 : Eq b c) : Eq a c {
+    rw [h1]; exact h2
+}
+
+theorem z_add_cong (a1 a2 b1 b2 : Z) (ha : Eq a1 a2) (hb : Eq b1 b2)
+    : Eq (z_add a1 b1) (z_add a2 b2)
+{
+    rw [ha, hb]; rfl
+}
+
+theorem z_sub_cong (a1 a2 b1 b2 : Z) (ha : Eq a1 a2) (hb : Eq b1 b2)
+    : Eq (z_sub a1 b1) (z_sub a2 b2)
+{
+    rw [ha, hb]; rfl
+}
+
+theorem z_neg_cong (a1 a2 : Z) (ha : Eq a1 a2) : Eq (z_neg a1) (z_neg a2) {
+    rw [ha]; rfl
+}
+
+theorem z_mul_cong_right (k a1 a2 : Z) (ha : Eq a1 a2) : Eq (z_mul k a1) (z_mul k a2) {
+    rw [ha]; rfl
+}
+
+theorem z_le_cong_left (a1 a2 b : Z) (h : Eq a1 a2) (hle : ZLe a1 b) : ZLe a2 b {
+    rw [<- h]; exact hle
+}
+
+theorem z_le_refl (a : Z) : ZLe a a {
+    apply nat_diff_to_z_le;
+    exact nat_leb_refl (add (z_pos_part a) (z_neg_part a))
+}
+
+theorem z_eq_to_le (a b : Z) (h : Eq a b) : ZLe a b {
+    rw [h]; exact z_le_refl b
+}
+
+theorem z_eq_to_ge (a b : Z) (h : Eq a b) : ZLe b a {
+    rw [h]; exact z_le_refl b
+}
+
+theorem z_le_antisymm (a b : Z) (h1 : ZLe a b) (h2 : ZLe b a) : Eq a b {
+    apply z_eq_of_diff;
+    exact nat_leb_antisymm (add (z_pos_part a) (z_neg_part b)) (add (z_pos_part b) (z_neg_part a))
+        (z_le_to_nat_diff a b h1) (z_le_to_nat_diff b a h2)
+}
+
+theorem z_le_add_zero (a b : Z) (ha : ZLe a Z.Z0) (hb : ZLe b Z.Z0) : ZLe (z_add a b) Z.Z0 {
+    apply nat_diff_to_z_le;
+    have ha' := z_le_to_nat_diff a Z.Z0 ha;
+    have hb' := z_le_to_nat_diff b Z.Z0 hb;
+    unfold z_pos_part at ha';
+    unfold z_pos_part at hb';
+    unfold z_neg_part at ha';
+    unfold z_neg_part at hb';
+    rw [add_zero_right (z_pos_part a)] at ha';
+    rw [add_zero_right (z_pos_part b)] at hb';
+    have hs := nat_leb_add_compat (z_pos_part a) (z_neg_part a) (z_pos_part b) (z_neg_part b) ha' hb';
+    have hd := z_add_diff a b;
+    unfold z_pos_part; unfold z_neg_part;
+    rw [add_zero_right (z_pos_part (z_add a b))];
+    have h1 : NatLe (add (z_pos_part (z_add a b)) (add (z_neg_part a) (z_neg_part b)))
+                    (add (z_neg_part (z_add a b)) (add (z_neg_part a) (z_neg_part b))) {
+        rw [hd, add_comm (z_neg_part (z_add a b)) (add (z_neg_part a) (z_neg_part b))];
+        unfold NatLe;
+        rw [nat_leb_add_right (add (z_pos_part a) (z_pos_part b)) (add (z_neg_part a) (z_neg_part b)) (z_neg_part (z_add a b))];
+        exact hs
+    };
+    unfold NatLe at h1;
+    rw [nat_leb_add_right (z_pos_part (z_add a b)) (z_neg_part (z_add a b)) (add (z_neg_part a) (z_neg_part b))] at h1;
+    exact h1
+}
+
+theorem z_le_mul_nonneg_zero (w x : Z) (hw : Eq (z_nonneg_bool w) Bool.true) (hx : ZLe x Z.Z0)
+    : ZLe (z_mul w x) Z.Z0
+{
+    cases w;
+    { intro _; exact z_le_refl Z.Z0 }
+    { intros p _;
+      cases x;
+      { intro _; rw [z_mul_zero_right (Z.Zpos p)]; exact z_le_refl Z.Z0 }
+      { intros q hq;
+        unfold ZLe at hq; unfold z_le_bool at hq; unfold z_sub at hq; unfold z_neg at hq; unfold z_add at hq;
+        simp_all }
+      { intros q _; rfl } }
+    { intros p hw0; simp_all }
+}
+
+theorem z_sub_neg_flip (a b : Z) : Eq (z_sub Z.Z0 (z_sub a b)) (z_sub b a) {
+    unfold z_sub;
+    rw [z_add_zero_left (z_neg (z_add a (z_neg b))), z_neg_add a (z_neg b), z_neg_neg b, z_add_comm (z_neg a) b];
+    rfl
+}
+
+theorem z_le_to_sub_le_zero (a b : Z) (h : ZLe a b) : ZLe (z_sub a b) Z.Z0 {
+    unfold ZLe;
+    unfold z_le_bool;
+    rw [z_sub_neg_flip a b];
+    exact h
+}
+
+theorem z_lt_to_sub_le_zero (a b : Z) (h : ZLt a b) : ZLe (z_add (z_sub a b) (Z.Zpos Pos.xH)) Z.Z0 {
+    have h1 := z_le_to_sub_le_zero (z_add a (Z.Zpos Pos.xH)) b h;
+    have heq : Eq (z_sub (z_add a (Z.Zpos Pos.xH)) b) (z_add (z_sub a b) (Z.Zpos Pos.xH)) {
+        unfold z_sub;
+        rw [z_add_assoc a (Z.Zpos Pos.xH) (z_neg b), z_add_comm (Z.Zpos Pos.xH) (z_neg b),
+            <- z_add_assoc a (z_neg b) (Z.Zpos Pos.xH)];
+        rfl
+    };
+    rw [heq] at h1;
+    exact h1
+}
+
+theorem z_neg_nonneg_le_zero (a : Z) (h : ZLe Z.Z0 a) : ZLe (z_neg a) Z.Z0 {
+    have h1 := z_le_to_sub_le_zero Z.Z0 a h;
+    unfold z_sub at h1;
+    rw [z_add_zero_left (z_neg a)] at h1;
+    exact h1
+}
+
+theorem z_le_total_false_lt (a b : Z) (h : Eq (z_le_bool a b) Bool.false) : ZLt b a {
+    unfold ZLt;
+    unfold ZLe;
+    unfold z_le_bool;
+    unfold z_le_bool at h;
+    cases hsub : z_sub b a;
+    { simp_all }
+    { intros p _ h0; simp_all }
+    { intros p hsub _;
+      have hflip : Eq (z_sub a (z_add b (Z.Zpos Pos.xH))) (z_sub (z_sub a b) (Z.Zpos Pos.xH)) {
+          unfold z_sub;
+          rw [z_neg_add b (Z.Zpos Pos.xH), <- z_add_assoc a (z_neg b) (z_neg (Z.Zpos Pos.xH))];
+          rfl
+      };
+      rw [hflip];
+      have hpos : Eq (z_sub a b) (Z.Zpos p) {
+          rw [<- z_sub_neg_flip b a, hsub]; rfl
+      };
+      rw [hpos];
+      cases p <;> { intros; rfl } }
+}
+
+theorem z_not_le_to_lt (a b : Z) (h : Not (ZLe a b)) : ZLt b a {
+    by_cases hb : z_le_bool a b;
+    { exact ex_falso (h hb) }
+    { exact z_le_total_false_lt a b hb }
+}
+
+theorem z_not_lt_to_le (a b : Z) (h : Not (ZLt a b)) : ZLe b a {
+    by_cases hb : z_le_bool b a;
+    { exact hb }
+    { have hlt : ZLt a b := z_le_total_false_lt b a hb;
+      exact ex_falso (h hlt) }
+}
+
+theorem z_le_by_contra (a b : Z) (h : ZLt b a -> False) : ZLe a b {
+    by_cases hb : z_le_bool a b;
+    { exact hb }
+    { exact ex_falso (h (z_le_total_false_lt a b hb)) }
+}
+
+theorem z_lt_by_contra (a b : Z) (h : ZLe b a -> False) : ZLt a b {
+    by_cases hb : z_le_bool b a;
+    { exact ex_falso (h hb) }
+    { exact z_le_total_false_lt b a hb }
+}
+
+theorem z_ne_to_lt_or_gt (a b : Z) (h : Not (Eq a b)) : Or (ZLt a b) (ZLt b a) {
+    by_cases h1 : z_le_bool a b;
+    { by_cases h2 : z_le_bool b a;
+      { exact ex_falso (h (z_le_antisymm a b h1 h2)) }
+      { left; exact z_le_total_false_lt b a h2 } }
+    { right; exact z_le_total_false_lt a b h1 }
+}
+
+theorem nat_to_z_neg_part (n : Nat) : Eq (z_neg_part (nat_to_z n)) Nat.zero {
+    induction n;
+    { rfl }
+    { intros k ih;
+      unfold nat_to_z;
+      cases hz : nat_to_z k;
+      { rfl }
+      { intros p _; rfl }
+      { intros p hz; rw [hz] at ih; exact ex_falso (pos_to_nat_ne_zero p ih) } }
+}
+
+theorem nat_to_z_pos_part (n : Nat) : Eq (z_pos_part (nat_to_z n)) n {
+    induction n;
+    { rfl }
+    { intros k ih;
+      unfold nat_to_z;
+      have hnn := nat_to_z_neg_part k;
+      cases hz : nat_to_z k;
+      { rw [hz] at ih; rw [<- ih]; rfl }
+      { intros p hz' hnn';
+        rw [hz'] at ih;
+        unfold z_add; unfold z_pos_part;
+        rw [pos_to_nat_add p Pos.xH];
+        unfold pos_to_nat;
+        rw [add_succ_right (pos_to_nat p) Nat.zero, add_zero_right (pos_to_nat p), ih];
+        rfl }
+      { intros p _ hnn'; exact ex_falso (pos_to_nat_ne_zero p hnn') } }
+}
+
+theorem nat_to_z_nonneg (n : Nat) : ZLe Z.Z0 (nat_to_z n) {
+    apply nat_diff_to_z_le;
+    rw [nat_to_z_neg_part n];
+    rfl
+}
+
+theorem nat_to_z_inj (a b : Nat) (h : Eq (nat_to_z a) (nat_to_z b)) : Eq a b {
+    rw [<- nat_to_z_pos_part a, h, nat_to_z_pos_part b];
+    rfl
+}
+
+theorem nat_eq_to_z_eq (a b : Nat) (h : Eq a b) : Eq (nat_to_z a) (nat_to_z b) {
+    rw [h]; rfl
+}
+
+theorem nat_not_eq_to_z_ne (a b : Nat) (h : Not (Eq a b)) : Not (Eq (nat_to_z a) (nat_to_z b)) {
+    intro hz; exact h (nat_to_z_inj a b hz)
+}
+
+theorem nat_to_z_add (a b : Nat) : Eq (nat_to_z (add a b)) (z_add (nat_to_z a) (nat_to_z b)) {
+    induction a;
+    { rw [z_add_zero_left (nat_to_z b)]; rfl }
+    { intros k ih;
+      unfold add;
+      unfold nat_to_z;
+      rw [ih, z_add_assoc (nat_to_z k) (nat_to_z b) (Z.Zpos Pos.xH),
+          z_add_comm (nat_to_z b) (Z.Zpos Pos.xH),
+          <- z_add_assoc (nat_to_z k) (Z.Zpos Pos.xH) (nat_to_z b)];
+      rfl }
+}
+
+theorem nat_to_z_mul (a b : Nat) : Eq (nat_to_z (mul a b)) (z_mul (nat_to_z a) (nat_to_z b)) {
+    induction a;
+    { rfl }
+    { intros k ih;
+      unfold mul;
+      rw [nat_to_z_add b (mul k b), ih];
+      unfold nat_to_z;
+      rw [z_mul_add_right (nat_to_z k) (Z.Zpos Pos.xH) (nat_to_z b),
+          z_mul_one_left (nat_to_z b),
+          z_add_comm (nat_to_z b) (z_mul (nat_to_z k) (nat_to_z b))];
+      rfl }
+}
+
+theorem nat_le_to_z_le (a b : Nat) (h : NatLe a b) : ZLe (nat_to_z a) (nat_to_z b) {
+    apply nat_diff_to_z_le;
+    rw [nat_to_z_pos_part a, nat_to_z_neg_part a, nat_to_z_pos_part b, nat_to_z_neg_part b,
+        add_zero_right a, add_zero_right b];
+    exact h
+}
+
+theorem z_le_to_nat_le (a b : Nat) (h : ZLe (nat_to_z a) (nat_to_z b)) : NatLe a b {
+    have hd := z_le_to_nat_diff (nat_to_z a) (nat_to_z b) h;
+    rw [nat_to_z_pos_part a, nat_to_z_neg_part a, nat_to_z_pos_part b, nat_to_z_neg_part b,
+        add_zero_right a, add_zero_right b] at hd;
+    exact hd
+}
+
+theorem nat_lt_to_z_lt (a b : Nat) (h : NatLt a b) : ZLt (nat_to_z a) (nat_to_z b) {
+    exact nat_le_to_z_le (Nat.succ a) b h
+}
+
+theorem z_lt_to_nat_lt (a b : Nat) (h : ZLt (nat_to_z a) (nat_to_z b)) : NatLt a b {
+    exact z_le_to_nat_le (Nat.succ a) b h
+}
+
+theorem nat_not_le_to_z_lt (a b : Nat) (h : Not (NatLe a b)) : ZLt (nat_to_z b) (nat_to_z a) {
+    apply z_not_le_to_lt;
+    intro hz;
+    exact h (z_le_to_nat_le a b hz)
+}
+
+theorem nat_not_lt_to_z_le (a b : Nat) (h : Not (NatLt a b)) : ZLe (nat_to_z b) (nat_to_z a) {
+    apply z_not_lt_to_le;
+    intro hz;
+    exact h (z_lt_to_nat_lt a b hz)
+}
+
+instance dec_z_le (a b : Z) : Decidable (ZLe a b) := Decidable {
+    dec := dec_from_bool (ZLe a b) (z_le_bool a b)
+        (fun (h : Eq (z_le_bool a b) Bool.true) => h)
+        (fun (h : Eq (z_le_bool a b) Bool.false) => fun (hle : ZLe a b) => bool_true_ne_false (eq_trans (eq_symm hle) h))
+}
+
+instance dec_z_lt (a b : Z) : Decidable (ZLt a b) := Decidable {
+    dec := dec_from_bool (ZLt a b) (z_le_bool (z_add a (Z.Zpos Pos.xH)) b)
+        (fun (h : Eq (z_le_bool (z_add a (Z.Zpos Pos.xH)) b) Bool.true) => h)
+        (fun (h : Eq (z_le_bool (z_add a (Z.Zpos Pos.xH)) b) Bool.false) => fun (hlt : ZLt a b) => bool_true_ne_false (eq_trans (eq_symm hlt) h))
+}
+
+inductive LinExpr : Type {
+    lconst : Z -> LinExpr,
+    lvar : Nat -> LinExpr,
+    ladd : LinExpr -> LinExpr -> LinExpr,
+    lneg : LinExpr -> LinExpr,
+    lsub : LinExpr -> LinExpr -> LinExpr,
+    lscale : Z -> LinExpr -> LinExpr
+}
+
+structure LinForm : Type {
+    const_term : Z,
+    coeffs : List Z
+}
+
+def eval_lin (env : List Z) (e : LinExpr) : Z :=
+    match e {
+        | lconst c => c,
+        | lvar i => list_get_d env i Z.Z0,
+        | ladd a b => z_add (eval_lin env a) (eval_lin env b),
+        | lneg a => z_neg (eval_lin env a),
+        | lsub a b => z_sub (eval_lin env a) (eval_lin env b),
+        | lscale k a => z_mul k (eval_lin env a)
+    }
+
+def dot_z (cs : List Z) (env : List Z) : Z :=
+    match cs {
+        | nil => Z.Z0,
+        | cons c ctl => match env {
+            | nil => Z.Z0,
+            | cons v vtl => z_add (z_mul c v) (dot_z ctl vtl)
+        }
+    }
+
+def eval_form (env : List Z) (f : LinForm) : Z :=
+    z_add (LinForm.const_term f) (dot_z (LinForm.coeffs f) env)
+
+def coeffs_unit (i : Nat) : List Z :=
+    match i {
+        | zero => List.cons Z (Z.Zpos Pos.xH) (List.nil Z),
+        | succ k => List.cons Z Z.Z0 (coeffs_unit k)
+    }
+
+def coeffs_add (xs ys : List Z) : List Z :=
+    match xs {
+        | nil => ys,
+        | cons x xtl => match ys {
+            | nil => List.cons Z x xtl,
+            | cons y ytl => List.cons Z (z_add x y) (coeffs_add xtl ytl)
+        }
+    }
+
+def coeffs_neg (xs : List Z) : List Z :=
+    match xs {
+        | nil => List.nil Z,
+        | cons x xtl => List.cons Z (z_neg x) (coeffs_neg xtl)
+    }
+
+def coeffs_scale (k : Z) (xs : List Z) : List Z :=
+    match xs {
+        | nil => List.nil Z,
+        | cons x xtl => List.cons Z (z_mul k x) (coeffs_scale k xtl)
+    }
+
+def form_add (f1 f2 : LinForm) : LinForm :=
+    LinForm {
+        const_term := z_add (LinForm.const_term f1) (LinForm.const_term f2),
+        coeffs := coeffs_add (LinForm.coeffs f1) (LinForm.coeffs f2)
+    }
+
+def form_neg (f : LinForm) : LinForm :=
+    LinForm {
+        const_term := z_neg (LinForm.const_term f),
+        coeffs := coeffs_neg (LinForm.coeffs f)
+    }
+
+def form_scale (k : Z) (f : LinForm) : LinForm :=
+    LinForm {
+        const_term := z_mul k (LinForm.const_term f),
+        coeffs := coeffs_scale k (LinForm.coeffs f)
+    }
+
+def norm_lin (e : LinExpr) : LinForm :=
+    match e {
+        | lconst c => LinForm { const_term := c, coeffs := List.nil Z },
+        | lvar i => LinForm { const_term := Z.Z0, coeffs := coeffs_unit i },
+        | ladd a b => form_add (norm_lin a) (norm_lin b),
+        | lneg a => form_neg (norm_lin a),
+        | lsub a b => form_add (norm_lin a) (form_neg (norm_lin b)),
+        | lscale k a => form_scale k (norm_lin a)
+    }
+
+def coeffs_all_zero (xs : List Z) : Bool :=
+    match xs {
+        | nil => Bool.true,
+        | cons x xtl => if z_is_zero x then coeffs_all_zero xtl else Bool.false
+    }
+
+def coeffs_eq (xs ys : List Z) : Bool :=
+    match xs {
+        | nil => coeffs_all_zero ys,
+        | cons x xtl => match ys {
+            | nil => coeffs_all_zero (List.cons Z x xtl),
+            | cons y ytl => if z_beq x y then coeffs_eq xtl ytl else Bool.false
+        }
+    }
+
+def norm_eq (f1 f2 : LinForm) : Bool :=
+    if z_beq (LinForm.const_term f1) (LinForm.const_term f2) then
+        coeffs_eq (LinForm.coeffs f1) (LinForm.coeffs f2)
+    else
+        Bool.false
+
+def is_pos_const (f : LinForm) : Bool :=
+    if z_pos_bool (LinForm.const_term f) then
+        coeffs_all_zero (LinForm.coeffs f)
+    else
+        Bool.false
+
+def all_nonneg_z (ws : List Z) : Bool :=
+    match ws {
+        | nil => Bool.true,
+        | cons w wtl => if z_nonneg_bool w then all_nonneg_z wtl else Bool.false
+    }
+
+def lin_comb (ws : List Z) (hs : List LinExpr) : LinExpr :=
+    match ws {
+        | nil => LinExpr.lconst Z.Z0,
+        | cons w wtl => match hs {
+            | nil => LinExpr.lconst Z.Z0,
+            | cons h htl => LinExpr.ladd (LinExpr.lscale w h) (lin_comb wtl htl)
+        }
+    }
+
+inductive AllLeZero (env : List Z) : List LinExpr -> Prop {
+    nil : AllLeZero env (List.nil LinExpr),
+    cons : (e : LinExpr) -> (es : List LinExpr) -> ZLe (eval_lin env e) Z.Z0 -> AllLeZero env es -> AllLeZero env (List.cons LinExpr e es)
+}
+
+theorem dot_z_unit (i : Nat) (env : List Z) : Eq (dot_z (coeffs_unit i) env) (list_get_d env i Z.Z0) {
+    induction i generalizing env;
+    { intro env';
+      cases env';
+      { rfl }
+      { intros v vtl;
+        unfold coeffs_unit; unfold dot_z; unfold list_get_d;
+        rw [z_mul_one_left v, z_add_zero_right v];
+        rfl } }
+    { intros k ih env';
+      cases env';
+      { rfl }
+      { intros v vtl;
+        unfold coeffs_unit; unfold dot_z; unfold list_get_d;
+        rw [z_add_zero_left (dot_z (coeffs_unit k) vtl)];
+        exact ih vtl } }
+}
+
+theorem dot_z_add (xs ys env : List Z)
+    : Eq (dot_z (coeffs_add xs ys) env) (z_add (dot_z xs env) (dot_z ys env))
+{
+    induction xs generalizing ys env;
+    { intros ys' env'; rw [z_add_zero_left (dot_z ys' env')]; rfl }
+    { intros x xtl ih ys' env';
+      cases ys';
+      { rw [z_add_zero_right (dot_z (List.cons Z x xtl) env')]; rfl }
+      { intros y ytl;
+        cases env';
+        { rfl }
+        { intros v vtl;
+          unfold coeffs_add; unfold dot_z;
+          rw [ih ytl vtl, z_mul_add_right x y v,
+              z_add_assoc (z_mul x v) (z_mul y v) (z_add (dot_z xtl vtl) (dot_z ytl vtl)),
+              <- z_add_assoc (z_mul y v) (dot_z xtl vtl) (dot_z ytl vtl),
+              z_add_comm (z_mul y v) (dot_z xtl vtl),
+              z_add_assoc (dot_z xtl vtl) (z_mul y v) (dot_z ytl vtl),
+              <- z_add_assoc (z_mul x v) (dot_z xtl vtl) (z_add (z_mul y v) (dot_z ytl vtl))];
+          rfl } } }
+}
+
+theorem dot_z_neg (xs env : List Z) : Eq (dot_z (coeffs_neg xs) env) (z_neg (dot_z xs env)) {
+    induction xs generalizing env;
+    { intro env'; rfl }
+    { intros x xtl ih env';
+      cases env';
+      { rfl }
+      { intros v vtl;
+        unfold coeffs_neg; unfold dot_z;
+        rw [ih vtl, z_mul_neg_left x v, z_neg_add (z_mul x v) (dot_z xtl vtl)];
+        rfl } }
+}
+
+theorem dot_z_scale (k : Z) (xs env : List Z) : Eq (dot_z (coeffs_scale k xs) env) (z_mul k (dot_z xs env)) {
+    induction xs generalizing env;
+    { intro env'; rw [z_mul_zero_right k]; rfl }
+    { intros x xtl ih env';
+      cases env';
+      { rw [z_mul_zero_right k]; rfl }
+      { intros v vtl;
+        unfold coeffs_scale; unfold dot_z;
+        rw [ih vtl, z_mul_assoc k x v, z_mul_add_left k (z_mul x v) (dot_z xtl vtl)];
+        rfl } }
+}
+
+theorem eval_form_add (env : List Z) (f1 f2 : LinForm)
+    : Eq (eval_form env (form_add f1 f2)) (z_add (eval_form env f1) (eval_form env f2))
+{
+    unfold eval_form; unfold form_add;
+    rw [dot_z_add (LinForm.coeffs f1) (LinForm.coeffs f2) env,
+        z_add_assoc (LinForm.const_term f1) (LinForm.const_term f2) (z_add (dot_z (LinForm.coeffs f1) env) (dot_z (LinForm.coeffs f2) env)),
+        <- z_add_assoc (LinForm.const_term f2) (dot_z (LinForm.coeffs f1) env) (dot_z (LinForm.coeffs f2) env),
+        z_add_comm (LinForm.const_term f2) (dot_z (LinForm.coeffs f1) env),
+        z_add_assoc (dot_z (LinForm.coeffs f1) env) (LinForm.const_term f2) (dot_z (LinForm.coeffs f2) env),
+        <- z_add_assoc (LinForm.const_term f1) (dot_z (LinForm.coeffs f1) env) (z_add (LinForm.const_term f2) (dot_z (LinForm.coeffs f2) env))];
+    rfl
+}
+
+theorem eval_form_neg (env : List Z) (f : LinForm)
+    : Eq (eval_form env (form_neg f)) (z_neg (eval_form env f))
+{
+    unfold eval_form; unfold form_neg;
+    rw [dot_z_neg (LinForm.coeffs f) env, z_neg_add (LinForm.const_term f) (dot_z (LinForm.coeffs f) env)];
+    rfl
+}
+
+theorem eval_form_scale (env : List Z) (k : Z) (f : LinForm)
+    : Eq (eval_form env (form_scale k f)) (z_mul k (eval_form env f))
+{
+    unfold eval_form; unfold form_scale;
+    rw [dot_z_scale k (LinForm.coeffs f) env, z_mul_add_left k (LinForm.const_term f) (dot_z (LinForm.coeffs f) env)];
+    rfl
+}
+
+theorem eval_norm_lin (env : List Z) (e : LinExpr) : Eq (eval_lin env e) (eval_form env (norm_lin e)) {
+    induction e;
+    { intro c; unfold eval_lin; unfold norm_lin; unfold eval_form; rw [z_add_zero_right c]; rfl }
+    { intro i; unfold eval_lin; unfold norm_lin; unfold eval_form; rw [z_add_zero_left (dot_z (coeffs_unit i) env), dot_z_unit i env]; rfl }
+    { intros a b iha ihb;
+      unfold eval_lin; unfold norm_lin;
+      rw [eval_form_add env (norm_lin a) (norm_lin b), iha, ihb];
+      rfl }
+    { intros a iha;
+      unfold eval_lin; unfold norm_lin;
+      rw [eval_form_neg env (norm_lin a), iha];
+      rfl }
+    { intros a b iha ihb;
+      unfold eval_lin; unfold norm_lin; unfold z_sub;
+      rw [eval_form_add env (norm_lin a) (form_neg (norm_lin b)), eval_form_neg env (norm_lin b), iha, ihb];
+      rfl }
+    { intros k a iha;
+      unfold eval_lin; unfold norm_lin;
+      rw [eval_form_scale env k (norm_lin a), iha];
+      rfl }
+}
+
+theorem z_is_zero_eq (x : Z) (h : Eq (z_is_zero x) Bool.true) : Eq x Z.Z0 {
+    cases x;
+    { intro _; rfl }
+    { intros p h0; simp_all }
+    { intros p h0; simp_all }
+}
+
+theorem z_beq_eq (x y : Z) (h : Eq (z_beq x y) Bool.true) : Eq x y {
+    have hz : Eq (z_sub x y) Z.Z0 := z_is_zero_eq (z_sub x y) h;
+    have h1 : Eq (z_add (z_sub x y) y) (z_add Z.Z0 y) { rw [hz]; rfl };
+    unfold z_sub at h1;
+    rw [z_add_assoc x (z_neg y) y, z_add_comm (z_neg y) y, z_add_neg_cancel y, z_add_zero_right x, z_add_zero_left y] at h1;
+    exact h1
+}
+
+theorem dot_z_all_zero (xs env : List Z) (h : Eq (coeffs_all_zero xs) Bool.true) : Eq (dot_z xs env) Z.Z0 {
+    induction xs generalizing env;
+    { intros env' _; rfl }
+    { intros x xtl ih env' h0;
+      unfold coeffs_all_zero at h0;
+      by_cases hx : z_is_zero x;
+      { rw [hx] at h0;
+        cases env';
+        { rfl }
+        { intros v vtl;
+          unfold dot_z;
+          rw [z_is_zero_eq x hx, z_mul_zero_left v, z_add_zero_left (dot_z xtl vtl)];
+          exact ih vtl h0 } }
+      { rw [hx] at h0; simp_all } }
+}
+
+theorem dot_z_eq_of_coeffs_eq (xs ys env : List Z) (h : Eq (coeffs_eq xs ys) Bool.true)
+    : Eq (dot_z xs env) (dot_z ys env)
+{
+    induction xs generalizing ys env;
+    { intros ys' env' h0;
+      exact eq_symm (dot_z_all_zero ys' env' h0) }
+    { intros x xtl ih ys' env' h0;
+      cases ys';
+      { intro h0; exact dot_z_all_zero (List.cons Z x xtl) env' h0 }
+      { intros y ytl h0;
+        unfold coeffs_eq at h0;
+        by_cases hxy : z_beq x y;
+        { rw [hxy] at h0;
+          cases env';
+          { rfl }
+          { intros v vtl;
+            unfold dot_z;
+            rw [z_beq_eq x y hxy, ih ytl vtl h0];
+            rfl } }
+        { rw [hxy] at h0; simp_all } } }
+}
+
+theorem eval_form_eq_of_norm_eq (env : List Z) (f1 f2 : LinForm) (h : Eq (norm_eq f1 f2) Bool.true)
+    : Eq (eval_form env f1) (eval_form env f2)
+{
+    unfold norm_eq at h;
+    by_cases hc : z_beq (LinForm.const_term f1) (LinForm.const_term f2);
+    { rw [hc] at h;
+      unfold eval_form;
+      rw [z_beq_eq (LinForm.const_term f1) (LinForm.const_term f2) hc,
+          dot_z_eq_of_coeffs_eq (LinForm.coeffs f1) (LinForm.coeffs f2) env h];
+      rfl }
+    { rw [hc] at h; simp_all }
+}
+
+theorem lin_eq_sound (env : List Z) (e1 e2 : LinExpr)
+    (h : Eq (norm_eq (norm_lin e1) (norm_lin e2)) Bool.true)
+    : Eq (eval_lin env e1) (eval_lin env e2)
+{
+    rw [eval_norm_lin env e1, eval_norm_lin env e2];
+    exact eval_form_eq_of_norm_eq env (norm_lin e1) (norm_lin e2) h
+}
+
+theorem lin_comb_le_zero (env : List Z) (hs : List LinExpr) (hh : AllLeZero env hs)
+    (ws : List Z) (hw : Eq (all_nonneg_z ws) Bool.true)
+    : ZLe (eval_lin env (lin_comb ws hs)) Z.Z0
+{
+    induction hh generalizing ws;
+    { intros ws' _;
+      cases ws';
+      { intro _; exact z_le_refl Z.Z0 }
+      { intros w wtl _; exact z_le_refl Z.Z0 } }
+    { intros e es he hrest ih ws' hw';
+      cases ws';
+      { intro _; exact z_le_refl Z.Z0 }
+      { intros w wtl hw';
+        unfold all_nonneg_z at hw';
+        by_cases hwn : z_nonneg_bool w;
+        { rw [hwn] at hw';
+          unfold lin_comb; unfold eval_lin;
+          exact z_le_add_zero (z_mul w (eval_lin env e)) (eval_lin env (lin_comb wtl es))
+              (z_le_mul_nonneg_zero w (eval_lin env e) hwn he) (ih wtl hw') }
+        { rw [hwn] at hw'; simp_all } } }
+}
+
+theorem z_pos_not_le_zero (c : Z) (hp : Eq (z_pos_bool c) Bool.true) (hle : ZLe c Z.Z0) : False {
+    cases c;
+    { intros hp0 _; simp_all }
+    { intros p _ hle0;
+      unfold ZLe at hle0; unfold z_le_bool at hle0; unfold z_sub at hle0; unfold z_neg at hle0; unfold z_add at hle0;
+      simp_all }
+    { intros p hp0 _; simp_all }
+}
+
+theorem farkas_unsat (env : List Z) (hyps : List LinExpr) (weights : List Z)
+    (hh : AllLeZero env hyps)
+    (hw : Eq (all_nonneg_z weights) Bool.true)
+    (hc : Eq (is_pos_const (norm_lin (lin_comb weights hyps))) Bool.true)
+    : False
+{
+    have hle : ZLe (eval_lin env (lin_comb weights hyps)) Z.Z0 := lin_comb_le_zero env hyps hh weights hw;
+    rw [eval_norm_lin env (lin_comb weights hyps)] at hle;
+    unfold is_pos_const at hc;
+    by_cases hp : z_pos_bool (LinForm.const_term (norm_lin (lin_comb weights hyps)));
+    { rw [hp] at hc;
+      unfold eval_form at hle;
+      rw [dot_z_all_zero (LinForm.coeffs (norm_lin (lin_comb weights hyps))) env hc,
+          z_add_zero_right (LinForm.const_term (norm_lin (lin_comb weights hyps)))] at hle;
+      exact z_pos_not_le_zero (LinForm.const_term (norm_lin (lin_comb weights hyps))) hp hle }
+    { rw [hp] at hc; simp_all }
+}

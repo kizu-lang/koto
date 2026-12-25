@@ -148,3 +148,235 @@ theorem mul_assoc (a b c : Nat) : Eq (mul (mul a b) c) (mul a (mul b c)) {
     { rfl }
     { intros k ih; rw [mul_add_right b (mul k b) c, ih]; rfl }
 }
+
+def nat_beq (a b : Nat) : Bool :=
+    match a, b {
+        | zero, zero => Bool.true,
+        | succ x, succ y => nat_beq x y,
+        | _, _ => Bool.false
+    }
+
+def nat_leb (a b : Nat) : Bool :=
+    match a, b {
+        | zero, _ => Bool.true,
+        | succ _, zero => Bool.false,
+        | succ x, succ y => nat_leb x y
+    }
+
+def nat_ltb (a b : Nat) : Bool := nat_leb (Nat.succ a) b
+
+def nat_sub (a b : Nat) : Nat :=
+    match a, b {
+        | zero, _ => Nat.zero,
+        | succ x, zero => Nat.succ x,
+        | succ x, succ y => nat_sub x y
+    }
+
+def NatLe (a b : Nat) : Prop := Eq (nat_leb a b) Bool.true
+
+def NatLt (a b : Nat) : Prop := NatLe (Nat.succ a) b
+
+theorem succ_inj {m n : Nat} (h : Eq (Nat.succ m) (Nat.succ n)) : Eq m n {
+    exact eq_cong pred h
+}
+
+theorem add_cancel_left (k m n : Nat) (h : Eq (add k m) (add k n)) : Eq m n {
+    induction k;
+    { intro h0; exact h0 }
+    { intros j ih h1; exact ih (succ_inj h1) }
+}
+
+theorem add_cancel_right (m n k : Nat) (h : Eq (add m k) (add n k)) : Eq m n {
+    rw [add_comm m k] at h;
+    rw [add_comm n k] at h;
+    exact add_cancel_left k m n h
+}
+
+theorem add_right_comm (a b c : Nat) : Eq (add (add a b) c) (add (add a c) b) {
+    rw [add_assoc a b c, add_comm b c, <- add_assoc a c b];
+    rfl
+}
+
+theorem nat_double_inj (a b : Nat) (h : Eq (add a a) (add b b)) : Eq a b {
+    induction a generalizing b;
+    { intro b'; cases b'; { intro _; rfl } { intros k h0; simp_all } }
+    { intros k ih b' h0;
+      cases b';
+      { simp_all }
+      { intros m hm;
+        rw [add_succ_right k k] at hm;
+        rw [add_succ_right m m] at hm;
+        have h1 : Eq (add k k) (add m m) := succ_inj (succ_inj hm);
+        rw [ih m h1];
+        rfl } }
+}
+
+theorem nat_double_ne_succ_double (a b : Nat) (h : Eq (add a a) (Nat.succ (add b b))) : False {
+    induction a generalizing b;
+    { intros b' h0; simp_all }
+    { intros k ih b' h0;
+      cases b';
+      { intro hm;
+        rw [add_succ_right k k] at hm;
+        have h1 : Eq (Nat.succ (add k k)) Nat.zero := succ_inj hm;
+        simp_all }
+      { intros m hm;
+        rw [add_succ_right k k] at hm;
+        rw [add_succ_right m m] at hm;
+        exact ih m (succ_inj (succ_inj hm)) } }
+}
+
+theorem nat_beq_refl (n : Nat) : Eq (nat_beq n n) Bool.true {
+    induction n;
+    { rfl }
+    { intros k ih; exact ih }
+}
+
+theorem nat_beq_eq {a b : Nat} (h : Eq (nat_beq a b) Bool.true) : Eq a b {
+    induction a generalizing b;
+    { intro b'; cases b'; { intro _; rfl } { intros k hk; simp_all } }
+    { intros k ih b';
+      cases b';
+      { intro h0; simp_all }
+      { intros m hm; rw [ih m hm]; rfl } }
+}
+
+theorem nat_eq_beq {a b : Nat} (h : Eq a b) : Eq (nat_beq a b) Bool.true {
+    rw [h];
+    exact nat_beq_refl b
+}
+
+theorem nat_beq_false_ne {a b : Nat} (h : Eq (nat_beq a b) Bool.false) : Not (Eq a b) {
+    intro heq;
+    rw [nat_eq_beq heq] at h;
+    simp_all
+}
+
+def dec_from_bool (P : Prop) (b : Bool)
+    (ht : Eq b Bool.true -> P) (hf : Eq b Bool.false -> Not P) : Dec P :=
+    Bool.rec@1
+        (fun (x : Bool) => (Eq x Bool.true -> P) -> (Eq x Bool.false -> Not P) -> Dec P)
+        (fun (_ : Eq Bool.false Bool.true -> P) (f : Eq Bool.false Bool.false -> Not P) =>
+            Dec.isFalse P (f (Eq.refl Bool.false)))
+        (fun (t : Eq Bool.true Bool.true -> P) (_ : Eq Bool.true Bool.false -> Not P) =>
+            Dec.isTrue P (t (Eq.refl Bool.true)))
+        b ht hf
+
+theorem bool_true_ne_false (h : Eq Bool.true Bool.false) : False {
+    decide
+}
+
+theorem bool_false_ne_true (h : Eq Bool.false Bool.true) : False {
+    decide
+}
+
+instance dec_eq_nat (a b : Nat) : Decidable (Eq a b) := Decidable {
+    dec := dec_from_bool (Eq a b) (nat_beq a b)
+        (fun (h : Eq (nat_beq a b) Bool.true) => nat_beq_eq h)
+        (fun (h : Eq (nat_beq a b) Bool.false) => nat_beq_false_ne h)
+}
+
+theorem nat_leb_refl (n : Nat) : NatLe n n {
+    induction n;
+    { rfl }
+    { intros k ih; exact ih }
+}
+
+theorem nat_leb_zero (n : Nat) : NatLe Nat.zero n {
+    rfl
+}
+
+theorem nat_leb_succ_cancel (a b : Nat) : Eq (nat_leb (Nat.succ a) (Nat.succ b)) (nat_leb a b) {
+    rfl
+}
+
+theorem nat_leb_add_left (k a b : Nat) : Eq (nat_leb (add k a) (add k b)) (nat_leb a b) {
+    induction k;
+    { rfl }
+    { intros j ih; exact ih }
+}
+
+theorem nat_leb_add_right (a b k : Nat) : Eq (nat_leb (add a k) (add b k)) (nat_leb a b) {
+    rw [add_comm a k, add_comm b k];
+    exact nat_leb_add_left k a b
+}
+
+theorem nat_leb_trans (a b c : Nat) (h1 : NatLe a b) (h2 : NatLe b c) : NatLe a c {
+    induction a generalizing b c;
+    { intros b' c' _ _; rfl }
+    { intros k ih b' c' h1' h2';
+      cases b';
+      { simp_all }
+      { intro m;
+        cases c';
+        { intros h1m h2m; simp_all }
+        { intros n h1m h2m; exact ih m n h1m h2m } } }
+}
+
+theorem nat_leb_add_compat (a1 b1 a2 b2 : Nat) (h1 : NatLe a1 b1) (h2 : NatLe a2 b2)
+    : NatLe (add a1 a2) (add b1 b2)
+{
+    have p1 : NatLe (add a1 a2) (add b1 a2) {
+        unfold NatLe;
+        rw [nat_leb_add_right a1 b1 a2];
+        exact h1
+    };
+    have p2 : NatLe (add b1 a2) (add b1 b2) {
+        unfold NatLe;
+        rw [nat_leb_add_left b1 a2 b2];
+        exact h2
+    };
+    exact nat_leb_trans (add a1 a2) (add b1 a2) (add b1 b2) p1 p2
+}
+
+theorem nat_leb_antisymm (a b : Nat) (h1 : NatLe a b) (h2 : NatLe b a) : Eq a b {
+    induction a generalizing b;
+    { intro b'; cases b'; { intros _ _; rfl } { intros m _ h2'; simp_all } }
+    { intros k ih b';
+      cases b';
+      { intros h1' _; simp_all }
+      { intros m h1' h2'; rw [ih m h1' h2']; rfl } }
+}
+
+theorem nat_leb_false_to_lt (a b : Nat) (h : Eq (nat_leb a b) Bool.false) : NatLt b a {
+    induction a generalizing b;
+    { intros b' h0; simp_all }
+    { intros k ih b';
+      cases b';
+      { intro _; rfl }
+      { intros m hm; exact ih m hm } }
+}
+
+theorem nat_leb_total (a b : Nat) : Or (NatLe a b) (NatLt b a) {
+    by_cases h : nat_leb a b;
+    { left; exact h }
+    { right; exact nat_leb_false_to_lt a b h }
+}
+
+theorem nat_le_not_lt (a b : Nat) (h1 : NatLe a b) (h2 : NatLt b a) : False {
+    induction a generalizing b;
+    { intros b' _ h2'; simp_all }
+    { intros k ih b';
+      cases b';
+      { intros h1' _; simp_all }
+      { intros m h1' h2'; exact ih m h1' h2' } }
+}
+
+theorem nat_leb_mul_right (a b k : Nat) (h : NatLe a b) : NatLe (mul a k) (mul b k) {
+    induction k;
+    { rw [mul_zero_right a, mul_zero_right b]; rfl }
+    { intros j ih;
+      rw [mul_succ_right a j, mul_succ_right b j];
+      exact nat_leb_add_compat a b (mul a j) (mul b j) h ih }
+}
+
+theorem nat_leb_mul_left (k a b : Nat) (h : NatLe a b) : NatLe (mul k a) (mul k b) {
+    rw [mul_comm k a, mul_comm k b];
+    exact nat_leb_mul_right a b k h
+}
+
+instance dec_nat_le (a b : Nat) : Decidable (NatLe a b) := Decidable {
+    dec := dec_from_bool (NatLe a b) (nat_leb a b)
+        (fun (h : Eq (nat_leb a b) Bool.true) => h)
+        (fun (h : Eq (nat_leb a b) Bool.false) => fun (hle : NatLe a b) => nat_le_not_lt a b hle (nat_leb_false_to_lt a b h))
+}

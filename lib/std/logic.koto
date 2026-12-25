@@ -110,3 +110,47 @@ theorem exists_map {A : Type} {P Q : A -> Prop}
     exists w;
     exact f w pw
 }
+
+inductive Dec (P : Prop) : Type {
+    isFalse : Not P -> Dec P,
+    isTrue : P -> Dec P
+}
+
+class Decidable (P : Prop) : Type {
+    dec : Dec P
+}
+
+instance dec_true : Decidable True := Decidable {
+    dec := Dec.isTrue True True.intro
+}
+
+instance dec_false : Decidable False := Decidable {
+    dec := Dec.isFalse False (fun (h : False) => h)
+}
+
+instance dec_not {P : Prop} [d : Decidable P] : Decidable (Not P) := Decidable {
+    dec := match Decidable.dec {
+        | isFalse hnp => Dec.isTrue (Not P) hnp,
+        | isTrue hp => Dec.isFalse (Not P) (fun (hnp : Not P) => hnp hp)
+    }
+}
+
+instance dec_and {P Q : Prop} [dp : Decidable P] [dq : Decidable Q] : Decidable (And P Q) := Decidable {
+    dec := match @Decidable.dec P dp {
+        | isFalse hnp => Dec.isFalse (And P Q) (fun (h : And P Q) => hnp (and_left h)),
+        | isTrue hp => match @Decidable.dec Q dq {
+            | isFalse hnq => Dec.isFalse (And P Q) (fun (h : And P Q) => hnq (and_right h)),
+            | isTrue hq => Dec.isTrue (And P Q) (And.intro P Q hp hq)
+        }
+    }
+}
+
+instance dec_or {P Q : Prop} [dp : Decidable P] [dq : Decidable Q] : Decidable (Or P Q) := Decidable {
+    dec := match @Decidable.dec P dp {
+        | isTrue hp => Dec.isTrue (Or P Q) (Or.inl P Q hp),
+        | isFalse hnp => match @Decidable.dec Q dq {
+            | isTrue hq => Dec.isTrue (Or P Q) (Or.inr P Q hq),
+            | isFalse hnq => Dec.isFalse (Or P Q) (fun (h : Or P Q) => Or.rec@0 P Q (fun (_ : Or P Q) => False) hnp hnq h)
+        }
+    }
+}

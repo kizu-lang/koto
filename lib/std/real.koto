@@ -1,18 +1,6 @@
 module StdReal
 
-import std.logic
-
-inductive Pos : Type {
-    xH : Pos,
-    xO : Pos -> Pos,
-    xI : Pos -> Pos
-}
-
-inductive Z : Type {
-    Z0 : Z,
-    Zpos : Pos -> Z,
-    Zneg : Pos -> Z
-}
+import std.int
 
 axiom Real : Type
 axiom Rrat : Z -> Pos -> Real
