@@ -4,6 +4,7 @@ import std::fmt;
 import std::mem;
 import std::string;
 import std::thread;
+import std::unicode;
 
 /// Closed exact rational interval [lo, hi] with invariant lo <= hi.
 pub struct Interval {
@@ -2434,6 +2435,7 @@ struct Token {
 
 struct NumParser {
     src: []u8,
+    depth: i64,
     tokens: array::Array<Token>,
     pos: i64,
     failed: bool,
@@ -2441,6 +2443,10 @@ struct NumParser {
 }
 
 fn tokenize_num(var r: mem::Region, src: []u8, var tokens: array::Array<Token>, var err: string::String) -> bool {
+    if !unicode::is_valid_utf8(src) {
+        err.append_bytes(var r, "invalid UTF-8 in source");
+        return false;
+    }
     let n = mem::len(src);
     var i: i64 = 0;
     var line: i64 = 1;
@@ -2602,6 +2608,23 @@ fn cur_tok(p: NumParser) -> Token {
 
 fn tok_bytes(p: NumParser, t: Token) -> []u8 {
     return p.src[t.start..t.end];
+}
+
+fn enter_nested(var r: mem::Region, var p: NumParser) -> bool {
+    if p.depth >= 128 {
+        fail_parse(var r, var p, "syntax nesting limit exceeded");
+        return false;
+    }
+    p.depth = p.depth + 1;
+    return true;
+}
+
+fn restore_depth(var p: NumParser, depth: i64) -> void {
+    p.depth = depth;
+}
+
+fn leave_nested(var p: NumParser) -> void {
+    p.depth = p.depth - 1;
 }
 
 fn fail_parse(var r: mem::Region, var p: NumParser, msg: []u8) -> void {
@@ -2782,6 +2805,8 @@ fn parse_signed_int(var r: mem::Region, var p: NumParser, msg: []u8) -> i64 {
 }
 
 fn parse_expr(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
+    if !enter_nested(var r, var p) { return 0; }
+    defer leave_nested(var p);
     if p.failed {
         return 0;
     }
@@ -2815,6 +2840,8 @@ fn parse_expr(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
 fn parse_implies(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
     let lhs = parse_or(var r, var p, var spec);
     if !p.failed and eat_kind(var p, TokKind::Arrow) {
+        if !enter_nested(var r, var p) { return 0; }
+        defer leave_nested(var p);
         let rhs = parse_implies(var r, var p, var spec);
         return push_expr(var r, var spec, NumOp::Implies, 0, lhs, rhs, -1, "");
     }
@@ -2823,7 +2850,10 @@ fn parse_implies(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64
 
 fn parse_or(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
     var lhs = parse_and(var r, var p, var spec);
+    let saved_depth = p.depth;
+    defer restore_depth(var p, saved_depth);
     while !p.failed and (eat_kw(var p, "or") or eat_kind(var p, TokKind::PipePipe)) {
+        if !enter_nested(var r, var p) { return 0; }
         let rhs = parse_and(var r, var p, var spec);
         lhs = push_expr(var r, var spec, NumOp::Or, 0, lhs, rhs, -1, "");
     }
@@ -2832,7 +2862,10 @@ fn parse_or(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
 
 fn parse_and(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
     var lhs = parse_not(var r, var p, var spec);
+    let saved_depth = p.depth;
+    defer restore_depth(var p, saved_depth);
     while !p.failed and (eat_kw(var p, "and") or eat_kind(var p, TokKind::AmpAmp)) {
+        if !enter_nested(var r, var p) { return 0; }
         let rhs = parse_not(var r, var p, var spec);
         lhs = push_expr(var r, var spec, NumOp::And, 0, lhs, rhs, -1, "");
     }
@@ -2841,6 +2874,8 @@ fn parse_and(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
 
 fn parse_not(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
     if eat_kw(var p, "not") or eat_kind(var p, TokKind::Bang) {
+        if !enter_nested(var r, var p) { return 0; }
+        defer leave_nested(var p);
         let sub = parse_not(var r, var p, var spec);
         return push_expr(var r, var spec, NumOp::Not, 0, sub, -1, -1, "");
     }
@@ -2881,12 +2916,16 @@ fn parse_cmp(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
 
 fn parse_add(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
     var lhs = parse_mul(var r, var p, var spec);
+    let saved_depth = p.depth;
+    defer restore_depth(var p, saved_depth);
     while !p.failed {
         if eat_kind(var p, TokKind::Plus) {
             let rhs = parse_mul(var r, var p, var spec);
+            if !enter_nested(var r, var p) { return 0; }
             lhs = push_expr(var r, var spec, NumOp::Add, 0, lhs, rhs, -1, "");
         } else if eat_kind(var p, TokKind::Minus) {
             let rhs = parse_mul(var r, var p, var spec);
+            if !enter_nested(var r, var p) { return 0; }
             lhs = push_expr(var r, var spec, NumOp::Sub, 0, lhs, rhs, -1, "");
         } else {
             break;
@@ -2897,12 +2936,16 @@ fn parse_add(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
 
 fn parse_mul(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
     var lhs = parse_unary(var r, var p, var spec);
+    let saved_depth = p.depth;
+    defer restore_depth(var p, saved_depth);
     while !p.failed {
         if eat_kind(var p, TokKind::Star) {
             let rhs = parse_unary(var r, var p, var spec);
+            if !enter_nested(var r, var p) { return 0; }
             lhs = push_expr(var r, var spec, NumOp::Mul, 0, lhs, rhs, -1, "");
         } else if eat_kind(var p, TokKind::Slash) {
             let rhs = parse_unary(var r, var p, var spec);
+            if !enter_nested(var r, var p) { return 0; }
             lhs = push_expr(var r, var spec, NumOp::Div, 0, lhs, rhs, -1, "");
         } else {
             break;
@@ -2913,10 +2956,14 @@ fn parse_mul(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
 
 fn parse_unary(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64 {
     if eat_kind(var p, TokKind::Minus) {
+        if !enter_nested(var r, var p) { return 0; }
+        defer leave_nested(var p);
         let sub = parse_unary(var r, var p, var spec);
         return push_expr(var r, var spec, NumOp::Neg, 0, sub, -1, -1, "");
     }
     if eat_kind(var p, TokKind::Plus) {
+        if !enter_nested(var r, var p) { return 0; }
+        defer leave_nested(var p);
         return parse_unary(var r, var p, var spec);
     }
     return parse_pow(var r, var p, var spec);
@@ -3508,6 +3555,7 @@ fn parse_num_spec(var r: mem::Region, src: []u8) -> ParseNumOut {
     }
     var p = NumParser {
         src: src,
+        depth: 0,
         tokens: move tokens,
         pos: 0,
         failed: false,
@@ -11075,6 +11123,7 @@ pub fn parse_discover_spec(var r: mem::Region, src: []u8) -> ParseOptOut {
     }
     var p = NumParser {
         src: src,
+        depth: 0,
         tokens: move tokens,
         pos: 0,
         failed: false,

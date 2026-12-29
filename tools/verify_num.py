@@ -167,7 +167,10 @@ def parse_canonical_int(text):
         return None
     if neg and body == "0":
         return None
-    val = int(body)
+    val = int(body[:512])
+    for start in range(512, len(body), 512):
+        block = body[start : start + 512]
+        val = val * 10 ** len(block) + int(block)
     return -val if neg else val
 
 
@@ -2771,7 +2774,7 @@ def verify_theorem(thm, defs_map, sqrt_bits):
 
     parsed_nodes = []
     for idx, nd in enumerate(nodes):
-        if not isinstance(nd, dict) or nd.get("id") != idx:
+        if not isinstance(nd, dict) or not is_int(nd.get("id")) or nd["id"] != idx:
             return False, 0, 0, f"certificate node {idx} has mismatched or missing id"
         kind = nd.get("kind")
         if kind not in ("Split", "VerifiedLeaf", "PrunedLeaf"):
@@ -2784,6 +2787,8 @@ def verify_theorem(thm, defs_map, sqrt_bits):
     trivial_true_req = req_e.get("op") == "bool" and req_e.get("val") is True
     visited = set()
     stats = [0, 0]
+
+    pending = [(root_id, declared_box)]
 
     def check_node(nid, expected_box):
         if not is_int(nid) or nid < 0 or nid >= len(parsed_nodes):
@@ -2804,15 +2809,11 @@ def verify_theorem(thm, defs_map, sqrt_bits):
                 return False, f"node {nid}: invalid split var index '{v}'"
             blo, bhi = expected_box[v]
             if mid is None or not (blo < mid < bhi):
-                return False, f"node {nid}: split midpoint '{raw_nd.get('mid')}' not strictly inside ({blo}, {bhi})"
+                return False, f"node {nid}: split midpoint not strictly inside parent interval"
             left_box = expected_box[:v] + ((blo, mid),) + expected_box[v + 1 :]
             right_box = expected_box[:v] + ((mid, bhi),) + expected_box[v + 1 :]
-            ok_l, err_l = check_node(lid, left_box)
-            if not ok_l:
-                return False, err_l
-            ok_r, err_r = check_node(rid, right_box)
-            if not ok_r:
-                return False, err_r
+            pending.append((rid, right_box))
+            pending.append((lid, left_box))
             return True, ""
         if any(k in raw_nd for k in ("var", "mid", "left", "right")):
             return False, f"node {nid}: leaf node cannot carry split fields"
@@ -2846,9 +2847,10 @@ def verify_theorem(thm, defs_map, sqrt_bits):
             return False, f"node {nid}: VerifiedLeaf ensures evaluated to {ek}, expected True"
         return True, ""
 
-    ok, err = check_node(root_id, declared_box)
-    if not ok:
-        return False, stats[0], stats[1], err
+    while pending:
+        ok, err = check_node(*pending.pop())
+        if not ok:
+            return False, stats[0], stats[1], err
     if len(visited) != len(parsed_nodes):
         return False, stats[0], stats[1], "unreachable unverified nodes present in certificate"
     return True, stats[0], stats[1], ""
@@ -2915,20 +2917,44 @@ def verify_cert_doc(doc: dict) -> tuple[bool, str]:
     return False, f"FAIL: {first_err}\n{report}"
 
 
+def load_cert_json(path):
+    def checked_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON object key")
+        return obj
+
+    def invalid_constant(token):
+        raise ValueError(f"invalid JSON number: {token}")
+
+    if path == "-":
+        raw = sys.stdin.buffer.read().decode("utf-8")
+    else:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    doc = json.loads(raw, object_pairs_hook=checked_object, parse_constant=invalid_constant)
+    if "\\u" in raw:
+        pending = [doc]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, str):
+                value.encode("utf-8")
+            elif isinstance(value, dict):
+                pending.extend(value)
+                pending.extend(value.values())
+            elif isinstance(value, list):
+                pending.extend(value)
+    return doc
+
+
 def main():
     if len(sys.argv) > 2:
         print("usage: verify_num.py [cert.json | -]", file=sys.stderr)
         return 2
-    if len(sys.argv) == 1 or sys.argv[1] == "-":
-        raw = sys.stdin.read()
-    else:
-        with open(sys.argv[1], "r", encoding="utf-8") as fh:
-            raw = fh.read()
-
     try:
-        doc = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        print(f"error: invalid JSON: {exc}", file=sys.stderr)
+        doc = load_cert_json(sys.argv[1] if len(sys.argv) == 2 else "-")
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"error: cannot read certificate: {exc}", file=sys.stderr)
         return 1
 
     ok, msg = verify_cert_doc(doc)

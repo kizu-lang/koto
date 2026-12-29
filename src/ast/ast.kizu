@@ -404,6 +404,65 @@ pub fn new_spec(var r: mem::Region) -> Spec {
     };
 }
 
+pub fn needs_exploration(spec: Spec) -> bool {
+    return spec.vars.len() > 0 or spec.consts.len() > 0 or spec.init_exprs.len() > 0
+        or spec.actions.len() > 0 or spec.invariants.len() > 0 or spec.reaches.len() > 0 or spec.liveness.len() > 0;
+}
+
+pub fn range_too_wide(lo: i64, hi: i64, max_delta: i64) -> bool {
+    return lo <= 9223372036854775807 - max_delta and hi > lo + max_delta;
+}
+
+pub fn is_integer_op(kind: ExprKind) -> bool {
+    return kind == ExprKind::Neg or kind == ExprKind::Add or kind == ExprKind::Sub
+        or kind == ExprKind::Mul or kind == ExprKind::Div or kind == ExprKind::Mod;
+}
+
+pub fn checked_int(kind: ExprKind, a: i64, b: i64) -> ?i64 {
+    let hi: i64 = 9223372036854775807;
+    let lo = -hi - 1;
+    match kind {
+        Neg => {
+            if a == lo { return null; }
+            return -a;
+        },
+        Add => {
+            if (b > 0 and a > hi - b) or (b < 0 and a < lo - b) { return null; }
+            return a + b;
+        },
+        Sub => {
+            if (b < 0 and a > hi + b) or (b > 0 and a < lo + b) { return null; }
+            return a - b;
+        },
+        Mul => {
+            if a == 0 or b == 0 { return 0; }
+            if a > 0 {
+                if b > hi / a or b < lo / a { return null; }
+            } else if b > 0 {
+                if a < lo / b { return null; }
+            } else if b < hi / a {
+                return null;
+            }
+            return a * b;
+        },
+        Div => {
+            if b == 0 or (a == lo and b == -1) { return null; }
+            return a / b;
+        },
+        Mod => {
+            if b == 0 { return null; }
+            if b == lo {
+                if a >= 0 { return a; }
+                return a - lo;
+            }
+            let m = if b < 0 { -b } else { b };
+            let rem = a % m;
+            return if rem < 0 { rem + m } else { rem };
+        },
+        _ => return null,
+    }
+}
+
 /// Looks up an enum declaration index by name.
 pub fn find_enum(spec: Spec, name: []u8) -> i64 {
     var i: i64 = 0;

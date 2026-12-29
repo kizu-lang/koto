@@ -33,7 +33,7 @@ fn all_passed(
     if exp.eval_error {
         return false;
     }
-    if spec.vars.len() > 0 and exp.nodes.len() == 0 {
+    if ast::needs_exploration(spec) and exp.nodes.len() == 0 {
         return false;
     }
     if exp.truncated and !allow_truncated {
@@ -87,6 +87,16 @@ fn empty_explore(var r: mem::Region) -> eval::ExploreReport {
         mutant_results: array::new<eval::MutantResult>(var r),
         heap: eval::new_val_heap(var r),
     };
+}
+
+fn option_value(args: array::Array<string::String>, idx: i64) -> ?[]u8 {
+    if args.at(idx) |arg| {
+        let b = arg.as_bytes();
+        if mem::len(b) > 0 and (mem::len(b) == 1 or b[0] != 45) {
+            return b;
+        }
+    }
+    return null;
 }
 
 fn parse_strict_i64(bytes: []u8) -> ?i64 {
@@ -155,7 +165,7 @@ fn parse_seed_u64(bytes: []u8) -> ?u64 {
         }
         return val;
     }
-    if n > 19 {
+    if n > 20 {
         return null;
     }
     var val: u64 = 0;
@@ -165,7 +175,11 @@ fn parse_seed_u64(bytes: []u8) -> ?u64 {
         if ch < 48 or ch > 57 {
             return null;
         }
-        val = val * 10 + cast<u64>(ch - 48);
+        let d = cast<u64>(ch - 48);
+        if val > 1844674407370955161 or (val == 1844674407370955161 and d > 5) {
+            return null;
+        }
+        val = val * 10 + d;
         i = i + 1;
     }
     return val;
@@ -303,8 +317,8 @@ fn main() -> io::Error!process::ExitStatus {
                     }
                 } else if mem::equal_bytes(ab, "--applied") {
                     idx = idx + 1;
-                    if argv.at(idx) |av| {
-                        let parts = split_comma_names(var r, av.as_bytes());
+                    if option_value(argv, idx) |av| {
+                        let parts = split_comma_names(var r, av);
                         var pi: i64 = 0;
                         while parts.at(pi) |pt| {
                             let cp = string::from_bytes(var r, pt.as_bytes());
@@ -317,8 +331,8 @@ fn main() -> io::Error!process::ExitStatus {
                     }
                 } else if mem::equal_bytes(ab, "-o") or mem::equal_bytes(ab, "--out") {
                     idx = idx + 1;
-                    if argv.at(idx) |op| {
-                        let cp = string::from_bytes(var r, op.as_bytes());
+                    if option_value(argv, idx) |op| {
+                        let cp = string::from_bytes(var r, op);
                         out_paths.push(var r, move cp);
                     } else {
                         try io::write_stderr_line(handle, "error: missing argument for -o");
@@ -529,8 +543,8 @@ fn main() -> io::Error!process::ExitStatus {
                 let s = arg.as_bytes();
                 if mem::equal_bytes(s, "--target") or mem::equal_bytes(s, "-t") {
                     idx = idx + 1;
-                    if argv.at(idx) |tv| {
-                        let ts = string::from_bytes(var r, tv.as_bytes());
+                    if option_value(argv, idx) |tv| {
+                        let ts = string::from_bytes(var r, tv);
                         selected_targets.push(var r, move ts);
                     } else {
                         try io::write_stderr_line(handle, "error: missing argument for --target");
@@ -643,27 +657,27 @@ fn main() -> io::Error!process::ExitStatus {
             let s = arg.as_bytes();
             if mem::equal_bytes(s, "--html") {
                 i = i + 1;
-                if argv.at(i) |hp| {
+                if option_value(argv, i) |hp| {
                     html_path.clear();
-                    html_path.append_bytes(var r, hp.as_bytes());
+                    html_path.append_bytes(var r, hp);
                 } else {
                     try io::write_stderr_line(handle, "error: missing argument for --html");
                     return process::ExitStatus::Specific(2);
                 }
             } else if mem::equal_bytes(s, "--cert") {
                 i = i + 1;
-                if argv.at(i) |cp| {
+                if option_value(argv, i) |cp| {
                     cert_path.clear();
-                    cert_path.append_bytes(var r, cp.as_bytes());
+                    cert_path.append_bytes(var r, cp);
                 } else {
                     try io::write_stderr_line(handle, "error: missing argument for --cert");
                     return process::ExitStatus::Specific(2);
                 }
             } else if mem::equal_bytes(s, "--emit-num") {
                 i = i + 1;
-                if argv.at(i) |ep| {
+                if option_value(argv, i) |ep| {
                     emit_num_path.clear();
-                    emit_num_path.append_bytes(var r, ep.as_bytes());
+                    emit_num_path.append_bytes(var r, ep);
                 } else {
                     try io::write_stderr_line(handle, "error: missing argument for --emit-num");
                     return process::ExitStatus::Specific(2);
@@ -687,72 +701,72 @@ fn main() -> io::Error!process::ExitStatus {
                 }
             } else if mem::equal_bytes(s, "-o") {
                 i = i + 1;
-                if argv.at(i) |op| {
+                if option_value(argv, i) |op| {
                     out_path.clear();
-                    out_path.append_bytes(var r, op.as_bytes());
+                    out_path.append_bytes(var r, op);
                 } else {
                     try io::write_stderr_line(handle, "error: missing argument for -o");
                     return process::ExitStatus::Specific(2);
                 }
             } else if mem::equal_bytes(s, "--out-itf") {
                 i = i + 1;
-                if argv.at(i) |op| {
+                if option_value(argv, i) |op| {
                     out_itf_path.clear();
-                    out_itf_path.append_bytes(var r, op.as_bytes());
+                    out_itf_path.append_bytes(var r, op);
                 } else {
                     try io::write_stderr_line(handle, "error: missing argument for --out-itf");
                     return process::ExitStatus::Specific(2);
                 }
             } else if mem::equal_bytes(s, "--out-json") {
                 i = i + 1;
-                if argv.at(i) |op| {
+                if option_value(argv, i) |op| {
                     out_json_path.clear();
-                    out_json_path.append_bytes(var r, op.as_bytes());
+                    out_json_path.append_bytes(var r, op);
                 } else {
                     try io::write_stderr_line(handle, "error: missing argument for --out-json");
                     return process::ExitStatus::Specific(2);
                 }
             } else if mem::equal_bytes(s, "--init") {
                 i = i + 1;
-                if argv.at(i) |iv| {
+                if option_value(argv, i) |iv| {
                     sim_init_name.clear();
-                    sim_init_name.append_bytes(var r, iv.as_bytes());
+                    sim_init_name.append_bytes(var r, iv);
                 } else {
                     try io::write_stderr_line(handle, "error: missing argument for --init");
                     return process::ExitStatus::Specific(2);
                 }
             } else if mem::equal_bytes(s, "--step") {
                 i = i + 1;
-                if argv.at(i) |sv| {
+                if option_value(argv, i) |sv| {
                     sim_step_name.clear();
-                    sim_step_name.append_bytes(var r, sv.as_bytes());
+                    sim_step_name.append_bytes(var r, sv);
                 } else {
                     try io::write_stderr_line(handle, "error: missing argument for --step");
                     return process::ExitStatus::Specific(2);
                 }
             } else if mem::equal_bytes(s, "--mutant") {
                 i = i + 1;
-                if argv.at(i) |mv| {
+                if option_value(argv, i) |mv| {
                     sim_mutant_name.clear();
-                    sim_mutant_name.append_bytes(var r, mv.as_bytes());
+                    sim_mutant_name.append_bytes(var r, mv);
                 } else {
                     try io::write_stderr_line(handle, "error: missing argument for --mutant");
                     return process::ExitStatus::Specific(2);
                 }
             } else if mem::equal_bytes(s, "--invariant") or mem::equal_bytes(s, "--inv") {
                 i = i + 1;
-                if argv.at(i) |iv| {
+                if option_value(argv, i) |iv| {
                     sim_inv_name.clear();
-                    sim_inv_name.append_bytes(var r, iv.as_bytes());
+                    sim_inv_name.append_bytes(var r, iv);
                 } else {
                     try io::write_stderr_line(handle, "error: missing argument for --invariant");
                     return process::ExitStatus::Specific(2);
                 }
             } else if mem::equal_bytes(s, "--filter") {
                 i = i + 1;
-                if argv.at(i) |fv| {
+                if option_value(argv, i) |fv| {
                     test_filter.clear();
-                    test_filter.append_bytes(var r, fv.as_bytes());
+                    test_filter.append_bytes(var r, fv);
                 } else {
                     try io::write_stderr_line(handle, "error: missing argument for --filter");
                     return process::ExitStatus::Specific(2);
@@ -889,6 +903,9 @@ fn main() -> io::Error!process::ExitStatus {
                     try io::write_stderr_line(handle, "error: missing argument for --max-liveness-edges");
                     return process::ExitStatus::Specific(2);
                 }
+            } else if is_eval_cic and spec_path.len() > 0 and eval_expr.len() == 0
+                and mem::len(s) > 1 and s[0] == 45 and s[1] >= 48 and s[1] <= 57 {
+                eval_expr.append_bytes(var r, s);
             } else if mem::len(s) > 0 and s[0] == 45 {
                 try io::write_stderr(handle, "error: unknown flag ");
                 try io::write_stderr_line(handle, s);
@@ -968,6 +985,10 @@ fn main() -> io::Error!process::ExitStatus {
             emit_itf,
         );
         let is_non_spec_src = cic::is_cic_source(src_bytes) or search::is_discover_source(src_bytes) or num::is_num_source(src_bytes);
+        if is_non_spec_src and (is_test or is_trace or is_sim or is_smt2) {
+            try io::write_stderr_line(handle, "error: this command requires a state-machine specification");
+            return process::ExitStatus::Specific(2);
+        }
         let check_cacheable = is_check_or_prove and !no_cache and !has_side_effects;
         let test_cacheable = is_test and !is_non_spec_src and !no_cache and !has_side_effects;
         var cache_store = cache::open_store(handle, var r, check_cacheable or test_cacheable, "");
@@ -1337,7 +1358,7 @@ fn main() -> io::Error!process::ExitStatus {
                 let lres = sim::run_lazy_sim(var r, parsed.spec, lcfg);
                 let elapsed = time::monotonic_millis(handle) - t0;
 
-                if out_itf_path.len() > 0 {
+                if out_itf_path.len() > 0 and lres.error_msg.len() == 0 {
                     let n_itf = lres.itf_traces.len();
                     var ti: i64 = 0;
                     while lres.itf_traces.at(ti) |itf| {
@@ -1423,6 +1444,11 @@ fn main() -> io::Error!process::ExitStatus {
 
             let t0 = time::monotonic_millis(handle);
             let cov = sim::run_guided_sim(var r, parsed.spec, seed_u64, count, steps);
+            if cov.heap.fault.len() > 0 {
+                try io::write_stderr(handle, "error: ");
+                try io::write_stderr_line(handle, cov.heap.fault.as_bytes());
+                return process::ExitStatus::Specific(1);
+            }
             let elapsed = time::monotonic_millis(handle) - t0;
             var summary = string::new(var r);
             summary.append_bytes(var r, "sim ");
@@ -1546,6 +1572,15 @@ fn main() -> io::Error!process::ExitStatus {
                 return process::ExitStatus::Specific(0);
             }
             let suite = sim::generate_traces(var r, parsed.spec, seed_u64, count, steps);
+            if suite.heap.fault.len() > 0 {
+                try io::write_stderr(handle, "error: ");
+                try io::write_stderr_line(handle, suite.heap.fault.as_bytes());
+                return process::ExitStatus::Specific(1);
+            }
+            if count > 0 and suite.traces.len() == 0 {
+                try io::write_stderr_line(handle, "error: no initial states produced");
+                return process::ExitStatus::Specific(1);
+            }
             let json_out = sim::suite_to_json(var r, parsed.spec, suite);
             if out_path.len() > 0 {
                 if fs::write_file(handle, out_path.as_bytes(), json_out.as_bytes()) {
@@ -1610,7 +1645,7 @@ fn main() -> io::Error!process::ExitStatus {
         }
 
         let t0 = time::monotonic_millis(handle);
-        let exp = if parsed.spec.vars.len() > 0 {
+        let exp = if ast::needs_exploration(parsed.spec) {
             eval::explore(var r, parsed.spec)
         } else {
             empty_explore(var r)

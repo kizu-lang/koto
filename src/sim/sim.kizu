@@ -115,7 +115,7 @@ pub fn generate_traces(
     }
 
     var ti: i64 = 0;
-    while ti < trace_count {
+    while ti < trace_count and heap.fault.len() == 0 {
         let trace_seed = base_seed + cast<u64>(ti) * 1000003 + 1;
         var rng = trace_seed;
         let init_pick = cast<i64>(next_rand(var rng) % cast<u64>(init_states.len()));
@@ -127,7 +127,7 @@ pub fn generate_traces(
         var steps = array::new<SimStep>(var r);
 
         var si: i64 = 0;
-        while si < max_steps {
+        while si < max_steps and heap.fault.len() == 0 {
             var all_cands = array::new<eval::StepCandidate>(var r);
             var cand_actions = array::new<i64>(var r);
             var moving_idx = array::new<i64>(var r);
@@ -249,7 +249,7 @@ pub fn run_guided_sim(
     let init_offset = cast<i64>(next_rand(var seed_rng) % cast<u64>(init_states.len()));
 
     var ti: i64 = 0;
-    while ti < trace_count {
+    while ti < trace_count and heap.fault.len() == 0 {
         let trace_seed = base_seed + cast<u64>(ti) * 1000003 + 7;
         var rng = trace_seed;
         let init_pick = (ti + init_offset) % init_states.len();
@@ -299,7 +299,7 @@ pub fn run_guided_sim(
         }
 
         var si: i64 = 0;
-        while si < max_steps {
+        while si < max_steps and heap.fault.len() == 0 {
             var all_cands = array::new<eval::StepCandidate>(var r);
             var cand_actions = array::new<i64>(var r);
             var cand_weights = array::new<u64>(var r);
@@ -1306,6 +1306,10 @@ pub fn run_lazy_sim(
                 }
             }
 
+            if heap.fault.len() > 0 {
+                err_msg = string::from_bytes(var r, heap.fault.as_bytes());
+                stop_sim = true;
+            }
             var batch_cnt: i64 = 0;
             while ti < target_samples and batch_cnt < 64 and !stop_sim {
                 region tr(mem::page_backing()) {
@@ -1527,17 +1531,22 @@ pub fn run_lazy_sim(
                             }
                         }
 
-                        if cfg.capture_itf and itf_traces.len() < cfg.n_traces {
+                        if eval_err { stop_sim = true; }
+                        if !eval_err and cfg.capture_itf and itf_traces.len() < cfg.n_traces {
                             let itf = trace_to_itf_json(var r, spec, heap, cur_trace);
                             itf_traces.push(var r, move itf);
                         }
-                        if cfg.capture_json_traces and json_traces.len() < cfg.n_traces {
+                        if !eval_err and cfg.capture_json_traces and json_traces.len() < cfg.n_traces {
                             let jt = trace_steps_to_json_obj(var r, spec, heap, trace_seed, cur_trace);
                             json_traces.push(var r, move jt);
                         }
                     }
                 }
 
+                if heap.fault.len() > 0 {
+                    err_msg = string::from_bytes(var r, heap.fault.as_bytes());
+                    stop_sim = true;
+                }
                 ti = ti + 1;
                 batch_cnt = batch_cnt + 1;
             }

@@ -1089,7 +1089,7 @@ def verify_theorem(thm, datas, data_arities, enums):
     nodes = {}
     parsed_goals = {}
     for nd in nodes_list:
-        if not isinstance(nd, dict) or not is_int(nd.get("id")):
+        if not isinstance(nd, dict) or not is_int(nd.get("id")) or nd["id"] < 0:
             return False, 0, 0, "malformed node entry"
         nid = nd["id"]
         if nid in nodes:
@@ -1109,15 +1109,6 @@ def verify_theorem(thm, datas, data_arities, enums):
     stats = [0, 0]
 
     def check_node(nid):
-        if nid not in nodes:
-            return False, f"node {nid} out of range"
-        st = state.get(nid, 0)
-        if st == 1:
-            return False, f"cycle detected at node {nid}"
-        if st == 2:
-            return True, ""
-        state[nid] = 1
-
         nd = nodes[nid]
         kind = nd.get("kind", "")
         detail = nd.get("detail", "")
@@ -1197,17 +1188,28 @@ def verify_theorem(thm, datas, data_arities, enums):
         else:
             return False, f"node {nid}: unknown certificate kind '{kind}'"
 
-        for cid in children:
-            ok, err = check_node(cid)
-            if not ok:
-                return False, err
-
-        state[nid] = 2
-        stats[0] += 1
         return True, ""
 
-    ok, err = check_node(root_id)
-    return ok, stats[0], stats[1], err
+    pending = [(nid, False) for nid in nodes if nid != root_id]
+    pending.append((root_id, False))
+    while pending:
+        nid, leaving = pending.pop()
+        if leaving:
+            state[nid] = 2
+            stats[0] += 1
+            continue
+        st = state.get(nid, 0)
+        if st == 1:
+            return False, stats[0], stats[1], f"cycle detected at node {nid}"
+        if st == 2:
+            continue
+        ok, err = check_node(nid)
+        if not ok:
+            return False, stats[0], stats[1], err
+        state[nid] = 1
+        pending.append((nid, True))
+        pending.extend((cid, False) for cid in reversed(nodes[nid].get("children", [])))
+    return True, stats[0], stats[1], ""
 
 
 def validate_type_table(table, label):
@@ -1221,20 +1223,44 @@ def validate_type_table(table, label):
     return True, ""
 
 
+def load_cert_json(path):
+    def checked_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON object key")
+        return obj
+
+    def invalid_constant(token):
+        raise ValueError(f"invalid JSON number: {token}")
+
+    if path == "-":
+        raw = sys.stdin.buffer.read().decode("utf-8")
+    else:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+    doc = json.loads(raw, object_pairs_hook=checked_object, parse_constant=invalid_constant)
+    if "\\u" in raw:
+        pending = [doc]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, str):
+                value.encode("utf-8")
+            elif isinstance(value, dict):
+                pending.extend(value)
+                pending.extend(value.values())
+            elif isinstance(value, list):
+                pending.extend(value)
+    return doc
+
+
 def main():
     if len(sys.argv) > 2:
         print("usage: verify_cert.py [cert.json | -]", file=sys.stderr)
         return 2
-    if len(sys.argv) == 1 or sys.argv[1] == "-":
-        raw = sys.stdin.read()
-    else:
-        with open(sys.argv[1], "r", encoding="utf-8") as fh:
-            raw = fh.read()
-
     try:
-        doc = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        print(f"error: invalid JSON: {exc}", file=sys.stderr)
+        doc = load_cert_json(sys.argv[1] if len(sys.argv) == 2 else "-")
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"error: cannot read certificate: {exc}", file=sys.stderr)
         return 1
 
     if not isinstance(doc, dict):

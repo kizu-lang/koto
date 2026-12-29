@@ -1,6 +1,6 @@
 # koto
 
-Zero-dependency, pure-Kizu unified formal proof assistant, numerical analysis verifier, and specification model checker (~1.4 MB single native binary — no JVM, no Lean, no Node, no Z3, no C runtime).
+Zero-dependency, pure-Kizu unified formal proof assistant, numerical analysis verifier, and specification model checker (~2.6 MiB single optimized native binary on macOS arm64 — no JVM, no Lean, no Node, no Z3, no C runtime).
 
 ## Three Unified Pillars (`.koto`)
 
@@ -26,6 +26,8 @@ Zero-dependency, pure-Kizu unified formal proof assistant, numerical analysis ve
 ```sh
 kizu check . && kizu lint . && kizu test .
 kizu build --target native --opt -o ./koto .
+wc -c ./koto
+python3 tools/test_verifiers.py
 
 # 1. CIC dependent-type math proofs & verified standard library
 ./koto check examples/math_stdlib_demo.koto --cert stdlib_cert.json

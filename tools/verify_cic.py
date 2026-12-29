@@ -1,5 +1,4 @@
 from fractions import Fraction
-import json
 import os
 import sys
 
@@ -1298,7 +1297,7 @@ def verify_cert_dict(data):
     if data.get("format") != "koto-cic-v1":
         raise CicError(f"unsupported certificate format: {data.get('format')!r}")
     mod = data.get("module")
-    if not isinstance(mod, str):
+    if not isinstance(mod, str) or not mod:
         raise CicError("missing module name")
     decls = data.get("decls")
     if not isinstance(decls, list):
@@ -1353,12 +1352,7 @@ def main():
         return 2
     path = sys.argv[1]
     try:
-        if path == "-":
-            raw = sys.stdin.read()
-        else:
-            with open(path, "r", encoding="utf-8") as f:
-                raw = f.read()
-        data = json.loads(raw)
+        data = verify_num.load_cert_json(path)
         mod, total, counts = verify_cert_dict(data)
         extra = ""
         if counts["numeric_theorem"] > 0:
@@ -1372,7 +1366,7 @@ def main():
     except RecursionError:
         sys.stderr.write("FAIL: recursion limit exceeded\n")
         return 1
-    except (CicError, json.JSONDecodeError, OSError) as exc:
+    except (CicError, ValueError, OSError) as exc:
         sys.stderr.write(f"FAIL: {exc}\n")
         return 1
 

@@ -51,7 +51,15 @@ pub enum HeapKind {
     List,
 }
 
+struct ConstSlot {
+    expr: i64,
+    busy: bool,
+    value: i64,
+}
+
 pub struct ValHeap {
+    pub fault: string::String,
+    constants: array::Array<ConstSlot>,
     pub kinds: array::Array<HeapKind>,
     pub sub_idx: array::Array<i64>,
     pub datas: array::Array<DataVal>,
@@ -67,6 +75,8 @@ pub struct ValHeap {
 
 pub fn new_val_heap(var r: mem::Region) -> ValHeap {
     return ValHeap {
+        fault: string::new(var r),
+        constants: array::new<ConstSlot>(var r),
         kinds: array::new<HeapKind>(var r),
         sub_idx: array::new<i64>(var r),
         datas: array::new<DataVal>(var r),
@@ -166,40 +176,20 @@ struct LocalVal {
     val: i64,
 }
 
-fn i64_max_val() -> i64 {
-    return 9223372036854775807;
+fn fail_eval(var r: mem::Region, var heap: ValHeap, var eval_err: bool, message: []u8) -> i64 {
+    eval_err = true;
+    if heap.fault.len() == 0 {
+        heap.fault.append_bytes(var r, message);
+    }
+    return 0;
 }
 
-fn i64_min_val() -> i64 {
-    return -9223372036854775807 - 1;
-}
-
-fn euclid_mod(a: i64, b: i64) -> i64 {
-    if b == 0 {
-        return 0;
+fn eval_integer(var r: mem::Region, var heap: ValHeap, var eval_err: bool, kind: ast::ExprKind, a: i64, b: i64) -> i64 {
+    if ast::checked_int(kind, a, b) |value| { return value; }
+    if (kind == ast::ExprKind::Div or kind == ast::ExprKind::Mod) and b == 0 {
+        return fail_eval(var r, var heap, var eval_err, "integer division or remainder by zero");
     }
-    if b == i64_min_val() {
-        if a >= 0 {
-            return a;
-        }
-        if a == i64_min_val() {
-            return 0;
-        }
-        return (a + i64_max_val()) + 1;
-    }
-    let m = if b < 0 { -b } else { b };
-    let rem = a % m;
-    return if rem < 0 { rem + m } else { rem };
-}
-
-fn safe_div(a: i64, b: i64) -> i64 {
-    if b == 0 {
-        return 0;
-    }
-    if a == i64_min_val() and b == -1 {
-        return i64_min_val();
-    }
-    return a / b;
+    return fail_eval(var r, var heap, var eval_err, "integer arithmetic overflow");
 }
 
 fn heap_intern_data(
@@ -524,6 +514,8 @@ pub fn clone_val_heap_readonly(var dst_r: mem::Region, src: ValHeap) -> ValHeap 
         i = i + 1;
     }
     return ValHeap {
+        fault: string::from_bytes(var dst_r, src.fault.as_bytes()),
+        constants: array::new<ConstSlot>(var dst_r),
         kinds: move kinds,
         sub_idx: move sub_idx,
         datas: move datas,
@@ -818,11 +810,9 @@ fn heap_list_set(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap
 fn heap_list_range(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, lo: i64, hi: i64) -> i64 {
     var elems = array::new<i64>(var sr);
     var v = lo;
-    var limit: i64 = 0;
-    while v < hi and limit < 4096 {
+    while v < hi {
         elems.push(var sr, v);
         v = v + 1;
-        limit = limit + 1;
     }
     return heap_intern_list(var heap_r, var sr, var heap, elems);
 }
@@ -830,11 +820,10 @@ fn heap_list_range(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHe
 fn heap_set_range(var heap_r: mem::Region, var sr: mem::Region, var heap: ValHeap in heap_r, lo: i64, hi: i64) -> i64 {
     var elems = array::new<i64>(var sr);
     var v = lo;
-    var limit: i64 = 0;
-    while v <= hi and limit < 4096 {
+    while v <= hi {
         elems.push(var sr, v);
+        if v == hi { break; }
         v = v + 1;
-        limit = limit + 1;
     }
     return heap_intern_set(var heap_r, var sr, var heap, elems);
 }
@@ -1035,7 +1024,7 @@ fn heap_set_powerset(var heap_r: mem::Region, var sr: mem::Region, var heap: Val
     }
     let n = base.len();
     if n > 14 {
-        eval_err = true;
+        let _ = fail_eval(var heap_r, var heap, var eval_err, "power set exceeds 14 elements");
         return heap_set_empty(var heap_r, var sr, var heap);
     }
     var count: i64 = 1;
@@ -1468,9 +1457,9 @@ fn eval_expr_rec(
     depth: i64,
     var eval_err: bool,
 ) -> i64 {
+    if eval_err { return 0; }
     if depth > 256 {
-        eval_err = true;
-        return 0;
+        return fail_eval(var heap_r, var heap, var eval_err, "expression evaluation exceeded maximum recursion depth (256)");
     }
     if expr_id < 0 {
         return 0;
@@ -1620,6 +1609,9 @@ fn eval_expr_rec(
             ListRange => {
                 let lo = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 let hi = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                if ast::range_too_wide(lo, hi, 4096) {
+                    return fail_eval(var heap_r, var heap, var eval_err, "list range exceeds 4096 elements");
+                }
                 return heap_list_range(var heap_r, var sr, var heap, lo, hi);
             },
             ListLen => {
@@ -1629,6 +1621,9 @@ fn eval_expr_rec(
             ListGet => {
                 let lid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 let idx = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                if idx < 0 or idx >= heap_list_len(heap, lid) {
+                    return fail_eval(var heap_r, var heap, var eval_err, "list index out of bounds");
+                }
                 return heap_list_get(heap, lid, idx);
             },
             ListAppend => {
@@ -1651,6 +1646,9 @@ fn eval_expr_rec(
                 let lid = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 let idx = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 let val = eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                if idx < 0 or idx >= heap_list_len(heap, lid) {
+                    return fail_eval(var heap_r, var heap, var eval_err, "list index out of bounds");
+                }
                 return heap_list_set(var heap_r, var sr, var heap, lid, idx, val);
             },
             VarRef => {
@@ -1668,6 +1666,7 @@ fn eval_expr_rec(
                 if cache.expr_const_idx.get(expr_id) |ci| {
                     if ci >= 0 {
                         if const_vals.get(ci) |v| { return v; }
+                        return resolve_constant(var heap_r, var sr, spec, cache, ci, var heap, depth + 1, var eval_err);
                     }
                 }
                 return 0;
@@ -1689,7 +1688,7 @@ fn eval_expr_rec(
                 if off >= 0 and idx >= 0 and idx < alen {
                     if pre.get(off + idx) |v| { return v; }
                 }
-                return 0;
+                return fail_eval(var heap_r, var heap, var eval_err, "array index out of bounds");
             },
             PrimeIndex => {
                 let idx = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
@@ -1700,7 +1699,7 @@ fn eval_expr_rec(
                 if off >= 0 and idx >= 0 and idx < alen {
                     if post.get(off + idx) |v| { return v; }
                 }
-                return 0;
+                return fail_eval(var heap_r, var heap, var eval_err, "array index out of bounds");
             },
             Sum => {
                 var off: i64 = -1;
@@ -1712,9 +1711,9 @@ fn eval_expr_rec(
                     var k: i64 = 0;
                     while k < alen {
                         if node.int_val != 0 {
-                            if post.get(off + k) |v| { acc = acc + v; }
+                            if post.get(off + k) |v| { acc = eval_integer(var heap_r, var heap, var eval_err, ast::ExprKind::Add, acc, v); }
                         } else {
-                            if pre.get(off + k) |v| { acc = acc + v; }
+                            if pre.get(off + k) |v| { acc = eval_integer(var heap_r, var heap, var eval_err, ast::ExprKind::Add, acc, v); }
                         }
                         k = k + 1;
                     }
@@ -1817,6 +1816,9 @@ fn eval_expr_rec(
             SetRange => {
                 let lo = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 let hi = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                if ast::range_too_wide(lo, hi, 4095) {
+                    return fail_eval(var heap_r, var heap, var eval_err, "set range exceeds 4096 elements");
+                }
                 return heap_set_range(var heap_r, var sr, var heap, lo, hi);
             },
             SetHas => {
@@ -1891,21 +1893,34 @@ fn eval_expr_rec(
             },
             Not => return if eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) == 0 { 1 } else { 0 },
             Neg => {
-                let v = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
-                return if v == i64_min_val() { i64_min_val() } else { -v };
+                let lhs = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let rhs = 0;
+                return eval_integer(var heap_r, var heap, var eval_err, node.kind, lhs, rhs);
             },
-            Add => return eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) + eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err),
-            Sub => return eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) - eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err),
-            Mul => return eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) * eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err),
+            Add => {
+                let lhs = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let rhs = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return eval_integer(var heap_r, var heap, var eval_err, node.kind, lhs, rhs);
+            },
+            Sub => {
+                let lhs = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let rhs = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return eval_integer(var heap_r, var heap, var eval_err, node.kind, lhs, rhs);
+            },
+            Mul => {
+                let lhs = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                let rhs = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
+                return eval_integer(var heap_r, var heap, var eval_err, node.kind, lhs, rhs);
+            },
             Div => {
                 let lhs = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 let rhs = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
-                return safe_div(lhs, rhs);
+                return eval_integer(var heap_r, var heap, var eval_err, node.kind, lhs, rhs);
             },
             Mod => {
                 let lhs = eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
                 let rhs = eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err);
-                return euclid_mod(lhs, rhs);
+                return eval_integer(var heap_r, var heap, var eval_err, node.kind, lhs, rhs);
             },
             Eq => return if eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) == eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) { 1 } else { 0 },
             Ne => return if eval_expr_rec(var heap_r, var sr, spec, cache, node.a, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) != eval_expr_rec(var heap_r, var sr, spec, cache, node.b, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) { 1 } else { 0 },
@@ -1955,11 +1970,16 @@ fn eval_expr_rec(
                 push_local(var sr, var locals, var locals_len, node.name.as_bytes(), lo);
                 var qv = lo;
                 while qv <= hi {
+                    if ast::range_too_wide(lo, qv, 999999) {
+                        locals_len = saved;
+                        return fail_eval(var heap_r, var heap, var eval_err, "quantifier range exceeds evaluation limit");
+                    }
                     if locals.at_mut(saved) |var lv| { lv.val = qv; }
                     if eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) == 0 {
                         locals_len = saved;
                         return 0;
                     }
+                    if qv == hi or eval_err { break; }
                     qv = qv + 1;
                 }
                 locals_len = saved;
@@ -1983,11 +2003,16 @@ fn eval_expr_rec(
                 push_local(var sr, var locals, var locals_len, node.name.as_bytes(), lo);
                 var qv = lo;
                 while qv <= hi {
+                    if ast::range_too_wide(lo, qv, 999999) {
+                        locals_len = saved;
+                        return fail_eval(var heap_r, var heap, var eval_err, "quantifier range exceeds evaluation limit");
+                    }
                     if locals.at_mut(saved) |var lv| { lv.val = qv; }
                     if eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) != 0 {
                         locals_len = saved;
                         return 1;
                     }
+                    if qv == hi or eval_err { break; }
                     qv = qv + 1;
                 }
                 locals_len = saved;
@@ -2012,6 +2037,10 @@ fn eval_expr_rec(
                 var cnt: i64 = 0;
                 var qv = lo;
                 while qv <= hi {
+                    if ast::range_too_wide(lo, qv, 999999) {
+                        locals_len = saved;
+                        return fail_eval(var heap_r, var heap, var eval_err, "quantifier range exceeds evaluation limit");
+                    }
                     if locals.at_mut(saved) |var lv| { lv.val = qv; }
                     if eval_expr_rec(var heap_r, var sr, spec, cache, node.c, const_vals, pre, post, var locals, locals_base, var locals_len, var heap, depth, var eval_err) != 0 {
                         cnt = cnt + 1;
@@ -2020,6 +2049,7 @@ fn eval_expr_rec(
                         locals_len = saved;
                         return 0;
                     }
+                    if qv == hi or eval_err { break; }
                     qv = qv + 1;
                 }
                 locals_len = saved;
@@ -2300,7 +2330,7 @@ fn encode_state_key(var r: mem::Region, vals: array::Array<i64>, var out: string
             if v >= 0 {
                 uv = cast<u64>(v);
                 out.append_byte(var r, 128);
-            } else if v == i64_min_val() {
+            } else if v == -9223372036854775807 - 1 {
                 uv = 0;
                 out.append_byte(var r, 130);
             } else {
@@ -2908,6 +2938,33 @@ fn find_mutant_const_override(spec: ast::Spec, mutant_idx: i64, name: []u8) -> i
     return -1;
 }
 
+fn resolve_constant(
+    var heap_r: mem::Region,
+    var sr: mem::Region,
+    spec: ast::Spec,
+    cache: EvalCache,
+    idx: i64,
+    var heap: ValHeap in heap_r,
+    depth: i64,
+    var eval_err: bool,
+) -> i64 {
+    if eval_err { return 0; }
+    let slot = heap.constants.get(idx) orelse return fail_eval(var heap_r, var heap, var eval_err, "missing constant value");
+    if slot.expr < 0 { return slot.value; }
+    if slot.busy { return fail_eval(var heap_r, var heap, var eval_err, "cyclic constant definition"); }
+    if heap.constants.at_mut(idx) |var entry| { entry.busy = true; }
+    let empty = array::new<i64>(var sr);
+    var locals = array::new<LocalVal>(var sr);
+    var llen: i64 = 0;
+    let value = eval_expr_rec(var heap_r, var sr, spec, cache, slot.expr, empty, empty, empty, var locals, 0, var llen, var heap, depth, var eval_err);
+    if heap.constants.at_mut(idx) |var entry| {
+        entry.expr = -1;
+        entry.value = value;
+        entry.busy = false;
+    }
+    return value;
+}
+
 pub fn resolve_consts_for_mutant_in_heap(
     var r: mem::Region,
     spec: ast::Spec,
@@ -2915,15 +2972,9 @@ pub fn resolve_consts_for_mutant_in_heap(
     var heap: ValHeap,
 ) -> array::Array<i64> {
     var const_vals = array::with_capacity<i64>(var r, spec.consts.len());
-    var pre_i: i64 = 0;
-    while pre_i < spec.consts.len() {
-        const_vals.push(var r, 0);
-        pre_i = pre_i + 1;
-    }
+    heap.constants = array::with_capacity<ConstSlot>(var r, spec.consts.len());
     region sr(mem::page_backing()) {
         let cache = build_eval_cache(var sr, spec);
-        let empty_state = array::new<i64>(var sr);
-        var locals = array::new<LocalVal>(var sr);
         var eval_err = false;
         var ci: i64 = 0;
         while spec.consts.at(ci) |c| {
@@ -2933,9 +2984,9 @@ pub fn resolve_consts_for_mutant_in_heap(
             let mut_eid = find_mutant_const_override(spec, mutant_idx, c.name.as_bytes());
             var cval: i64 = 0;
             if mut_eid >= 0 {
-                var llen: i64 = 0;
-                cval = eval_expr_rec(var r, var sr, spec, cache, mut_eid, const_vals, empty_state, empty_state, var locals, 0, var llen, var heap, 0, var eval_err);
+                init_eid = mut_eid;
             } else if bi >= 0 and (c.ty == ast::ValType::Int or c.ty == ast::ValType::Bool or c.ty == ast::ValType::Enum) {
+                init_eid = -1;
                 if spec.explore_binds.at(bi) |b| {
                     match c.ty {
                         Int => { cval = b.lo; },
@@ -2948,18 +2999,19 @@ pub fn resolve_consts_for_mutant_in_heap(
                         _ => {},
                     }
                 }
-            } else if init_eid >= 0 {
-                var llen: i64 = 0;
-                cval = eval_expr_rec(var r, var sr, spec, cache, init_eid, const_vals, empty_state, empty_state, var locals, 0, var llen, var heap, 0, var eval_err);
-            } else {
+            } else if init_eid < 0 {
                 match c.ty {
                     Int => { cval = 10; },
                     _ => { cval = default_val_for_type_in_heap(var r, var sr, spec, c.ty, c.enum_idx, var heap, 0); },
                 }
             }
-            if const_vals.at_mut(ci) |var slot| {
-                slot = cval;
-            }
+            heap.constants.push(var r, ConstSlot { expr: init_eid, busy: false, value: cval });
+            ci = ci + 1;
+        }
+        ci = 0;
+        while ci < spec.consts.len() {
+            let value = resolve_constant(var r, var sr, spec, cache, ci, var heap, 0, var eval_err);
+            const_vals.push(var r, value);
             ci = ci + 1;
         }
     }
@@ -3016,26 +3068,14 @@ fn eval_const_only(
                 ok = false;
                 return 0;
             },
-            Neg => {
-                let v = eval_const_only(spec, node.a, const_vals, quant_var, quant_val, var ok);
-                return if v == i64_min_val() { i64_min_val() } else { -v };
-            },
-            Add => return eval_const_only(spec, node.a, const_vals, quant_var, quant_val, var ok) + eval_const_only(spec, node.b, const_vals, quant_var, quant_val, var ok),
-            Sub => return eval_const_only(spec, node.a, const_vals, quant_var, quant_val, var ok) - eval_const_only(spec, node.b, const_vals, quant_var, quant_val, var ok),
-            Mul => return eval_const_only(spec, node.a, const_vals, quant_var, quant_val, var ok) * eval_const_only(spec, node.b, const_vals, quant_var, quant_val, var ok),
-            Div => {
-                let lhs = eval_const_only(spec, node.a, const_vals, quant_var, quant_val, var ok);
-                let rhs = eval_const_only(spec, node.b, const_vals, quant_var, quant_val, var ok);
-                return safe_div(lhs, rhs);
-            },
-            Mod => {
-                let lhs = eval_const_only(spec, node.a, const_vals, quant_var, quant_val, var ok);
-                let rhs = eval_const_only(spec, node.b, const_vals, quant_var, quant_val, var ok);
-                return euclid_mod(lhs, rhs);
-            },
             _ => {
-                ok = false;
-                return 0;
+                if ast::is_integer_op(node.kind) {
+                    let a = eval_const_only(spec, node.a, const_vals, quant_var, quant_val, var ok);
+                    let b = if node.kind == ast::ExprKind::Neg { 0 } else {
+                        eval_const_only(spec, node.b, const_vals, quant_var, quant_val, var ok)
+                    };
+                    if ast::checked_int(node.kind, a, b) |value| { return value; }
+                }
             },
         }
     }
@@ -3375,58 +3415,37 @@ fn match_init_eq_side(
     const_vals: array::Array<i64>,
     var heap: ValHeap in heap_r,
     var out_val: i64,
-    var eval_err: bool,
+    eval_err: bool,
 ) -> bool {
-    if !is_arr {
-        if spec.exprs.at(lhs_eid) |lhs| {
-            if lhs.kind == ast::ExprKind::VarRef and mem::equal_bytes(lhs.name.as_bytes(), var_name) {
-                if mem::len(quant_var) > 0 and mem::equal_bytes(lhs.name.as_bytes(), quant_var) {
-                    return false;
-                }
-                if !expr_uses_state_var(var sr, spec, rhs_eid, quant_var) {
-                    let empty_state = array::new<i64>(var sr);
-                    var qlocals = array::new<LocalVal>(var sr);
-                    var qlocals_len: i64 = 0;
-                    if mem::len(quant_var) > 0 {
-                        push_local(var sr, var qlocals, var qlocals_len, quant_var, quant_val);
-                    }
-                    var sub_err = false;
-                    let v = eval_expr_rec(var heap_r, var sr, spec, cache, rhs_eid, const_vals, empty_state, empty_state, var qlocals, 0, var qlocals_len, var heap, 0, var sub_err);
-                    if sub_err {
-                        eval_err = true;
-                        return false;
-                    }
-                    out_val = v;
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
+    if eval_err or heap.fault.len() > 0 { return false; }
     if spec.exprs.at(lhs_eid) |lhs| {
-        if lhs.kind == ast::ExprKind::Index and mem::equal_bytes(lhs.name.as_bytes(), var_name) {
+        if !mem::equal_bytes(lhs.name.as_bytes(), var_name) { return false; }
+        if is_arr {
+            if lhs.kind != ast::ExprKind::Index { return false; }
             var iok = true;
             let idx_v = eval_const_only(spec, lhs.a, const_vals, quant_var, quant_val, var iok);
-            if iok and idx_v == elem_idx and !expr_uses_state_var(var sr, spec, rhs_eid, quant_var) {
-                let empty_state = array::new<i64>(var sr);
-                var qlocals = array::new<LocalVal>(var sr);
-                var qlocals_len: i64 = 0;
-                if mem::len(quant_var) > 0 {
-                    push_local(var sr, var qlocals, var qlocals_len, quant_var, quant_val);
-                }
-                var sub_err = false;
-                let v = eval_expr_rec(var heap_r, var sr, spec, cache, rhs_eid, const_vals, empty_state, empty_state, var qlocals, 0, var qlocals_len, var heap, 0, var sub_err);
-                if sub_err {
-                    eval_err = true;
-                    return false;
-                }
-                out_val = v;
-                return true;
-            }
+            if !iok or idx_v != elem_idx { return false; }
+        } else if lhs.kind != ast::ExprKind::VarRef or mem::equal_bytes(lhs.name.as_bytes(), quant_var) {
+            return false;
         }
+    } else {
+        return false;
     }
-    return false;
+    if expr_uses_state_var(var sr, spec, rhs_eid, quant_var) { return false; }
+    let empty_state = array::new<i64>(var sr);
+    var qlocals = array::new<LocalVal>(var sr);
+    var qlocals_len: i64 = 0;
+    if mem::len(quant_var) > 0 {
+        push_local(var sr, var qlocals, var qlocals_len, quant_var, quant_val);
+    }
+    var sub_err = false;
+    let v = eval_expr_rec(var heap_r, var sr, spec, cache, rhs_eid, const_vals, empty_state, empty_state, var qlocals, 0, var qlocals_len, var heap, 0, var sub_err);
+    if sub_err {
+        heap.fault.clear();
+        return false;
+    }
+    out_val = v;
+    return true;
 }
 
 fn find_init_eq_in_expr(
@@ -3518,11 +3537,11 @@ fn find_init_eq_in_expr(
         }
         if node.kind == ast::ExprKind::Eq {
             var fval: i64 = 0;
-            if match_init_eq_side(var heap_r, var sr, spec, cache, node.a, node.b, var_name, is_arr, elem_idx, quant_var, quant_val, const_vals, var heap, var fval, var eval_err) {
+            if match_init_eq_side(var heap_r, var sr, spec, cache, node.a, node.b, var_name, is_arr, elem_idx, quant_var, quant_val, const_vals, var heap, var fval, eval_err) {
                 out_vals.push(var sr, fval);
                 return true;
             }
-            if match_init_eq_side(var heap_r, var sr, spec, cache, node.b, node.a, var_name, is_arr, elem_idx, quant_var, quant_val, const_vals, var heap, var fval, var eval_err) {
+            if match_init_eq_side(var heap_r, var sr, spec, cache, node.b, node.a, var_name, is_arr, elem_idx, quant_var, quant_val, const_vals, var heap, var fval, eval_err) {
                 out_vals.push(var sr, fval);
                 return true;
             }
@@ -3601,9 +3620,16 @@ fn enumerate_type_domain(
                     }
                 }
             }
+            if ast::range_too_wide(lo, hi, 999999) {
+                if heap.fault.len() == 0 {
+                    heap.fault.append_bytes(var heap_r, "integer domain exceeds enumeration limit");
+                }
+                return move dom;
+            }
             var v = lo;
             while v <= hi {
                 dom.push(var sr, v);
+                if v == hi { break; }
                 v = v + 1;
             }
         },
@@ -3798,6 +3824,7 @@ fn enumerate_init_states_core(
 ) -> array::Array<array::Array<i64>> in out_r {
     let total_slots = ast::total_state_slots(spec);
     var init_states = array::new<array::Array<i64>>(var out_r);
+    if eval_err or heap.fault.len() > 0 { return move init_states; }
     region sr(mem::page_backing()) {
         var domains = array::new<array::Array<i64>>(var sr);
         var cur_init = array::with_capacity<i64>(var sr, total_slots);
@@ -3807,6 +3834,7 @@ fn enumerate_init_states_core(
             var k: i64 = 0;
             while k < count {
                 let dom = infer_slot_domain(var heap_r, var sr, spec, cache, vi, k, const_vals, var heap, var eval_err);
+                if eval_err or heap.fault.len() > 0 { return move init_states; }
                 var first_v: i64 = 0;
                 if dom.get(0) |fv| { first_v = fv; }
                 domains.push(var sr, move dom);
@@ -3961,6 +3989,7 @@ fn exec_stmt(
                 if cache.stmt_var_len.get(sid) |vl| { alen = vl; }
                 if off >= 0 {
                     if idx < 0 or idx >= alen {
+                        let _ = fail_eval(var heap_r, var heap, var eval_err, "array assignment index out of bounds");
                         return false;
                     }
                     if post.at_mut(off + idx) |var slot| {
@@ -4138,7 +4167,7 @@ fn exec_stmt_lazy(
     var eval_err: bool,
 ) -> bool {
     if act_depth > 64 {
-        eval_err = true;
+        let _ = fail_eval(var heap_r, var heap, var eval_err, "action recursion depth exceeded");
         return false;
     }
     if spec.stmts.at(sid) |st| {
@@ -4179,6 +4208,7 @@ fn exec_stmt_lazy(
                 if cache.stmt_var_len.get(sid) |vl| { alen = vl; }
                 if off >= 0 {
                     if idx < 0 or idx >= alen {
+                        let _ = fail_eval(var heap_r, var heap, var eval_err, "array assignment index out of bounds");
                         return false;
                     }
                     if post.at_mut(off + idx) |var slot| {
@@ -4206,8 +4236,10 @@ fn exec_stmt_lazy(
                     if eval_err or lo > hi {
                         return false;
                     }
-                    let span = cast<u64>(hi - lo) + 1;
-                    let picked = lo + cast<i64>(eval_next_rand(var rng) % span);
+                    let span = cast<u64>(hi) - cast<u64>(lo) + 1;
+                    let draw = eval_next_rand(var rng);
+                    let offset = if span == 0 { draw } else { draw % span };
+                    let picked = cast<i64>(cast<u64>(lo) + offset);
                     if !mem::equal_bytes(st.target_var.as_bytes(), "_") {
                         push_local(var sr, var locals, var locals_len, st.target_var.as_bytes(), picked);
                     }
@@ -4459,6 +4491,10 @@ pub fn run_spec_tests(
                 var heap = new_val_heap(var hr);
                 let cache = build_eval_cache(var hr, spec);
                 let const_vals = resolve_consts_in_heap(var hr, spec, var heap);
+                if heap.fault.len() > 0 {
+                    case_ok = false;
+                    err_msg.append_bytes(var r, heap.fault.as_bytes());
+                }
                 let default_st = default_state_vals_in_heap(var hr, spec, var heap);
                 region sr(mem::page_backing()) {
                     var cur = copy_vals(var sr, default_st);
@@ -4489,7 +4525,9 @@ pub fn run_spec_tests(
                                     case_ok = false;
                                     err_msg.append_bytes(var r, "step ");
                                     fmt::append_i64(var r, var err_msg, si + 1);
-                                    err_msg.append_bytes(var r, ": init produced no states");
+                                    err_msg.append_bytes(var r, ": ");
+                                    let message = heap.fault.as_bytes();
+                                    err_msg.append_bytes(var r, if mem::len(message) > 0 { message } else { "init produced no states" });
                                 } else if istates.at(0) |st0| {
                                     copy_into_vals(st0, var cur);
                                     copy_into_vals(st0, var post);
@@ -4501,7 +4539,8 @@ pub fn run_spec_tests(
                                     case_ok = false;
                                     err_msg.append_bytes(var r, "step ");
                                     fmt::append_i64(var r, var err_msg, si + 1);
-                                    err_msg.append_bytes(var r, ": evaluation error (depth limit)");
+                                    err_msg.append_bytes(var r, ": ");
+                                    err_msg.append_bytes(var r, heap.fault.as_bytes());
                                 } else if !step_ok {
                                     case_ok = false;
                                     err_msg.append_bytes(var r, "step ");
@@ -5650,7 +5689,7 @@ fn run_bfs_core(
     var heap = new_val_heap(var r);
     var const_vals = resolve_consts_for_mutant_in_heap(var r, spec, mutant_idx, var heap);
     var init_truncated = false;
-    var eval_err = false;
+    var eval_err = heap.fault.len() > 0;
     let total_slots = ast::total_state_slots(spec);
 
     var nodes = array::new<StateNode>(var r);
@@ -5785,6 +5824,7 @@ fn run_bfs_core(
             si = si + 1;
         }
 
+        eval_err = eval_err or heap.fault.len() > 0;
         var stop_now = eval_err;
         var qhead: i64 = 0;
         while qhead < queue.len() and !stop_now {
@@ -6072,14 +6112,30 @@ fn run_bfs_core(
             }
         }
 
-        if need_deadlock_check and !need_liveness_graph and !stop_now and !eval_err {
+        if nodes.len() == 0 or eval_err {
+            var li: i64 = 0;
+            while spec.liveness.at(li) |lv| {
+                let reason = if eval_err { "evaluation failed" } else { "no initial states" };
+                let lres = LivenessResult {
+                    name: string::from_bytes(var r, lv.name.as_bytes()),
+                    passed: false,
+                    incomplete: true,
+                    is_deadlock: false,
+                    loop_start: -1,
+                    trace: array::new<TraceStep>(var r),
+                    reason: string::from_bytes(var r, reason),
+                };
+                liveness_results.push(var r, move lres);
+                li = li + 1;
+            }
+        } else if need_deadlock_check and !need_liveness_graph and !stop_now {
             var li: i64 = 0;
             while spec.liveness.at(li) |lv| {
                 let lres = check_no_deadlock_fast(var r, nodes, has_any_enabled_step, truncated, lv);
                 liveness_results.push(var r, move lres);
                 li = li + 1;
             }
-        } else if need_liveness_graph and !stop_now and !eval_err {
+        } else if need_liveness_graph and !stop_now {
             var fair_actions = array::with_capacity<i64>(var bfs_tmp, num_fair_inst);
             var fidx: i64 = 0;
             while fidx < num_fair_inst {
@@ -6128,8 +6184,11 @@ fn run_bfs_core(
         }
     }
 
-    let err_msg = if eval_err {
-        string::from_bytes(var r, "expression evaluation exceeded maximum recursion depth (256)")
+    eval_err = eval_err or heap.fault.len() > 0;
+    let err_msg = if heap.fault.len() > 0 {
+        string::from_bytes(var r, heap.fault.as_bytes())
+    } else if eval_err {
+        string::from_bytes(var r, "expression evaluation failed")
     } else {
         string::new(var r)
     };
@@ -6265,7 +6324,7 @@ fn run_single_mutant_core(
                 efi = efi + 1;
             }
 
-            if total_targets > 0 and matched_targets == total_targets {
+            if !mrep.eval_error and total_targets > 0 and matched_targets == total_targets {
                 killed = true;
             } else if killed_by.len() == 0 and fallback_killed_by.len() > 0 {
                 killed_by.append_bytes(var r, fallback_killed_by.as_bytes());

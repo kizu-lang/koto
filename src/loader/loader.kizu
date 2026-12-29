@@ -5,6 +5,7 @@ import std::fs;
 import std::mem;
 import std::process;
 import std::string;
+import std::unicode;
 
 pub struct LoadedDep {
     pub path: string::String,
@@ -816,6 +817,10 @@ fn expand_rec(
                 line_end = line_end + 1;
             }
             if mem::slice(bytes, line_start, line_end) |line| {
+                if !unicode::is_valid_utf8(line) {
+                    set_loc_err(var r, var err_msg, norm_b, line_no, "invalid UTF-8 in source", "");
+                    return false;
+                }
                 let cleaned = strip_comments_line(var r, line, var in_block_comment, line_no, var block_cmt_line);
                 let cleaned_b = cleaned.as_bytes();
                 let inc = parse_include_directive(var r, cleaned_b);

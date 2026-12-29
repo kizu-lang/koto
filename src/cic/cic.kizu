@@ -4,6 +4,7 @@ import std::array;
 import std::fmt;
 import std::mem;
 import std::string;
+import std::unicode;
 
 const max_univ_level = 1000000;
 const default_cic_fuel: i64 = 4000000;
@@ -4136,6 +4137,10 @@ pub fn is_cic_source(src: []u8) -> bool {
 }
 
 fn tokenize_cic(var r: mem::Region, src: []u8, var tokens: array::Array<Token>, var err: string::String) -> bool {
+    if !unicode::is_valid_utf8(src) {
+        err.append_bytes(var r, "invalid UTF-8 in source");
+        return false;
+    }
     let n = mem::len(src);
     var i: i64 = 0;
     var line: i64 = 1;
@@ -4507,6 +4512,7 @@ struct SCtor {
 
 struct Parser {
     src: []u8,
+    depth: i64,
     tokens: array::Array<Token>,
     pos: i64,
     sexprs: array::Array<SExpr>,
@@ -4532,6 +4538,23 @@ struct Parser {
     no_record_lit: bool,
     failed: bool,
     err: string::String,
+}
+
+fn enter_nested(var r: mem::Region, var p: Parser) -> bool {
+    if p.depth >= 128 {
+        p_err(var r, var p, "syntax nesting limit exceeded");
+        return false;
+    }
+    p.depth = p.depth + 1;
+    return true;
+}
+
+fn restore_depth(var p: Parser, depth: i64) -> void {
+    p.depth = depth;
+}
+
+fn leave_nested(var p: Parser) -> void {
+    p.depth = p.depth - 1;
 }
 
 fn p_err(var r: mem::Region, var p: Parser, msg: []u8) -> void {
@@ -5317,7 +5340,10 @@ fn parse_app(var r: mem::Region, var p: Parser, var env: Env) -> i64 {
     if p.failed {
         return -1;
     }
+    let saved_depth = p.depth;
+    defer restore_depth(var p, saved_depth);
     while !p.failed and can_start_atom(p) {
+        if !enter_nested(var r, var p) { return -1; }
         let rhs = parse_atom(var r, var p, var env);
         if p.failed {
             return -1;
@@ -5330,6 +5356,8 @@ fn parse_app(var r: mem::Region, var p: Parser, var env: Env) -> i64 {
 }
 
 fn parse_expr(var r: mem::Region, var p: Parser, var env: Env) -> i64 {
+    if !enter_nested(var r, var p) { return -1; }
+    defer leave_nested(var p);
     if p.failed {
         return -1;
     }
@@ -5931,6 +5959,8 @@ fn parse_rpat_atom(var r: mem::Region, var p: Parser, var env: Env) -> i64 {
 }
 
 fn parse_rpat(var r: mem::Region, var p: Parser, var env: Env) -> i64 {
+    if !enter_nested(var r, var p) { return -1; }
+    defer leave_nested(var p);
     let first = parse_rpat_atom(var r, var p, var env);
     if p.failed { return -1; }
     if p_peek(p, 0).kind != TokKind::Bar {
@@ -6718,6 +6748,8 @@ fn parse_atom_tactic(var r: mem::Region, var p: Parser, var env: Env, var out_id
 }
 
 fn parse_seq_tactic(var r: mem::Region, var p: Parser, var env: Env, var out_ids: array::Array<i64>) -> bool {
+    if !enter_nested(var r, var p) { return false; }
+    defer leave_nested(var p);
     var lhs_ids = array::new<i64>(var r);
     if !parse_atom_tactic(var r, var p, var env, var lhs_ids) {
         return false;
@@ -8435,10 +8467,20 @@ fn encode_nat_i64(var r: mem::Region, var env: Env, val: i64) -> i64 {
     }
     var cur = mk_const(var r, var env, zero_nm, 0);
     let succ_c = mk_const(var r, var env, succ_nm, 0);
+    var prefix: i64 = -1;
     var k: i64 = 0;
     while k < val {
+        if k == 200 {
+            prefix = cur;
+            cur = mk_bvar(var r, var env, 0);
+        }
         cur = mk_app(var r, var env, succ_c, cur);
         k = k + 1;
+    }
+    if prefix >= 0 {
+        let nat_nm = intern_bytes(var r, var env, "Nat");
+        let nat = mk_const(var r, var env, nat_nm, 0);
+        return mk_let(var r, var env, 0, nat, prefix, cur);
     }
     return cur;
 }
@@ -18685,6 +18727,7 @@ fn check_cic_into_env(
 
     var parser = Parser {
         src: src,
+        depth: 0,
         tokens: move tokens,
         pos: 0,
         sexprs: array::new<SExpr>(var r),
@@ -20395,6 +20438,7 @@ pub fn eval_cic_source(
     }
     var ep = Parser {
         src: expr_src,
+        depth: 0,
         tokens: move etokens,
         pos: 0,
         sexprs: array::new<SExpr>(var r),

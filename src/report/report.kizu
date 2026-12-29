@@ -184,7 +184,7 @@ pub fn format_terminal(
         out.append_bytes(var r, exp.eval_error_msg.as_bytes());
         out.append_bytes(var r, ")\n");
     }
-    if spec.vars.len() > 0 and exp.nodes.len() == 0 {
+    if !exp.eval_error and ast::needs_exploration(spec) and exp.nodes.len() == 0 {
         out.append_bytes(var r, "  error     init  FAIL (0 initial states)\n");
     }
 
@@ -192,7 +192,9 @@ pub fn format_terminal(
     while exp.inv_results.at(i) |ir| {
         out.append_bytes(var r, "  explore   ");
         out.append_bytes(var r, ir.name.as_bytes());
-        if ir.passed {
+        if ir.passed and (exp.eval_error or exp.nodes.len() == 0) {
+            out.append_bytes(var r, "  INCOMPLETE\n");
+        } else if ir.passed {
             out.append_bytes(var r, if exp.truncated { "  PASS (bounded/truncated)\n" } else { "  PASS\n" });
         } else {
             out.append_bytes(var r, "  FAIL\n");
@@ -215,7 +217,9 @@ pub fn format_terminal(
     while exp.reach_results.at(i) |rr| {
         out.append_bytes(var r, "  reach     ");
         out.append_bytes(var r, rr.name.as_bytes());
-        if rr.reached {
+        if exp.eval_error or exp.nodes.len() == 0 {
+            out.append_bytes(var r, "  INCOMPLETE\n");
+        } else if rr.reached {
             out.append_bytes(var r, "  PASS (depth ");
             fmt::append_i64(var r, var out, rr.depth);
             out.append_bytes(var r, ")\n");
@@ -232,7 +236,11 @@ pub fn format_terminal(
         if lr.passed {
             out.append_bytes(var r, "  PASS\n");
         } else if lr.incomplete {
-            out.append_bytes(var r, "  INCOMPLETE (state space truncated)\n");
+            if exp.eval_error or exp.nodes.len() == 0 {
+                out.append_bytes(var r, "  INCOMPLETE\n");
+            } else {
+                out.append_bytes(var r, "  INCOMPLETE (state space truncated)\n");
+            }
         } else {
             if lr.is_deadlock {
                 out.append_bytes(var r, "  FAIL (deadlock)\n");
@@ -262,9 +270,13 @@ pub fn format_terminal(
         out.append_bytes(var r, sm.name.as_bytes());
         match sm.status {
             Proved => {
-                out.append_bytes(var r, "  PASS (inductive, ");
-                fmt::append_i64(var r, var out, sm.certs_verified);
-                out.append_bytes(var r, " certs verified)\n");
+                if exp.eval_error or exp.nodes.len() == 0 {
+                    out.append_bytes(var r, "  INCOMPLETE\n");
+                } else {
+                    out.append_bytes(var r, "  PASS (inductive, ");
+                    fmt::append_i64(var r, var out, sm.certs_verified);
+                    out.append_bytes(var r, " certs verified)\n");
+                }
             },
             Failed => {
                 out.append_bytes(var r, "  FAIL (CTI in ");
@@ -421,6 +433,8 @@ fn build_report_json(
     append_json_escaped(var r, var out, exp.eval_error_msg.as_bytes());
     out.append_bytes(var r, ",\"hasVars\":");
     out.append_bytes(var r, if spec.vars.len() > 0 { "true" } else { "false" });
+    out.append_bytes(var r, ",\"initMissing\":");
+    out.append_bytes(var r, if ast::needs_exploration(spec) and exp.nodes.len() == 0 { "true" } else { "false" });
 
     out.append_bytes(var r, ",\"vars\":[");
     var i: i64 = 0;
@@ -488,7 +502,7 @@ fn build_report_json(
         out.append_bytes(var r, "{\"name\":");
         append_json_escaped(var r, var out, ir.name.as_bytes());
         out.append_bytes(var r, ",\"passed\":");
-        out.append_bytes(var r, if ir.passed { "true" } else { "false" });
+        out.append_bytes(var r, if ir.passed and !exp.eval_error and exp.nodes.len() > 0 { "true" } else { "false" });
         out.append_bytes(var r, ",\"trace\":");
         append_trace_json(var r, var out, spec, exp.heap, ir.trace);
         out.append_byte(var r, 125);
@@ -502,7 +516,7 @@ fn build_report_json(
         out.append_bytes(var r, "{\"name\":");
         append_json_escaped(var r, var out, rr.name.as_bytes());
         out.append_bytes(var r, ",\"reached\":");
-        out.append_bytes(var r, if rr.reached { "true" } else { "false" });
+        out.append_bytes(var r, if rr.reached and !exp.eval_error { "true" } else { "false" });
         out.append_bytes(var r, ",\"depth\":");
         fmt::append_i64(var r, var out, rr.depth);
         out.append_bytes(var r, ",\"trace\":");
@@ -539,7 +553,7 @@ fn build_report_json(
         append_json_escaped(var r, var out, sm.name.as_bytes());
         out.append_bytes(var r, ",\"status\":");
         let st_str = match sm.status {
-            Proved => "proved",
+            Proved => if exp.eval_error or exp.nodes.len() == 0 { "unknown" } else { "proved" },
             Failed => "failed",
             Unknown => "unknown",
         };
@@ -560,7 +574,7 @@ fn build_report_json(
         append_json_escaped(var r, var out, cell.inv_name.as_bytes());
         out.append_bytes(var r, ",\"status\":");
         let st_str = match cell.status {
-            Proved => "proved",
+            Proved => if exp.eval_error or exp.nodes.len() == 0 { "unknown" } else { "proved" },
             Failed => "failed",
             Unknown => "unknown",
         };
@@ -763,7 +777,7 @@ pub fn format_html(
         \\document.getElementById('title').textContent = `kspec: ${DATA.spec}`;
         \\const constStr = Object.entries(DATA.consts).map(([k,v])=>`${k}=${v}`).join(', ');
         \\document.getElementById('subtitle').textContent = `explore ${DATA.exploreMs}ms | prove ${DATA.proveMs}ms | theorems ${DATA.thmMs}ms` + (constStr ? ` | ${constStr}` : '') + (DATA.truncated ? ' | STATE SPACE TRUNCATED' : '');
-        \\const initMissing = DATA.hasVars && DATA.totalNodes === 0;
+        \\const initMissing = DATA.initMissing;
         \\const allExploreOk = !DATA.evalError && !initMissing && DATA.invariants.every(x=>x.passed) && DATA.reaches.every(x=>x.reached) && DATA.liveness.every(x=>x.passed && !x.incomplete);
         \\const allProveOk = DATA.proofSummaries.every(x=>x.status==='proved');
         \\const allThmOk = DATA.theorems.every(x=>x.passed && x.kernelOk);

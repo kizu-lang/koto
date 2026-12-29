@@ -16,6 +16,7 @@ import koto::sim;
 import koto::suite;
 import koto::theorem;
 import std::array;
+import std::float;
 import std::fmt;
 import std::fs;
 import std::io;
@@ -2520,5 +2521,282 @@ test "cache: import-machine --check cache hit, invalidation, and side-effect exc
         testing::expect(r_back.cached);
 
         if fs::remove_dir_all(io_h, var r, base_b) {} else |_| {}
+    }
+}
+
+test "edge: reject empty sources, invalid UTF-8, deep expressions and oversized integers" {
+    region r(mem::page_backing()) {
+        testing::expect(!parser::parse(var r, "  \n").ok);
+        var bad = string::from_bytes(var r, "spec S\nvar x: str\ninit { x == \"");
+        bad.append_byte(var r, 255);
+        bad.append_bytes(var r, "\" }");
+        testing::expect(!parser::parse(var r, bad.as_bytes()).ok);
+        testing::expect(!parser::parse(var r, "spec S const n: int = 9223372036854775808").ok);
+        testing::expect(!parser::parse(var r, "spec S const n: int = -9223372036854775809").ok);
+        testing::expect(!parser::parse(var r, "spec S const n: int = 0 - 9223372036854775808").ok);
+        testing::expect(parser::parse(var r, "spec S const n: int = -9223372036854775808").ok);
+        var chain = string::from_bytes(var r, "spec S invariant p { 0");
+        var model = string::from_bytes(var r, "spec S invariant p { ");
+        var proof = string::from_bytes(var r, "module M def a : Type := ");
+        var numeric = string::from_bytes(var r, "numeric M theorem t(x in [1,1]) ensures ");
+        var i: i64 = 0;
+        while i < 512 {
+            chain.append_bytes(var r, "+1");
+            model.append_byte(var r, 40);
+            proof.append_byte(var r, 40);
+            numeric.append_byte(var r, 40);
+            i = i + 1;
+        }
+        let chain_res = parser::parse(var r, chain.as_bytes());
+        testing::expect(mem::contains(chain_res.error_msg.as_bytes(), "nesting"));
+        let model_res = parser::parse(var r, model.as_bytes());
+        testing::expect(mem::contains(model_res.error_msg.as_bytes(), "nesting"));
+        let proof_res = cic::check_cic_source(var r, proof.as_bytes());
+        testing::expect(mem::contains(proof_res.error_msg.as_bytes(), "nesting"));
+        let numeric_res = num::check_num_source(var r, numeric.as_bytes());
+        testing::expect(mem::contains(numeric_res.error_msg.as_bytes(), "nesting"));
+    }
+}
+
+test "edge: machine input rejects duplicate, invalid and ambiguous names" {
+    region r(mem::page_backing()) {
+        let dup =
+            \\{"states":["A","A"],"events":["Go"],"outcomes":["Ok"],"start":"A","ends":[],"moves":[{"from":"A","event":"Go","outcome":"Ok","to":"A"}]}
+        ;
+        let bad =
+            \\{"states":["A"],"events":["Go now"],"outcomes":["Ok"],"start":"A","ends":[],"moves":[{"from":"A","event":"Go now","outcome":"Ok","to":"A"}]}
+        ;
+        let collision =
+            \\{"states":["A"],"events":["Go"],"outcomes":["Ok","ok"],"start":"A","ends":[],"moves":[{"from":"A","event":"Go","outcome":"Ok","to":"A"}]}
+        ;
+        testing::expect(!machine::parse_machine_tables(var r, dup).ok);
+        testing::expect(!machine::parse_machine_tables(var r, bad).ok);
+        testing::expect(!machine::parse_machine_tables(var r, "{\"states\":[\"A\"]").ok);
+        testing::expect(!machine::parse_machine_tables(var r, "{}").ok);
+        if machine::table_json_to_kspec(var r, "1Bad", collision) |_| {
+            testing::expect(false);
+        }
+        var names = array::new<string::String>(var r);
+        let name = string::from_bytes(var r, "Good");
+        names.push(var r, move name);
+        let applied = array::new<string::String>(var r);
+        testing::expect(machine::table_json_to_kspec_all(var r, names, collision, false).ok);
+        testing::expect(!machine::table_json_to_cic_all(var r, names, applied, collision).ok);
+    }
+}
+
+fn expect_eval_error(var r: mem::Region, source: []u8, message: []u8) -> void {
+    var parsed = parser::parse(var r, source);
+    testing::expect(parsed.ok);
+    testing::expect(check::check_spec(var r, var parsed.spec).ok);
+    let report = eval::explore(var r, parsed.spec);
+    testing::expect(report.eval_error);
+    testing::expect(mem::contains(report.eval_error_msg.as_bytes(), message));
+}
+
+test "edge: model evaluation reports undefined arithmetic and invalid indices" {
+    region r(mem::page_backing()) {
+        expect_eval_error(var r, "spec S invariant bad { 9223372036854775807 + 1 < 0 }", "overflow");
+        expect_eval_error(var r, "spec S invariant bad { -9223372036854775808 - 1 > 0 }", "overflow");
+        expect_eval_error(var r, "spec S invariant bad { 4611686018427387904 * 2 < 0 }", "overflow");
+        expect_eval_error(var r, "spec S invariant bad { -(-9223372036854775808) < 0 }", "overflow");
+        expect_eval_error(var r, "spec S invariant bad { -9223372036854775808 / -1 < 0 }", "overflow");
+        expect_eval_error(var r, "spec S invariant bad { 1 % 0 == 0 }", "zero");
+        expect_eval_error(var r, "spec S const C: int = 1 / 0 var x: int init { x == C }", "zero");
+        expect_eval_error(var r, "spec S const A: int = B const B: int = A", "cyclic");
+        expect_eval_error(var r, "spec S var a: [2]int init { a[0] == 0 a[1] == 0 } invariant bad { a[2] == 0 }", "index");
+        expect_eval_error(var r, "spec S var a: [1]int init { a[0] == 0 } action step { a'[1] = 0 }", "index");
+        expect_eval_error(var r, "spec S var a: [1]int init { a[0] == 0 } action step { a'[0] = 1 } invariant bad { a'[-1] == 0 }", "index");
+        expect_eval_error(var r, "spec S invariant bad { list_get([1], 1) == 0 }", "index");
+        expect_eval_error(var r, "spec S invariant bad { list_len(list_set([1], -1, 2)) == 1 }", "index");
+        expect_eval_error(var r, "spec S invariant bad { list_len(list_range(0, 4097)) == 4096 }", "range");
+        expect_eval_error(var r, "spec S invariant bad { set_size(set_range(0, 4096)) == 4096 }", "range");
+    }
+}
+
+test "edge: singleton ranges at i64 max, forward constants and short-circuit guards" {
+    region r(mem::page_backing()) {
+        let src =
+            \\spec S
+            \\const A: int = B + 2
+            \\const B: int = 5
+            \\var x: int
+            \\init { x == A and (x == A or x == 1 / 0) }
+            \\action step(i: int) { x' = x }
+            \\explore { i in 9223372036854775807..9223372036854775807 }
+            \\invariant forward { x == 7 }
+            \\invariant safe { true or 1 / 0 == 0 }
+            \\invariant product { -4611686018427387904 * 2 == -9223372036854775808 }
+            \\invariant single { forall i in 9223372036854775807..9223372036854775807: i == 9223372036854775807 }
+            \\invariant size { set_size(set_range(9223372036854775807, 9223372036854775807)) == 1 }
+        ;
+        var parsed = parser::parse(var r, src);
+        testing::expect(parsed.ok);
+        testing::expect(check::check_spec(var r, var parsed.spec).ok);
+        let report = eval::explore(var r, parsed.spec);
+        testing::expect(!report.eval_error);
+        testing::expect_equal<i64>(1, report.nodes.len());
+        testing::expect_equal<i64>(1, report.total_edges);
+        testing::expect_equal<i64>(5, report.inv_results.len());
+        var i: i64 = 0;
+        while report.inv_results.at(i) |ir| {
+            testing::expect(ir.passed);
+            i = i + 1;
+        }
+    }
+}
+
+fn expect_invalid_exploration(var r: mem::Region, source: []u8) -> void {
+    var parsed = parser::parse(var r, source);
+    testing::expect(parsed.ok);
+    testing::expect(!check::check_spec(var r, var parsed.spec).ok);
+}
+
+test "edge: no initial state leaves liveness unverified" {
+    region r(mem::page_backing()) {
+        var parsed = parser::parse(var r, "spec S init { false } liveness live { no_deadlock } invariant ok { true } prove inductive { ok }");
+        testing::expect(parsed.ok and check::check_spec(var r, var parsed.spec).ok);
+        let result = eval::explore(var r, parsed.spec);
+        testing::expect_equal<i64>(0, result.nodes.len());
+        testing::expect_equal<i64>(1, result.liveness_results.len());
+        if result.liveness_results.at(0) |lr| {
+            testing::expect(!lr.passed and lr.incomplete);
+        }
+        let prv = prover::prove_inductive(var r, parsed.spec);
+        let thm = theorem::prove_theorems(var r, parsed.spec);
+        let text = report::format_terminal(var r, parsed.spec, result, prv, thm, 0, 0, 0);
+        testing::expect(mem::contains(text.as_bytes(), "INCOMPLETE"));
+        testing::expect(!mem::contains(text.as_bytes(), " PASS"));
+    }
+}
+
+test "edge: reject empty and ambiguous exploration domains" {
+    region r(mem::page_backing()) {
+        expect_invalid_exploration(var r, "spec S var x: int action step(p: int) { x' = p } explore { p in 2..1 }");
+        expect_invalid_exploration(var r, "spec S var x: int explore { x in 0..1 x in 1..2 }");
+        expect_invalid_exploration(var r, "spec S var x: int explore { y in 0..1 }");
+        expect_invalid_exploration(var r, "spec S const Flag: bool explore { Flag = 2 }");
+        expect_invalid_exploration(var r, "spec S enum E { A, B } const e: E explore { e = 2 }");
+        expect_invalid_exploration(var r, "spec S const n: int explore { n in 1..2 }");
+        expect_invalid_exploration(var r, "spec S var x: int explore { max_states = 0 }");
+        expect_invalid_exploration(var r, "spec S var x: int explore { max_liveness_edges = -1 }");
+    }
+}
+
+fn expect_proof_status(var r: mem::Region, source: []u8, proved: bool) -> void {
+    var parsed = parser::parse(var r, source);
+    testing::expect(parsed.ok);
+    testing::expect(check::check_spec(var r, var parsed.spec).ok);
+    let report = prover::prove_inductive(var r, parsed.spec);
+    testing::expect_equal<i64>(1, report.summaries.len());
+    if report.summaries.at(0) |sm| {
+        testing::expect((sm.status == prover::ProofStatus::Proved) == proved);
+    }
+}
+
+test "edge: symbolic proofs cannot use out-of-bounds reads, writes or division by zero" {
+    region r(mem::page_backing()) {
+        expect_proof_status(var r, "spec S var a: [1]int init { a[0] == 0 } invariant ok { a[1] == 0 } prove inductive { ok }", false);
+        expect_proof_status(var r, "spec S var a: [1]int init { a[0] == 0 } action step { a'[-1] = 0 } invariant ok { a[0] == 0 } prove inductive { ok }", false);
+        expect_proof_status(var r, "spec S var x: int init { x == 0 } invariant ok { 1 / 0 == 0 } prove inductive { ok }", false);
+        expect_proof_status(var r, "spec S var x: int init { x == 0 } invariant ok { 1 / x == 0 } prove inductive { ok }", false);
+        expect_proof_status(var r, "spec S var x: int init { x == 0 } invariant ok { 1 % x == 0 } prove inductive { ok }", false);
+        expect_proof_status(var r, "spec S var x: int init { x == 0 } invariant ok { true or 1 / 0 == 0 } prove inductive { ok }", true);
+        expect_proof_status(var r, "spec S invariant ok { exists i in 0..1: i == 0 or 1 / (i - 1) == 0 } prove inductive { ok }", true);
+        expect_proof_status(var r, "spec S var x: int init { x == 0 } invariant ok { x == 0 or 1 / x == 0 } prove inductive { ok }", true);
+        expect_proof_status(var r, "spec S var x: int init { x == 0 } invariant ok { match x { 0 => true, _ => 1 / x == 1 / x } } prove inductive { ok }", true);
+        expect_proof_status(var r, "spec S var x: int init { x == 0 } invariant ok { match x { 1 => true, _ => 1 / x == 1 / x } } prove inductive { ok }", false);
+        expect_proof_status(var r, "spec S invariant ok { 9223372036854775807 + 1 == 9223372036854775807 + 1 } prove inductive { ok }", false);
+        expect_proof_status(var r, "spec S var a: [1]int var i: int init { a[0] == 0 i == 1 } invariant ok { a[i] == 0 } prove inductive { ok }", false);
+        expect_proof_status(var r, "spec S var a: [1]int var i: int init { a[0] == 0 i == 0 } invariant ok { a[i] == 0 } prove inductive { ok }", true);
+        expect_proof_status(var r, "spec S var a: [1]int var i: int init { a[0] == 0 i == 1 } action step { a'[i] = 0 } invariant ok { a[0] == 0 } prove inductive { ok }", false);
+    }
+}
+
+test "edge: CIC shadowing, structural recursion and universe bounds" {
+    region r(mem::page_backing()) {
+        let good =
+            \\module M
+            \\inductive Nat : Type { zero : Nat, succ : Nat -> Nat }
+            \\inductive Eq (A : Type) (x : A) : A -> Prop { refl : Eq A x x }
+            \\def f (x : Nat) : Nat := (fun (y : Nat) => (fun (x : Nat) => y) Nat.zero) x
+            \\def g (n : Nat) : Nat := match n { | zero => Nat.zero, | succ k => g k }
+            \\theorem ok (n : Nat) : Eq Nat (f n) n { rfl }
+            \\def u : Sort 1000000 := Sort 999999
+        ;
+        testing::expect(cic::check_cic_source(var r, good).ok);
+        testing::expect(!cic::check_cic_source(var r, "module M def f : Type := f").ok);
+        testing::expect(!cic::check_cic_source(var r, "module M def u : Type := Type").ok);
+        testing::expect(!cic::check_cic_source(var r, "module M def u : Sort 1000001 := Sort 1000000").ok);
+        let base = "module M inductive Nat : Type { zero : Nat, succ : Nat -> Nat } ";
+        var src = string::from_bytes(var r, base);
+        src.append_bytes(var r, "def f (n : Nat) : Nat := match n { | zero => n, | succ k => f n }");
+        testing::expect(!cic::check_cic_source(var r, src.as_bytes()).ok);
+        src = string::from_bytes(var r, base);
+        src.append_bytes(var r, "def f (n : Nat) : Nat := match n { | zero => n }");
+        testing::expect(!cic::check_cic_source(var r, src.as_bytes()).ok);
+        src = string::from_bytes(var r, base);
+        src.append_bytes(var r, "def n : Nat := 257 def m : Nat := 400");
+        testing::expect(cic::check_cic_source(var r, src.as_bytes()).ok);
+        src = string::from_bytes(var r, base);
+        src.append_bytes(var r, "def n : Nat := 401");
+        let too_large = cic::check_cic_source(var r, src.as_bytes());
+        testing::expect(!too_large.ok and mem::contains(too_large.error_msg.as_bytes(), "pos_to_nat"));
+    }
+}
+
+test "edge: f64 outward rounding, signed zero and invalid intervals" {
+    region r(mem::page_backing()) {
+        let nz = float::from_bits(0x8000000000000000);
+        let tiny = float::from_bits(1);
+        let inf = float::from_bits(0x7ff0000000000000);
+        let nan = float::from_bits(0x7ff8000000000000);
+        testing::expect(linalg::next_down_f64(nz) == -tiny);
+        testing::expect(linalg::next_up_f64(nz) == tiny);
+        testing::expect(linalg::next_up_f64(-tiny) == 0.0);
+        testing::expect(linalg::next_down_f64(tiny) == 0.0);
+        testing::expect(linalg::is_finite_f64(linalg::next_down_f64(inf)));
+        testing::expect(!linalg::f64iv_is_finite(linalg::f64iv_point(inf)));
+        testing::expect(!linalg::f64iv_is_valid(linalg::f64iv_point(nan)));
+        let invalid = linalg::F64Iv { lo: 1.0, hi: -1.0 };
+        let one = linalg::f64iv_point(1.0);
+        testing::expect(!linalg::f64iv_is_valid(linalg::f64iv_add(invalid, one)));
+        testing::expect(linalg::f64iv_div(one, linalg::f64iv_point(nz)) == null);
+        testing::expect(linalg::f64iv_div(one, linalg::f64iv_make(-tiny, tiny)) == null);
+        testing::expect(linalg::f64iv_sqrt(linalg::f64iv_point(-tiny)) == null);
+        let half = linalg::f64iv_mul(linalg::f64iv_point(tiny), linalg::f64iv_point(0.5));
+        testing::expect(half.lo <= 0.0 and half.hi >= tiny);
+        if linalg::f64iv_div(one, linalg::f64iv_point(10.0)) |q| {
+            testing::expect(q.lo < 0.1 and q.hi > 0.1);
+        } else {
+            testing::expect(false);
+        }
+        let subnormal = "numeric M theorem t(x in [-1/2^1075,1/2^1075]) ensures abs(round_f64(x) - x) <= 1/2^1074 { interval() }";
+        testing::expect(num::check_num_source(var r, subnormal).ok);
+        let overflow = "numeric M theorem t(x in [2^1024-2^970,2^1024-2^970]) ensures round_f64(x) > 0 { interval() }";
+        testing::expect(!num::check_num_source(var r, overflow).ok);
+    }
+}
+
+test "edge: ITF traces preserve integer limits and escaped strings" {
+    region r(mem::page_backing()) {
+        let src =
+            \\spec S
+            \\var x: int
+            \\var y: int
+            \\var s: str
+            \\init { x == -9223372036854775808 y == 9223372036854775807 s == "a\nb\t\"c\\" }
+            \\reach initial { true }
+        ;
+        var parsed = parser::parse(var r, src);
+        testing::expect(parsed.ok and check::check_spec(var r, var parsed.spec).ok);
+        let result = eval::explore(var r, parsed.spec);
+        testing::expect(!result.eval_error and result.reach_results.len() == 1);
+        if result.reach_results.at(0) |rr| {
+            let itf = sim::trace_to_itf_json(var r, parsed.spec, result.heap, rr.trace);
+            testing::expect(mem::contains(itf.as_bytes(), "\"#bigint\":\"-9223372036854775808\""));
+            testing::expect(mem::contains(itf.as_bytes(), "\"#bigint\":\"9223372036854775807\""));
+            testing::expect(mem::contains(itf.as_bytes(), "\"s\":\"a\\nb\\t\\\"c\\\\\""));
+        }
     }
 }

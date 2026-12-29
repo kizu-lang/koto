@@ -224,6 +224,57 @@ fn check_params_valid(
     }
 }
 
+fn check_explore(var r: mem::Region, spec: ast::Spec, var errs: array::Array<string::String>) -> void {
+    if spec.explore_max_states <= 0 {
+        add_err(var r, var errs, "max_states must be positive", "");
+    }
+    if spec.explore_max_liveness_edges < 0 {
+        add_err(var r, var errs, "max_liveness_edges must be nonnegative", "");
+    }
+    var i: i64 = 0;
+    while spec.explore_binds.at(i) |b| {
+        let name = b.name.as_bytes();
+        var j: i64 = 0;
+        while j < i {
+            if spec.explore_binds.at(j) |prev| {
+                if mem::equal_bytes(name, prev.name.as_bytes()) {
+                    add_err(var r, var errs, "duplicate exploration binding: ", name);
+                    break;
+                }
+            }
+            j = j + 1;
+        }
+        if b.hi < b.lo {
+            add_err(var r, var errs, "empty exploration range: ", name);
+        }
+        let ci = ast::find_const(spec, name);
+        if spec.consts.at(ci) |c| {
+            var valid = c.ty == ast::ValType::Int;
+            if c.ty == ast::ValType::Bool {
+                valid = b.lo == 0 or b.lo == 1;
+            } else if c.ty == ast::ValType::Enum {
+                if spec.enums.at(c.enum_idx) |e| { valid = b.lo >= 0 and b.lo < e.variants.len(); }
+            }
+            if !valid or b.lo != b.hi {
+                add_err(var r, var errs, "expected one valid value for exploration constant: ", name);
+            }
+        }
+        var found = ast::find_var(spec, name) >= 0 or ci >= 0;
+        j = 0;
+        while spec.actions.at(j) |action| {
+            if lookup_local(action.params, name) |_| {
+                found = true;
+                break;
+            }
+            j = j + 1;
+        }
+        if !found {
+            add_err(var r, var errs, "unknown exploration binding: ", name);
+        }
+        i = i + 1;
+    }
+}
+
 fn check_unique_decls(var r: mem::Region, spec: ast::Spec, var errs: array::Array<string::String>) -> void {
     var i: i64 = 0;
     while spec.enums.at(i) |ed| {
@@ -2719,6 +2770,7 @@ pub fn check_spec(var r: mem::Region, var spec: ast::Spec) -> CheckResult {
     }
 
     check_unique_decls(var r, spec, var errs);
+    check_explore(var r, spec, var errs);
 
     var i: i64 = 0;
     while i < spec.consts.len() {

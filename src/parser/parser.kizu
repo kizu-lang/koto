@@ -3,6 +3,7 @@ import std::array;
 import std::fmt;
 import std::mem;
 import std::string;
+import std::unicode;
 
 /// Diagnostic message paired with the parsed Spec.
 pub struct ParseResult {
@@ -14,6 +15,7 @@ pub struct ParseResult {
 enum TokKind {
     Ident,
     Int,
+    MinMagnitude,
     StrLit,
     LBrace,
     RBrace,
@@ -60,6 +62,7 @@ struct Token {
 
 struct Parser {
     src: []u8,
+    depth: i64,
     tokens: array::Array<Token>,
     pos: i64,
     failed: bool,
@@ -79,6 +82,10 @@ fn is_alnum(ch: u8) -> bool {
 }
 
 fn tokenize(var r: mem::Region, src: []u8, var tokens: array::Array<Token>, var err: string::String) -> bool {
+    if !unicode::is_valid_utf8(src) {
+        err.append_bytes(var r, "invalid UTF-8 in source");
+        return false;
+    }
     var i: i64 = 0;
     var line: i64 = 1;
     var col: i64 = 1;
@@ -148,17 +155,24 @@ fn tokenize(var r: mem::Region, src: []u8, var tokens: array::Array<Token>, var 
             let start_col = col;
             var val: i64 = 0;
             while i < n and is_digit(src[i]) {
-                val = val * 10 + cast<i64>(src[i] - 48);
+                let d = cast<i64>(src[i] - 48);
+                if val < -922337203685477580 or (val == -922337203685477580 and d > 8) {
+                    err.append_bytes(var r, "integer literal overflow at line ");
+                    fmt::append_i64(var r, var err, line);
+                    return false;
+                }
+                val = val * 10 - d;
                 i = i + 1;
                 col = col + 1;
             }
+            let is_min = val == -9223372036854775807 - 1;
             tokens.push(var r, Token {
-                kind: TokKind::Int,
+                kind: if is_min { TokKind::MinMagnitude } else { TokKind::Int },
                 start: start,
                 end: i,
                 line: line,
                 col: start_col,
-                int_val: val,
+                int_val: if is_min { val } else { -val },
             });
         } else if ch == 58 and i + 1 < n and src[i + 1] == 58 {
             tokens.push(var r, Token { kind: TokKind::ColonColon, start: i, end: i + 2, line: line, col: col, int_val: 0 });
@@ -317,6 +331,23 @@ fn tok_text(src: []u8, tok: Token) -> []u8 {
     return "";
 }
 
+fn enter_nested(var r: mem::Region, var p: Parser) -> bool {
+    if p.depth >= 128 {
+        fail(var r, var p, "syntax nesting limit exceeded");
+        return false;
+    }
+    p.depth = p.depth + 1;
+    return true;
+}
+
+fn restore_depth(var p: Parser, depth: i64) -> void {
+    p.depth = depth;
+}
+
+fn leave_nested(var p: Parser) -> void {
+    p.depth = p.depth - 1;
+}
+
 fn fail(var r: mem::Region, var p: Parser, msg: []u8) -> void {
     if p.failed {
         return;
@@ -398,6 +429,8 @@ fn parse_type(
     var out_type_idx: i64,
     var out_arr_len: i64,
 ) -> ast::ValType {
+    if !enter_nested(var r, var p) { return ast::ValType::Int; }
+    defer leave_nested(var p);
     out_arr_len = 0;
     if peek(p).kind == TokKind::LBracket {
         p.pos = p.pos + 1;
@@ -536,6 +569,10 @@ fn parse_signed_int(var r: mem::Region, var p: Parser) -> i64 {
     if peek(p).kind == TokKind::Minus {
         sign = -1;
         p.pos = p.pos + 1;
+        if peek(p).kind == TokKind::MinMagnitude {
+            p.pos = p.pos + 1;
+            return -9223372036854775807 - 1;
+        }
     }
     let tok = expect_kind(var r, var p, TokKind::Int, "expected integer literal");
     return sign * tok.int_val;
@@ -547,28 +584,11 @@ fn try_fold_int_expr(spec: ast::Spec, eid: i64, var ok: bool) -> i64 {
         return 0;
     }
     if spec.exprs.at(eid) |nd| {
-        match nd.kind {
-            IntLit => return nd.int_val,
-            Neg => {
-                let v = try_fold_int_expr(spec, nd.a, var ok);
-                return -v;
-            },
-            Add => return try_fold_int_expr(spec, nd.a, var ok) + try_fold_int_expr(spec, nd.b, var ok),
-            Sub => return try_fold_int_expr(spec, nd.a, var ok) - try_fold_int_expr(spec, nd.b, var ok),
-            Mul => return try_fold_int_expr(spec, nd.a, var ok) * try_fold_int_expr(spec, nd.b, var ok),
-            Div => {
-                let lhs = try_fold_int_expr(spec, nd.a, var ok);
-                let rhs = try_fold_int_expr(spec, nd.b, var ok);
-                if rhs == 0 {
-                    ok = false;
-                    return 0;
-                }
-                return lhs / rhs;
-            },
-            _ => {
-                ok = false;
-                return 0;
-            },
+        if nd.kind == ast::ExprKind::IntLit { return nd.int_val; }
+        if ast::is_integer_op(nd.kind) {
+            let a = try_fold_int_expr(spec, nd.a, var ok);
+            let b = if nd.kind == ast::ExprKind::Neg { 0 } else { try_fold_int_expr(spec, nd.b, var ok) };
+            if ast::checked_int(nd.kind, a, b) |value| { return value; }
         }
     }
     ok = false;
@@ -602,6 +622,8 @@ fn parse_quant_bounds(
 }
 
 fn parse_expr(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    if !enter_nested(var r, var p) { return -1; }
+    defer leave_nested(var p);
     if eat_kw(var p, "let") {
         let lname = expect_ident(var r, var p, "expected binding name after 'let'");
         expect_kind(var r, var p, TokKind::Assign, "expected '=' in let expression");
@@ -673,6 +695,8 @@ fn parse_implies(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 
     let lhs = parse_or(var r, var p, var spec);
     if peek(p).kind == TokKind::Arrow {
         p.pos = p.pos + 1;
+        if !enter_nested(var r, var p) { return -1; }
+        defer leave_nested(var p);
         let rhs = parse_implies(var r, var p, var spec);
         return push_expr_raw(var r, var spec, ast::ExprKind::Implies, 0, lhs, rhs, -1, "", "");
     }
@@ -681,7 +705,10 @@ fn parse_implies(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 
 
 fn parse_or(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
     var lhs = parse_and(var r, var p, var spec);
+    let saved_depth = p.depth;
+    defer restore_depth(var p, saved_depth);
     while eat_kw(var p, "or") {
+        if !enter_nested(var r, var p) { return -1; }
         let rhs = parse_and(var r, var p, var spec);
         lhs = push_expr_raw(var r, var spec, ast::ExprKind::Or, 0, lhs, rhs, -1, "", "");
     }
@@ -690,7 +717,10 @@ fn parse_or(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
 
 fn parse_and(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
     var lhs = parse_cmp(var r, var p, var spec);
+    let saved_depth = p.depth;
+    defer restore_depth(var p, saved_depth);
     while eat_kw(var p, "and") {
+        if !enter_nested(var r, var p) { return -1; }
         let rhs = parse_cmp(var r, var p, var spec);
         lhs = push_expr_raw(var r, var spec, ast::ExprKind::And, 0, lhs, rhs, -1, "", "");
     }
@@ -722,7 +752,10 @@ fn parse_cmp(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
 
 fn parse_add(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
     var lhs = parse_mul(var r, var p, var spec);
+    let saved_depth = p.depth;
+    defer restore_depth(var p, saved_depth);
     while peek(p).kind == TokKind::Plus or peek(p).kind == TokKind::Minus {
+        if !enter_nested(var r, var p) { return -1; }
         let is_add = peek(p).kind == TokKind::Plus;
         p.pos = p.pos + 1;
         let rhs = parse_mul(var r, var p, var spec);
@@ -733,7 +766,10 @@ fn parse_add(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
 
 fn parse_mul(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
     var lhs = parse_unary(var r, var p, var spec);
+    let saved_depth = p.depth;
+    defer restore_depth(var p, saved_depth);
     while peek(p).kind == TokKind::Star or peek(p).kind == TokKind::Slash or peek(p).kind == TokKind::Percent {
+        if !enter_nested(var r, var p) { return -1; }
         let tk = peek(p).kind;
         p.pos = p.pos + 1;
         let rhs = parse_unary(var r, var p, var spec);
@@ -752,11 +788,19 @@ fn parse_mul(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
 fn parse_unary(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
     if peek(p).kind == TokKind::Bang or is_kw(p, "not") {
         p.pos = p.pos + 1;
+        if !enter_nested(var r, var p) { return -1; }
+        defer leave_nested(var p);
         let inner = parse_unary(var r, var p, var spec);
         return push_expr_raw(var r, var spec, ast::ExprKind::Not, 0, inner, -1, -1, "", "");
     }
     if peek(p).kind == TokKind::Minus {
         p.pos = p.pos + 1;
+        if peek(p).kind == TokKind::MinMagnitude {
+            p.pos = p.pos + 1;
+            return push_expr_raw(var r, var spec, ast::ExprKind::IntLit, -9223372036854775807 - 1, -1, -1, -1, "", "");
+        }
+        if !enter_nested(var r, var p) { return -1; }
+        defer leave_nested(var p);
         let inner = parse_unary(var r, var p, var spec);
         return push_expr_raw(var r, var spec, ast::ExprKind::Neg, 0, inner, -1, -1, "", "");
     }
@@ -765,21 +809,26 @@ fn parse_unary(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
 
 fn parse_postfix(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
     var base = parse_primary(var r, var p, var spec);
+    let saved_depth = p.depth;
+    defer restore_depth(var p, saved_depth);
     while !p.failed {
         if peek(p).kind == TokKind::Dot {
             p.pos = p.pos + 1;
             if peek(p).kind == TokKind::Int {
                 let itok = peek(p);
                 p.pos = p.pos + 1;
+                if !enter_nested(var r, var p) { return -1; }
                 base = push_expr_raw(var r, var spec, ast::ExprKind::TupleIndex, itok.int_val, base, -1, -1, "", "");
             } else {
                 let fname = expect_ident(var r, var p, "expected field name after '.'");
+                if !enter_nested(var r, var p) { return -1; }
                 base = push_expr_raw(var r, var spec, ast::ExprKind::FieldAccess, 0, base, -1, -1, fname.as_bytes(), "");
             }
         } else if peek(p).kind == TokKind::LBracket {
             p.pos = p.pos + 1;
             let idx_e = parse_expr(var r, var p, var spec);
             expect_kind(var r, var p, TokKind::RBracket, "expected ']'");
+            if !enter_nested(var r, var p) { return -1; }
             base = push_expr_raw(var r, var spec, ast::ExprKind::ListGet, 0, base, idx_e, -1, "", "");
         } else {
             break;
@@ -839,6 +888,10 @@ fn parse_arg_list(var r: mem::Region, var p: Parser, var spec: ast::Spec, var ou
 
 fn parse_primary(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
     let tok = peek(p);
+    if tok.kind == TokKind::MinMagnitude {
+        fail(var r, var p, "integer literal overflow");
+        return -1;
+    }
     if tok.kind == TokKind::Int {
         p.pos = p.pos + 1;
         return push_expr_raw(var r, var spec, ast::ExprKind::IntLit, tok.int_val, -1, -1, -1, "", "");
@@ -1477,6 +1530,8 @@ fn parse_primary(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 
 }
 
 fn parse_if_stmt(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    if !enter_nested(var r, var p) { return -1; }
+    defer leave_nested(var p);
     let cond = parse_expr(var r, var p, var spec);
     let then_ids = parse_stmt_block(var r, var p, var spec);
     var else_ids = array::new<i64>(var r);
@@ -1516,6 +1571,8 @@ fn parse_if_stmt(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 
 }
 
 fn parse_single_stmt(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    if !enter_nested(var r, var p) { return -1; }
+    defer leave_nested(var p);
     if eat_kw(var p, "require") {
         let e = parse_expr(var r, var p, var spec);
         let sid = spec.stmts.len();
@@ -2083,6 +2140,8 @@ fn parse_proof_branches(var r: mem::Region, var p: Parser, var spec: ast::Spec, 
 }
 
 fn parse_single_tactic(var r: mem::Region, var p: Parser, var spec: ast::Spec) -> i64 {
+    if !enter_nested(var r, var p) { return -1; }
+    defer leave_nested(var p);
     if eat_kw(var p, "rfl") or eat_kw(var p, "decide") {
         let st = ast::ProofStep {
             kind: ast::TacticKind::Rfl, reverse: false, name: string::new(var r),
@@ -2229,11 +2288,15 @@ pub fn parse(var r: mem::Region, src: []u8) -> ParseResult {
     if tokenize(var r, src, var tokens, var err) {
         var p = Parser {
             src: src,
+            depth: 0,
             tokens: move tokens,
             pos: 0,
             failed: false,
             err: move err,
         };
+        if peek(p).kind == TokKind::Eof {
+            fail(var r, var p, "empty source: expected a declaration");
+        }
         while !p.failed and peek(p).kind != TokKind::Eof {
             if eat_kw(var p, "spec") {
                 spec.name = expect_ident(var r, var p, "expected spec name");

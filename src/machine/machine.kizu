@@ -4,8 +4,10 @@ import std::array;
 import std::fmt;
 import std::fs;
 import std::json;
+import std::map;
 import std::mem;
 import std::string;
+import std::unicode;
 
 pub struct MachineMove {
     pub from: string::String,
@@ -60,6 +62,7 @@ fn find_json_object_end(bytes: []u8, start: i64) -> i64 {
     while i < n {
         let ch = bytes[i];
         if in_str {
+            if ch < 32 { return -1; }
             if esc {
                 esc = false;
             } else if ch == 92 {
@@ -95,18 +98,28 @@ fn list_has_bytes(items: array::Array<string::String>, target: []u8) -> bool {
     return false;
 }
 
-fn count_table_moves(tbl: MachineTable, from_b: []u8, ev_b: []u8, limit: i64) -> i64 {
-    var cnt: i64 = 0;
+fn valid_identifier(name: []u8) -> bool {
+    let n = mem::len(name);
     var i: i64 = 0;
-    while i < limit {
-        if tbl.moves.at(i) |mv| {
-            if mem::equal_bytes(mv.from.as_bytes(), from_b) and mem::equal_bytes(mv.event.as_bytes(), ev_b) {
-                cnt = cnt + 1;
-            }
+    while i < n {
+        let ch = name[i];
+        if !(ch == 95 or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or (i > 0 and ch >= 48 and ch <= 57)) {
+            return false;
         }
         i = i + 1;
     }
-    return cnt;
+    return n > 0;
+}
+
+fn index_names(var r: mem::Region, items: array::Array<string::String>, var names: map::Map<[]u8, i64>) -> bool {
+    var i: i64 = 0;
+    while items.at(i) |item| {
+        let name = item.as_bytes();
+        if !valid_identifier(name) { return false; }
+        if names.put(var r, name, i) |_| { return false; }
+        i = i + 1;
+    }
+    return true;
 }
 
 fn validate_machine_table(var r: mem::Region, tbl: MachineTable, table_idx: i64, var err_msg: string::String) -> bool {
@@ -128,7 +141,17 @@ fn validate_machine_table(var r: mem::Region, tbl: MachineTable, table_idx: i64,
         err_msg.append_bytes(var r, " has no outcomes");
         return false;
     }
-    if !list_has_bytes(tbl.states, tbl.start.as_bytes()) {
+    var states = map::new<[]u8, i64>(var r);
+    var events = map::new<[]u8, i64>(var r);
+    var outcomes = map::new<[]u8, i64>(var r);
+    var ends = map::new<[]u8, i64>(var r);
+    if !index_names(var r, tbl.states, var states) or !index_names(var r, tbl.events, var events)
+        or !index_names(var r, tbl.outcomes, var outcomes) or !index_names(var r, tbl.ends, var ends) {
+        err_msg.append_bytes(var r, "invalid or duplicate identifier in machine table ");
+        fmt::append_i64(var r, var err_msg, table_idx);
+        return false;
+    }
+    if !states.contains(tbl.start.as_bytes()) {
         err_msg.append_bytes(var r, "machine table ");
         fmt::append_i64(var r, var err_msg, table_idx);
         err_msg.append_bytes(var r, " start state not listed in states: ");
@@ -137,7 +160,7 @@ fn validate_machine_table(var r: mem::Region, tbl: MachineTable, table_idx: i64,
     }
     var ei: i64 = 0;
     while tbl.ends.at(ei) |es| {
-        if !list_has_bytes(tbl.states, es.as_bytes()) {
+        if !states.contains(es.as_bytes()) {
             err_msg.append_bytes(var r, "machine table ");
             fmt::append_i64(var r, var err_msg, table_idx);
             err_msg.append_bytes(var r, " end state not listed in states: ");
@@ -146,33 +169,36 @@ fn validate_machine_table(var r: mem::Region, tbl: MachineTable, table_idx: i64,
         }
         ei = ei + 1;
     }
+    var pairs = map::new<i64, i64>(var r);
     var mi: i64 = 0;
     while tbl.moves.at(mi) |mv| {
         let fb = mv.from.as_bytes();
         let eb = mv.event.as_bytes();
         let ob = mv.outcome.as_bytes();
         let tb = mv.to.as_bytes();
-        if !list_has_bytes(tbl.states, fb) or !list_has_bytes(tbl.states, tb) {
+        let from_idx = states.get(fb) orelse -1;
+        let event_idx = events.get(eb) orelse -1;
+        if from_idx < 0 or !states.contains(tb) {
             err_msg.append_bytes(var r, "machine table ");
             fmt::append_i64(var r, var err_msg, table_idx);
             err_msg.append_bytes(var r, " move references unlisted state");
             return false;
         }
-        if !list_has_bytes(tbl.events, eb) {
+        if event_idx < 0 {
             err_msg.append_bytes(var r, "machine table ");
             fmt::append_i64(var r, var err_msg, table_idx);
             err_msg.append_bytes(var r, " move references unlisted event: ");
             err_msg.append_bytes(var r, eb);
             return false;
         }
-        if !list_has_bytes(tbl.outcomes, ob) {
+        if !outcomes.contains(ob) {
             err_msg.append_bytes(var r, "machine table ");
             fmt::append_i64(var r, var err_msg, table_idx);
             err_msg.append_bytes(var r, " move references unlisted outcome: ");
             err_msg.append_bytes(var r, ob);
             return false;
         }
-        if count_table_moves(tbl, fb, eb, mi) > 0 {
+        if pairs.put(var r, from_idx * tbl.events.len() + event_idx, mi) |_| {
             err_msg.append_bytes(var r, "machine table ");
             fmt::append_i64(var r, var err_msg, table_idx);
             err_msg.append_bytes(var r, " has duplicate move for ");
@@ -187,7 +213,7 @@ fn validate_machine_table(var r: mem::Region, tbl: MachineTable, table_idx: i64,
     while tbl.states.at(si) |st| {
         var evi: i64 = 0;
         while tbl.events.at(evi) |ev| {
-            if count_table_moves(tbl, st.as_bytes(), ev.as_bytes(), tbl.moves.len()) == 0 {
+            if !pairs.contains(si * tbl.events.len() + evi) {
                 err_msg.append_bytes(var r, "machine table ");
                 fmt::append_i64(var r, var err_msg, table_idx);
                 err_msg.append_bytes(var r, " missing move for ");
@@ -206,6 +232,10 @@ fn validate_machine_table(var r: mem::Region, tbl: MachineTable, table_idx: i64,
 pub fn parse_machine_tables(var r: mem::Region, json_bytes: []u8) -> MachineParseResult {
     var tables = array::new<MachineTable>(var r);
     var err_msg = string::new(var r);
+    if !unicode::is_valid_utf8(json_bytes) {
+        err_msg.append_bytes(var r, "invalid UTF-8 in machine JSON");
+        return MachineParseResult { ok: false, tables: move tables, error_msg: move err_msg };
+    }
     let n = mem::len(json_bytes);
     var pos = skip_ws(json_bytes, 0);
     if pos >= n {
@@ -382,6 +412,20 @@ pub fn render_machine_table(var r: mem::Region, spec_name: []u8, tbl: MachineTab
     return move out;
 }
 
+fn valid_spec_names(var r: mem::Region, name: []u8, tbl: MachineTable) -> bool {
+    if !valid_identifier(name) { return false; }
+    var actions = map::new<[]u8, i64>(var r);
+    var i: i64 = 0;
+    while tbl.moves.at(i) |mv| {
+        var action = string::from_bytes(var r, mv.from.as_bytes());
+        action.append_byte(var r, 95);
+        action.append_bytes(var r, mv.event.as_bytes());
+        if actions.put(var r, action.as_bytes(), i) |_| { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
 pub fn table_json_to_kspec_all(
     var r: mem::Region,
     spec_names: array::Array<string::String>,
@@ -413,6 +457,13 @@ pub fn table_json_to_kspec_all(
     while parsed.tables.at(i) |tbl| {
         var sname = string::new(var r);
         if spec_names.at(i) |nm| { sname.append_bytes(var r, nm.as_bytes()); }
+        if !valid_spec_names(var r, sname.as_bytes(), tbl) {
+            return MachineBatchResult {
+                ok: false,
+                rendered: array::new<string::String>(var r),
+                error_msg: string::from_bytes(var r, "invalid spec name or duplicate generated action name"),
+            };
+        }
         let txt = render_machine_table(var r, sname.as_bytes(), tbl, module_only);
         rendered.push(var r, move txt);
         i = i + 1;
@@ -426,10 +477,11 @@ pub fn table_json_to_kspec_all(
 
 pub fn table_json_to_kspec(var r: mem::Region, spec_name: []u8, json_bytes: []u8) -> ?string::String {
     let parsed = parse_machine_tables(var r, json_bytes);
-    if !parsed.ok or parsed.tables.len() == 0 {
+    if !parsed.ok or parsed.tables.len() != 1 {
         return null;
     }
     if parsed.tables.at(0) |tbl| {
+        if !valid_spec_names(var r, spec_name, tbl) { return null; }
         return render_machine_table(var r, spec_name, tbl, false);
     }
     return null;
@@ -476,6 +528,21 @@ fn append_snake_lower(var r: mem::Region, var out: string::String, bytes: []u8) 
     }
 }
 
+fn valid_cic_constructors(var r: mem::Region, items: array::Array<string::String>) -> bool {
+    var names = map::new<[]u8, i64>(var r);
+    var i: i64 = 0;
+    while items.at(i) |it| {
+        var name = string::new(var r);
+        append_lower_first(var r, var name, it.as_bytes());
+        if mem::equal_bytes(name.as_bytes(), "_") or mem::equal_bytes(name.as_bytes(), "rec") {
+            return false;
+        }
+        if names.put(var r, name.as_bytes(), i) |_| { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
 fn render_cic_inductive(
     var r: mem::Region,
     var out: string::String,
@@ -511,6 +578,11 @@ pub fn render_machine_table_cic(
     applied_override: []u8,
     var err_msg: string::String,
 ) -> ?string::String {
+    if !valid_identifier(prefix) or !valid_cic_constructors(var r, tbl.states)
+        or !valid_cic_constructors(var r, tbl.events) or !valid_cic_constructors(var r, tbl.outcomes) {
+        err_msg.append_bytes(var r, "invalid module name or conflicting generated constructor name");
+        return null;
+    }
     var applied = string::new(var r);
     if mem::len(applied_override) > 0 {
         if !list_has_bytes(tbl.outcomes, applied_override) {
