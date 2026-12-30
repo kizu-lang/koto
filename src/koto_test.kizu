@@ -2846,6 +2846,86 @@ fn expect_trace_equal(
     }
 }
 
+fn expect_reports_equal(
+    var r: mem::Region,
+    spec: ast::Spec,
+    rep_a: eval::ExploreReport,
+    rep_b: eval::ExploreReport,
+) -> void {
+    testing::expect_equal<i64>(rep_b.distinct_states, rep_a.distinct_states);
+    testing::expect_equal<i64>(rep_b.total_edges, rep_a.total_edges);
+    testing::expect(rep_a.truncated == rep_b.truncated);
+    testing::expect(rep_a.eval_error == rep_b.eval_error);
+    testing::expect(mem::equal_bytes(rep_a.eval_error_msg.as_bytes(), rep_b.eval_error_msg.as_bytes()));
+
+    testing::expect_equal<i64>(rep_b.inv_results.len(), rep_a.inv_results.len());
+    var ii: i64 = 0;
+    while ii < rep_a.inv_results.len() {
+        if rep_a.inv_results.at(ii) |pa| {
+            if rep_b.inv_results.at(ii) |ga| {
+                testing::expect(mem::equal_bytes(pa.name.as_bytes(), ga.name.as_bytes()));
+                testing::expect(pa.passed == ga.passed);
+                testing::expect(mem::equal_bytes(pa.violated_action.as_bytes(), ga.violated_action.as_bytes()));
+                expect_trace_equal(var r, spec, rep_a.heap, pa.trace, rep_b.heap, ga.trace);
+                if !pa.passed and pa.violated_post.len() > 0 {
+                    let fp = format_state_for_diff(var r, spec, rep_a.heap, pa.violated_post);
+                    let fg = format_state_for_diff(var r, spec, rep_b.heap, ga.violated_post);
+                    testing::expect(mem::equal_bytes(fp.as_bytes(), fg.as_bytes()));
+                }
+            }
+        }
+        ii = ii + 1;
+    }
+
+    testing::expect_equal<i64>(rep_b.reach_results.len(), rep_a.reach_results.len());
+    var ri: i64 = 0;
+    while ri < rep_a.reach_results.len() {
+        if rep_a.reach_results.at(ri) |pr| {
+            if rep_b.reach_results.at(ri) |gr| {
+                testing::expect(mem::equal_bytes(pr.name.as_bytes(), gr.name.as_bytes()));
+                testing::expect(pr.reached == gr.reached);
+                testing::expect_equal<i64>(gr.depth, pr.depth);
+                expect_trace_equal(var r, spec, rep_a.heap, pr.trace, rep_b.heap, gr.trace);
+            }
+        }
+        ri = ri + 1;
+    }
+
+    testing::expect_equal<i64>(rep_b.liveness_results.len(), rep_a.liveness_results.len());
+    var li: i64 = 0;
+    while li < rep_a.liveness_results.len() {
+        if rep_a.liveness_results.at(li) |pl| {
+            if rep_b.liveness_results.at(li) |gl| {
+                testing::expect(mem::equal_bytes(pl.name.as_bytes(), gl.name.as_bytes()));
+                testing::expect(pl.passed == gl.passed);
+                testing::expect(pl.incomplete == gl.incomplete);
+                testing::expect(pl.is_deadlock == gl.is_deadlock);
+                testing::expect_equal<i64>(gl.loop_start, pl.loop_start);
+                testing::expect(mem::equal_bytes(pl.reason.as_bytes(), gl.reason.as_bytes()));
+                expect_trace_equal(var r, spec, rep_a.heap, pl.trace, rep_b.heap, gl.trace);
+            }
+        }
+        li = li + 1;
+    }
+
+    testing::expect_equal<i64>(rep_b.mutant_results.len(), rep_a.mutant_results.len());
+    var mi: i64 = 0;
+    while mi < rep_a.mutant_results.len() {
+        if rep_a.mutant_results.at(mi) |pm| {
+            if rep_b.mutant_results.at(mi) |gm| {
+                testing::expect(mem::equal_bytes(pm.name.as_bytes(), gm.name.as_bytes()));
+                testing::expect(pm.passed == gm.passed);
+                testing::expect(mem::equal_bytes(pm.killed_by.as_bytes(), gm.killed_by.as_bytes()));
+                testing::expect_equal<i64>(gm.states_explored, pm.states_explored);
+                testing::expect_equal<i64>(gm.depth, pm.depth);
+                testing::expect_equal<i64>(gm.loop_start, pm.loop_start);
+                expect_trace_equal(var r, spec, rep_a.heap, pm.trace, rep_b.heap, gm.trace);
+            }
+        }
+        mi = mi + 1;
+    }
+}
+
 fn expect_explore_equivalent(var r: mem::Region, source: []u8) -> eval::ExploreDiag {
     var parsed = parser::parse(var r, source);
     testing::expect(parsed.ok);
@@ -2854,83 +2934,17 @@ fn expect_explore_equivalent(var r: mem::Region, source: []u8) -> eval::ExploreD
 
     let opts = eval::default_explore_options();
     let diag = eval::explore_base_diag(var r, parsed.spec, opts);
-    let packed = eval::explore_with_options(var r, parsed.spec, opts);
+    let phase2 = eval::explore_with_options(var r, parsed.spec, opts);
+    let phase1 = eval::explore_packed_v1(var r, parsed.spec);
     let generic = eval::explore_generic(var r, parsed.spec);
 
-    testing::expect_equal<i64>(0, packed.nodes.len());
-    testing::expect_equal<i64>(0, packed.edges.len());
-    testing::expect_equal<i64>(generic.distinct_states, packed.distinct_states);
-    testing::expect_equal<i64>(generic.total_edges, packed.total_edges);
-    testing::expect(packed.truncated == generic.truncated);
-    testing::expect(packed.eval_error == generic.eval_error);
-    testing::expect(mem::equal_bytes(packed.eval_error_msg.as_bytes(), generic.eval_error_msg.as_bytes()));
+    testing::expect_equal<i64>(0, phase2.nodes.len());
+    testing::expect_equal<i64>(0, phase2.edges.len());
+    testing::expect_equal<i64>(0, phase1.nodes.len());
+    testing::expect_equal<i64>(0, phase1.edges.len());
 
-    testing::expect_equal<i64>(generic.inv_results.len(), packed.inv_results.len());
-    var ii: i64 = 0;
-    while ii < packed.inv_results.len() {
-        if packed.inv_results.at(ii) |pa| {
-            if generic.inv_results.at(ii) |ga| {
-                testing::expect(mem::equal_bytes(pa.name.as_bytes(), ga.name.as_bytes()));
-                testing::expect(pa.passed == ga.passed);
-                testing::expect(mem::equal_bytes(pa.violated_action.as_bytes(), ga.violated_action.as_bytes()));
-                expect_trace_equal(var r, parsed.spec, packed.heap, pa.trace, generic.heap, ga.trace);
-                if !pa.passed and pa.violated_post.len() > 0 {
-                    let fp = format_state_for_diff(var r, parsed.spec, packed.heap, pa.violated_post);
-                    let fg = format_state_for_diff(var r, parsed.spec, generic.heap, ga.violated_post);
-                    testing::expect(mem::equal_bytes(fp.as_bytes(), fg.as_bytes()));
-                }
-            }
-        }
-        ii = ii + 1;
-    }
-
-    testing::expect_equal<i64>(generic.reach_results.len(), packed.reach_results.len());
-    var ri: i64 = 0;
-    while ri < packed.reach_results.len() {
-        if packed.reach_results.at(ri) |pr| {
-            if generic.reach_results.at(ri) |gr| {
-                testing::expect(mem::equal_bytes(pr.name.as_bytes(), gr.name.as_bytes()));
-                testing::expect(pr.reached == gr.reached);
-                testing::expect_equal<i64>(gr.depth, pr.depth);
-                expect_trace_equal(var r, parsed.spec, packed.heap, pr.trace, generic.heap, gr.trace);
-            }
-        }
-        ri = ri + 1;
-    }
-
-    testing::expect_equal<i64>(generic.liveness_results.len(), packed.liveness_results.len());
-    var li: i64 = 0;
-    while li < packed.liveness_results.len() {
-        if packed.liveness_results.at(li) |pl| {
-            if generic.liveness_results.at(li) |gl| {
-                testing::expect(mem::equal_bytes(pl.name.as_bytes(), gl.name.as_bytes()));
-                testing::expect(pl.passed == gl.passed);
-                testing::expect(pl.incomplete == gl.incomplete);
-                testing::expect(pl.is_deadlock == gl.is_deadlock);
-                testing::expect_equal<i64>(gl.loop_start, pl.loop_start);
-                testing::expect(mem::equal_bytes(pl.reason.as_bytes(), gl.reason.as_bytes()));
-                expect_trace_equal(var r, parsed.spec, packed.heap, pl.trace, generic.heap, gl.trace);
-            }
-        }
-        li = li + 1;
-    }
-
-    testing::expect_equal<i64>(generic.mutant_results.len(), packed.mutant_results.len());
-    var mi: i64 = 0;
-    while mi < packed.mutant_results.len() {
-        if packed.mutant_results.at(mi) |pm| {
-            if generic.mutant_results.at(mi) |gm| {
-                testing::expect(mem::equal_bytes(pm.name.as_bytes(), gm.name.as_bytes()));
-                testing::expect(pm.passed == gm.passed);
-                testing::expect(mem::equal_bytes(pm.killed_by.as_bytes(), gm.killed_by.as_bytes()));
-                testing::expect_equal<i64>(gm.states_explored, pm.states_explored);
-                testing::expect_equal<i64>(gm.depth, pm.depth);
-                testing::expect_equal<i64>(gm.loop_start, pm.loop_start);
-                expect_trace_equal(var r, parsed.spec, packed.heap, pm.trace, generic.heap, gm.trace);
-            }
-        }
-        mi = mi + 1;
-    }
+    expect_reports_equal(var r, parsed.spec, phase1, generic);
+    expect_reports_equal(var r, parsed.spec, phase2, generic);
 
     return move diag;
 }
@@ -3433,5 +3447,612 @@ test "phase1: lazy graph preview populates html and mermaid while default keeps 
         let mmd = report::format_mermaid(var r, parsed.spec, graph_rep);
         testing::expect(mem::contains(mmd.as_bytes(), "flowchart LR"));
         testing::expect(mem::contains(mmd.as_bytes(), "-->"));
+    }
+}
+
+test "phase2: 3-way differential models run on BC VM without fallback" {
+    region r(mem::page_backing()) {
+        let m1_like =
+            \\spec JugModel
+            \\var small: int
+            \\var big: int
+            \\init { small == 0 big == 0 }
+            \\action fill_small { small' = 3 }
+            \\action fill_big { big' = 5 }
+            \\action empty_small { small' = 0 }
+            \\action empty_big { big' = 0 }
+            \\action pour_sb {
+            \\    if small + big <= 5 { small' = 0 big' = small + big }
+            \\    else { small' = small - (5 - big) big' = 5 }
+            \\}
+            \\action pour_bs {
+            \\    if small + big <= 3 { small' = small + big big' = 0 }
+            \\    else { small' = 3 big' = big - (3 - small) }
+            \\}
+            \\invariant type_ok { small >= 0 and small <= 3 and big >= 0 and big <= 5 }
+            \\liveness no_dl { no_deadlock }
+        ;
+        let d1 = expect_explore_equivalent(var r, m1_like);
+        testing::expect(d1.used_bc and !d1.bc_fell_back and d1.used_packed and !d1.fell_back);
+        testing::expect_equal<i64>(16, d1.report.distinct_states);
+        testing::expect_equal<i64>(96, d1.report.total_edges);
+
+        let m2_like =
+            \\spec CommitModel
+            \\enum RmState { Working, Prepared, Committed, Aborted }
+            \\enum TmState { Init, Committed, Aborted }
+            \\var rmState: map<int, RmState>
+            \\var tmState: TmState
+            \\var tmPrepared: set<int>
+            \\var msgs: set<int>
+            \\init {
+            \\    rmState == map_of(0 => RmState::Working, 1 => RmState::Working, 2 => RmState::Working)
+            \\    tmState == TmState::Init
+            \\    tmPrepared == set_empty()
+            \\    msgs == set_empty()
+            \\}
+            \\action tm_rcv_prepared(p: int) {
+            \\    require tmState == TmState::Init
+            \\    require set_has(msgs, p)
+            \\    require !set_has(tmPrepared, p)
+            \\    tmPrepared' = set_add(tmPrepared, p)
+            \\}
+            \\action tm_commit {
+            \\    require tmState == TmState::Init
+            \\    require set_size(tmPrepared) == 3
+            \\    tmState' = TmState::Committed
+            \\    msgs' = set_add(msgs, 3)
+            \\}
+            \\action tm_abort {
+            \\    require tmState == TmState::Init
+            \\    tmState' = TmState::Aborted
+            \\    msgs' = set_add(msgs, 4)
+            \\}
+            \\action rm_prepare(p: int) {
+            \\    require map_get(rmState, p) == RmState::Working
+            \\    rmState' = map_set(rmState, p, RmState::Prepared)
+            \\    msgs' = set_add(msgs, p)
+            \\}
+            \\action rm_abort_self(p: int) {
+            \\    require map_get(rmState, p) == RmState::Working
+            \\    rmState' = map_set(rmState, p, RmState::Aborted)
+            \\}
+            \\action rm_rcv_commit(p: int) {
+            \\    require set_has(msgs, 3)
+            \\    require map_get(rmState, p) != RmState::Committed
+            \\    rmState' = map_set(rmState, p, RmState::Committed)
+            \\}
+            \\action rm_rcv_abort(p: int) {
+            \\    require set_has(msgs, 4)
+            \\    require map_get(rmState, p) != RmState::Aborted
+            \\    rmState' = map_set(rmState, p, RmState::Aborted)
+            \\}
+            \\invariant consistent_rms {
+            \\    forall a in 0..2: forall b in 0..2:
+            \\        !(map_get(rmState, a) == RmState::Committed and map_get(rmState, b) == RmState::Aborted)
+            \\}
+            \\invariant consistent_tm_commit {
+            \\    forall p in 0..2: tmState == TmState::Committed => map_get(rmState, p) != RmState::Aborted
+            \\}
+            \\invariant consistent_tm_abort {
+            \\    forall p in 0..2: tmState == TmState::Aborted => map_get(rmState, p) != RmState::Committed
+            \\}
+            \\explore { p in 0..2 }
+        ;
+        let d2 = expect_explore_equivalent(var r, m2_like);
+        testing::expect(d2.used_bc and !d2.bc_fell_back and d2.used_packed and !d2.fell_back);
+
+        let m3_like =
+            \\spec QueueLockModel
+            \\enum Pc { Idle, Choosing, Wait, Crit }
+            \\var pc: [3]Pc
+            \\var choosing: [3]bool
+            \\var num: [3]int
+            \\var chk: [3]int
+            \\def max2(a: int, b: int) -> int { if a >= b then a else b }
+            \\def b2i(b: bool) -> int { if b then 1 else 0 }
+            \\init {
+            \\    forall i in 0..2: pc[i] == Pc::Idle
+            \\    forall i in 0..2: choosing[i] == false
+            \\    forall i in 0..2: num[i] == 0
+            \\    forall i in 0..2: chk[i] == 0
+            \\}
+            \\action start(p: int) {
+            \\    require pc[p] == Pc::Idle
+            \\    let mx = max2(max2(num[0], num[1]), num[2])
+            \\    let cc = b2i(choosing[0]) + b2i(choosing[1]) + b2i(choosing[2])
+            \\    require mx + cc < 4
+            \\    choosing'[p] = true
+            \\    pc'[p] = Pc::Choosing
+            \\}
+            \\action pick_num(p: int) {
+            \\    require pc[p] == Pc::Choosing
+            \\    let mx = max2(max2(num[0], num[1]), num[2])
+            \\    num'[p] = mx + 1
+            \\    choosing'[p] = false
+            \\    chk'[p] = 0
+            \\    pc'[p] = Pc::Wait
+            \\}
+            \\action wait_step(p: int) {
+            \\    require pc[p] == Pc::Wait
+            \\    require chk[p] < 3
+            \\    let j = chk[p]
+            \\    require j == p or (!choosing[j] and (num[j] == 0 or num[p] < num[j] or (num[p] == num[j] and p < j)))
+            \\    chk'[p] = chk[p] + 1
+            \\}
+            \\action enter_crit(p: int) {
+            \\    require pc[p] == Pc::Wait
+            \\    require chk[p] == 3
+            \\    pc'[p] = Pc::Crit
+            \\}
+            \\action exit_crit(p: int) {
+            \\    require pc[p] == Pc::Crit
+            \\    num'[p] = 0
+            \\    chk'[p] = 0
+            \\    pc'[p] = Pc::Idle
+            \\}
+            \\invariant mutual_exclusion {
+            \\    forall p in 0..2: forall q in 0..2:
+            \\        p != q => !(pc[p] == Pc::Crit and pc[q] == Pc::Crit)
+            \\}
+            \\invariant type_ok {
+            \\    forall p in 0..2: num[p] >= 0 and num[p] <= 4 and chk[p] >= 0 and chk[p] <= 3
+            \\}
+            \\liveness no_dl { no_deadlock }
+            \\explore { p in 0..2 }
+        ;
+        let d3 = expect_explore_equivalent(var r, m3_like);
+        testing::expect(d3.used_bc and !d3.bc_fell_back and d3.used_packed and !d3.fell_back);
+
+        let m4_like =
+            \\spec CoherenceModel
+            \\enum CacheState { I, S, E, M }
+            \\enum ReqKind { None, Rd, RdX }
+            \\var state: [3]CacheState
+            \\var req: [3]ReqKind
+            \\var val: [3]int
+            \\var mem: int
+            \\var latest: int
+            \\init {
+            \\    forall i in 0..2: state[i] == CacheState::I
+            \\    forall i in 0..2: req[i] == ReqKind::None
+            \\    forall i in 0..2: val[i] == 0
+            \\    mem == 0
+            \\    latest == 0
+            \\}
+            \\action issue_rd(i: int) {
+            \\    require req[i] == ReqKind::None
+            \\    require state[i] == CacheState::I
+            \\    req'[i] = ReqKind::Rd
+            \\}
+            \\action issue_rdx(i: int) {
+            \\    require req[i] == ReqKind::None
+            \\    require state[i] == CacheState::I or state[i] == CacheState::S
+            \\    req'[i] = ReqKind::RdX
+            \\}
+            \\action write_hit(i: int, d: int) {
+            \\    require req[i] == ReqKind::None
+            \\    require state[i] == CacheState::E or state[i] == CacheState::M
+            \\    state'[i] = CacheState::M
+            \\    val'[i] = d
+            \\    latest' = d
+            \\}
+            \\action bus_rd(i: int) {
+            \\    require req[i] == ReqKind::Rd
+            \\    let has_m = state[0] == CacheState::M or state[1] == CacheState::M or state[2] == CacheState::M
+            \\    if has_m {
+            \\        let mv = if state[0] == CacheState::M then val[0] else if state[1] == CacheState::M then val[1] else val[2]
+            \\        mem' = mv
+            \\        if state[0] == CacheState::M { state'[0] = CacheState::S }
+            \\        if state[1] == CacheState::M { state'[1] = CacheState::S }
+            \\        if state[2] == CacheState::M { state'[2] = CacheState::S }
+            \\        state'[i] = CacheState::S
+            \\        val'[i] = mv
+            \\        req'[i] = ReqKind::None
+            \\    } else {
+            \\        let has_other = exists j in 0..2: j != i and state[j] != CacheState::I
+            \\        if has_other {
+            \\            if state[0] == CacheState::E { state'[0] = CacheState::S }
+            \\            if state[1] == CacheState::E { state'[1] = CacheState::S }
+            \\            if state[2] == CacheState::E { state'[2] = CacheState::S }
+            \\            state'[i] = CacheState::S
+            \\            val'[i] = mem
+            \\            req'[i] = ReqKind::None
+            \\        } else {
+            \\            state'[i] = CacheState::E
+            \\            val'[i] = mem
+            \\            req'[i] = ReqKind::None
+            \\        }
+            \\    }
+            \\}
+            \\action bus_rdx(i: int, d: int) {
+            \\    require req[i] == ReqKind::RdX
+            \\    state'[0] = CacheState::I
+            \\    state'[1] = CacheState::I
+            \\    state'[2] = CacheState::I
+            \\    val'[0] = 0
+            \\    val'[1] = 0
+            \\    val'[2] = 0
+            \\    state'[i] = CacheState::M
+            \\    val'[i] = d
+            \\    req'[i] = ReqKind::None
+            \\    latest' = d
+            \\}
+            \\invariant single_writer {
+            \\    forall i in 0..2: forall j in 0..2:
+            \\        (i != j and (state[i] == CacheState::M or state[i] == CacheState::E)) => state[j] == CacheState::I
+            \\}
+            \\invariant data_coherence {
+            \\    (forall i in 0..2: state[i] != CacheState::I => val[i] == latest)
+            \\    and (!(state[0] == CacheState::M or state[1] == CacheState::M or state[2] == CacheState::M) => mem == latest)
+            \\}
+            \\liveness no_dl { no_deadlock }
+            \\explore { i in 0..2 d in 0..1 }
+        ;
+        let d4 = expect_explore_equivalent(var r, m4_like);
+        testing::expect(d4.used_bc and !d4.bc_fell_back and d4.used_packed and !d4.fell_back);
+
+        let m5_like =
+            \\spec RingCounters
+            \\var c: [3]int
+            \\init { forall i in 0..2: c[i] == 0 }
+            \\action inc(i: int) { c'[i] = (c[i] + 1) % 5 }
+            \\action dec(i: int) { c'[i] = (c[i] + 4) % 5 }
+            \\action transfer(i: int) {
+            \\    let nxt = (i + 1) % 3
+            \\    require c[i] > 0 and c[nxt] < 4
+            \\    c'[i] = c[i] - 1
+            \\    c'[nxt] = c[nxt] + 1
+            \\}
+            \\invariant bounds_ok { forall i in 0..2: c[i] >= 0 and c[i] < 5 }
+            \\invariant sum_ok { let s = c[0] + c[1] + c[2] in s >= 0 and s <= 12 }
+            \\liveness no_dl { no_deadlock }
+            \\explore { i in 0..2 }
+        ;
+        let d5 = expect_explore_equivalent(var r, m5_like);
+        testing::expect(d5.used_bc and !d5.bc_fell_back and d5.used_packed and !d5.fell_back);
+        testing::expect_equal<i64>(125, d5.report.distinct_states);
+    }
+}
+
+test "phase2: incremental invariant masks, conjunct splitting, multi-fail, and init fail" {
+    region r(mem::page_backing()) {
+        let mask_spec =
+            \\spec MaskCheck
+            \\var a: int
+            \\var b: int
+            \\var z: int
+            \\init { a == 0 b == 0 z == 0 }
+            \\action stutter { require a < 3 }
+            \\action touch_z {
+            \\    require z < 2
+            \\    z' = z + 1
+            \\}
+            \\action bump_both {
+            \\    require a < 3
+            \\    a' = a + 1
+            \\    b' = b + 1
+            \\}
+            \\invariant inv_split { a <= 2 and b <= 2 }
+            \\invariant inv_b_only { b <= 1 }
+            \\invariant inv_a_only { a <= 1 }
+        ;
+        var parsed = parser::parse(var r, mask_spec);
+        testing::expect(parsed.ok and check::check_spec(var r, var parsed.spec).ok);
+        let prog = eval::compile_spec_bc(var r, parsed.spec);
+        testing::expect(prog.supported);
+        testing::expect(prog.conjuncts.len() == 4);
+        if prog.actions.at(0) |a0| {
+            testing::expect_equal<u64>(0, a0.write_mask);
+            testing::expect_equal<i64>(0, a0.check_conj_len);
+        }
+        if prog.actions.at(1) |a1| {
+            testing::expect(a1.write_mask != 0);
+            testing::expect_equal<i64>(0, a1.check_conj_len);
+        }
+        if prog.actions.at(2) |a2| {
+            testing::expect(a2.write_mask != 0);
+            testing::expect_equal<i64>(4, a2.check_conj_len);
+        }
+        let dm = expect_explore_equivalent(var r, mask_spec);
+        testing::expect(dm.used_bc and !dm.bc_fell_back);
+        if dm.report.inv_results.at(0) |ir0| { testing::expect(!ir0.passed); }
+        if dm.report.inv_results.at(1) |ir1| { testing::expect(!ir1.passed); }
+        if dm.report.inv_results.at(2) |ir2| { testing::expect(!ir2.passed); }
+
+        let init_fail_spec =
+            \\spec InitFail
+            \\var x: int
+            \\var y: int
+            \\init { x >= 0 and x <= 2 and y == 0 }
+            \\action inc_y {
+            \\    require y < 1
+            \\    y' = y + 1
+            \\}
+            \\invariant const_false { false }
+            \\invariant x_small { x <= 1 }
+            \\invariant y_ok { y <= 1 }
+            \\explore { x in 0..2 }
+        ;
+        let di = expect_explore_equivalent(var r, init_fail_spec);
+        testing::expect(di.used_bc and !di.bc_fell_back);
+        if di.report.inv_results.at(0) |ir0| { testing::expect(!ir0.passed and ir0.trace.len() == 1); }
+        if di.report.inv_results.at(1) |ir1| { testing::expect(!ir1.passed and ir1.trace.len() == 1); }
+        if di.report.inv_results.at(2) |ir2| { testing::expect(ir2.passed); }
+
+        let short_circuit_conj =
+            \\spec ShortCircuitConj
+            \\var x: int
+            \\init { x == 2 }
+            \\action dec {
+            \\    require x > 0
+            \\    x' = x - 1
+            \\}
+            \\invariant guarded_div { x != 0 and (10 / x > 0) }
+        ;
+        let dsc = expect_explore_equivalent(var r, short_circuit_conj);
+        testing::expect(dsc.used_bc and !dsc.bc_fell_back);
+        testing::expect(!dsc.report.eval_error);
+        if dsc.report.inv_results.at(0) |ir0| {
+            testing::expect(!ir0.passed);
+            testing::expect_equal<i64>(3, ir0.trace.len());
+        }
+
+        let primed_and_mutant =
+            \\spec PrimedAndMutant
+            \\var x: int
+            \\var y: int
+            \\init { x == 0 y == 0 }
+            \\action step_x {
+            \\    require x < 3
+            \\    x' = x + 1
+            \\}
+            \\action step_y {
+            \\    require y < 2
+            \\    y' = y + 1
+            \\}
+            \\invariant x_ok { x <= 3 }
+            \\invariant y_ok { y <= 2 }
+            \\invariant mono { x' >= x and y' >= y }
+            \\mutant bad_x {
+            \\    override action step_x {
+            \\        require x < 3
+            \\        x' = x + 2
+            \\    }
+            \\    expect_fail x_ok
+            \\}
+            \\mutant bad_mono {
+            \\    override action step_x {
+            \\        require x < 3
+            \\        x' = x - 1
+            \\    }
+            \\    expect_fail mono
+            \\}
+        ;
+        let dpm = expect_explore_equivalent(var r, primed_and_mutant);
+        testing::expect(dpm.used_bc and !dpm.bc_fell_back);
+    }
+}
+
+test "phase2: runtime bailouts, errors, recursive def fallback, sets, maps, and exports" {
+    region r(mem::page_backing()) {
+        let ov_int =
+            \\spec BcOvInt
+            \\var x: int
+            \\init { x == 0 }
+            \\action step {
+            \\    require x < 50
+            \\    x' = if x < 2 then x + 1 else 50
+            \\}
+            \\invariant tight { x >= 0 and x <= 3 }
+        ;
+        let d_ov = expect_explore_equivalent(var r, ov_int);
+        testing::expect(d_ov.bc_fell_back and d_ov.fell_back);
+
+        let ov_set =
+            \\spec BcOvSet
+            \\var s: set<int>
+            \\var k: int
+            \\init { s == set_empty() k == 0 }
+            \\action add_big {
+            \\    require k < 3
+            \\    k' = k + 1
+            \\    s' = set_add(s, k * 40)
+            \\}
+            \\invariant ok { set_size(s) <= 2 }
+        ;
+        let d_set = expect_explore_equivalent(var r, ov_set);
+        testing::expect(d_set.bc_fell_back and d_set.fell_back);
+
+        let ov_map =
+            \\spec BcOvMap
+            \\var m: map<int, int>
+            \\var t: int
+            \\init { m == map_empty(0) t == 0 }
+            \\action init_k(k: int) {
+            \\    require t == 0
+            \\    t' = 1
+            \\    m' = map_set(m, k, 1)
+            \\}
+            \\action bad_k {
+            \\    require t == 1
+            \\    t' = 2
+            \\    m' = map_set(m, t * 40, 1)
+            \\}
+            \\explore { k in 0..1 }
+            \\invariant ok { map_get(m, 40) == 0 }
+        ;
+        let d_map = expect_explore_equivalent(var r, ov_map);
+        testing::expect(d_map.bc_fell_back and d_map.fell_back);
+
+        let div_zero_act =
+            \\spec DivZeroAct
+            \\var x: int
+            \\init { x == 1 }
+            \\action step { x' = 10 / (x - 1) }
+            \\invariant ok { x >= 0 }
+        ;
+        let d_dz = expect_explore_equivalent(var r, div_zero_act);
+        testing::expect(d_dz.report.eval_error);
+
+        let mod_zero_inv =
+            \\spec ModZeroInv
+            \\var x: int
+            \\init { x == 1 }
+            \\action step { require x > 0; x' = x - 1 }
+            \\invariant ok { 10 % x >= 0 }
+        ;
+        let d_mz = expect_explore_equivalent(var r, mod_zero_inv);
+        testing::expect(d_mz.report.eval_error);
+
+        let i64_ov =
+            \\spec I64Ov
+            \\var x: int
+            \\init { x == 9223372036854775807 }
+            \\action step { x' = x + 1 }
+            \\invariant ok { x > 0 }
+        ;
+        let d_i64 = expect_explore_equivalent(var r, i64_ov);
+        testing::expect(d_i64.report.eval_error);
+
+        let neg_mod =
+            \\spec NegMod
+            \\var x: int
+            \\init { x == 0 }
+            \\action step {
+            \\    require x < 4
+            \\    x' = (x - 1) % 5
+            \\}
+            \\invariant ok { x >= 0 and x < 5 }
+        ;
+        let d_nm = expect_explore_equivalent(var r, neg_mod);
+        testing::expect(d_nm.used_bc and !d_nm.bc_fell_back);
+        testing::expect(!d_nm.report.eval_error);
+
+        let oob_arr =
+            \\spec OobArr
+            \\var a: [2]int
+            \\var i: int
+            \\init { a[0] == 0 a[1] == 0 i == 0 }
+            \\action step {
+            \\    i' = i + 1
+            \\    a'[i + 1] = 1
+            \\}
+            \\invariant ok { a[0] >= 0 }
+        ;
+        let d_oob = expect_explore_equivalent(var r, oob_arr);
+        testing::expect(d_oob.report.eval_error);
+
+        let deep_def =
+            \\spec DeepDefFallback
+            \\var n: int
+            \\def d1(k: int) -> int { k + 1 }
+            \\def d2(k: int) -> int { d1(k) + 1 }
+            \\def d3(k: int) -> int { d2(k) + 1 }
+            \\def d4(k: int) -> int { d3(k) + 1 }
+            \\def d5(k: int) -> int { d4(k) + 1 }
+            \\def d6(k: int) -> int { d5(k) + 1 }
+            \\def d7(k: int) -> int { d6(k) + 1 }
+            \\def d8(k: int) -> int { d7(k) + 1 }
+            \\def d9(k: int) -> int { d8(k) + 1 }
+            \\init { n == 0 }
+            \\action step {
+            \\    require n < 3
+            \\    n' = n + 1
+            \\}
+            \\invariant ok { n >= 0 and n <= 3 and d9(n) == n + 9 }
+        ;
+        let d_deep = expect_explore_equivalent(var r, deep_def);
+        testing::expect(!d_deep.used_bc and d_deep.used_packed and !d_deep.fell_back);
+
+        let rec_adt =
+            \\spec RecAdtFallback
+            \\data Nat { Zero, Succ(p: Nat) }
+            \\rec def to_i(x: Nat) -> int {
+            \\    match x {
+            \\        Nat::Zero => 0,
+            \\        Nat::Succ(p) => 1 + to_i(p)
+            \\    }
+            \\}
+            \\var n: int
+            \\init { n == 0 }
+            \\action step {
+            \\    require n < 2
+            \\    n' = n + 1
+            \\}
+            \\invariant ok { n + to_i(Nat::Succ(Nat::Zero)) >= 1 }
+        ;
+        let d_adt = expect_explore_equivalent(var r, rec_adt);
+        testing::expect(!d_adt.used_bc and !d_adt.used_packed and !d_adt.fell_back);
+
+        let set_coll_spec =
+            \\spec SetCollOps
+            \\var s: set<int>
+            \\var m: map<int, int>
+            \\init {
+            \\    s == set_range(0, 1)
+            \\    m == map_empty<int, int>()
+            \\}
+            \\action step(k: int) {
+            \\    if set_has(s, k) {
+            \\        s' = set_remove(s, k)
+            \\        m' = map_set(m, k, 1)
+            \\    } else {
+            \\        s' = set_add(s, k)
+            \\    }
+            \\}
+            \\explore { k in 0..2 }
+            \\invariant ok {
+            \\    set_subset(s, set_range(0, 2))
+            \\    and (forall x in s: x >= 0 and x <= 2)
+            \\    and (!(set_size(s) > 0) or (exists x in s: x >= 0))
+            \\    and set_size(set_union(s, map_keys(m))) <= 3
+            \\    and set_size(set_inter(s, set_of(0, 1, 2))) == set_size(s)
+            \\    and set_size(set_diff(s, set_range(0, 2))) == 0
+            \\}
+            \\reach all_keys { set_size(map_keys(m)) == 3 }
+        ;
+        let d_sc = expect_explore_equivalent(var r, set_coll_spec);
+        testing::expect(d_sc.used_bc and !d_sc.bc_fell_back);
+
+        let full_pipeline =
+            \\spec FullPipeline
+            \\var x: int
+            \\init { x == 0 }
+            \\fair action inc {
+            \\    require x < 2
+            \\    x' = x + 1
+            \\}
+            \\fair action reset {
+            \\    require x == 2
+            \\    x' = 0
+            \\}
+            \\invariant bounds { x >= 0 and x <= 2 }
+            \\prove inductive { bounds }
+            \\theorem trivial_ok() ensures 0 == 0 { rfl }
+            \\reach top { x == 2 }
+            \\liveness live { eventually x == 2 }
+            \\liveness no_dl { no_deadlock }
+            \\mutant broken {
+            \\    override action inc {
+            \\        require x < 2
+            \\        x' = 5
+            \\    }
+            \\    expect_fail bounds
+            \\}
+        ;
+        let dfp = expect_explore_equivalent(var r, full_pipeline);
+        testing::expect(dfp.used_bc and !dfp.bc_fell_back);
+        var parsed_fp = parser::parse(var r, full_pipeline);
+        testing::expect(parsed_fp.ok and check::check_spec(var r, var parsed_fp.spec).ok);
+        let graph_fp = eval::explore_with_options(var r, parsed_fp.spec, eval::graph_explore_options());
+        let prv_fp = prover::prove_inductive(var r, parsed_fp.spec);
+        let thm_fp = theorem::prove_theorems(var r, parsed_fp.spec);
+        let html_fp = report::format_html(var r, parsed_fp.spec, graph_fp, prv_fp, thm_fp, 1, 0, 0);
+        testing::expect(mem::contains(html_fp.as_bytes(), "FullPipeline"));
+        let mmd_fp = report::format_mermaid(var r, parsed_fp.spec, graph_fp);
+        testing::expect(mem::contains(mmd_fp.as_bytes(), "flowchart LR"));
+        let cert_fp = kernel::export_certs_json(var r, parsed_fp.spec, thm_fp.certs);
+        testing::expect(mem::contains(cert_fp.as_bytes(), "trivial_ok"));
     }
 }

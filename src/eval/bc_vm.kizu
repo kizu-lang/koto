@@ -1,0 +1,2589 @@
+import koto::ast;
+import std::array;
+import std::map;
+import std::math;
+import std::mem;
+import std::string;
+
+fn bc_checked_mul(a: i64, b: i64, var ok: bool) -> i64 {
+    if a == 0 or b == 0 {
+        return 0;
+    }
+    let hi: i64 = 9223372036854775807;
+    let lo = -hi - 1;
+    if a > 0 {
+        if b > hi / a or b < lo / a {
+            ok = false;
+            return 0;
+        }
+    } else if b > 0 {
+        if a < lo / b {
+            ok = false;
+            return 0;
+        }
+    } else if b < hi / a {
+        ok = false;
+        return 0;
+    }
+    return a * b;
+}
+
+fn bc_checked_mod(a: i64, b: i64, var ok: bool) -> i64 {
+    if b == 0 {
+        ok = false;
+        return 0;
+    }
+    let hi: i64 = 9223372036854775807;
+    let lo = -hi - 1;
+    if b == lo {
+        if a >= 0 {
+            return a;
+        }
+        return a - lo;
+    }
+    let m = if b < 0 { -b } else { b };
+    let rem = a % m;
+    return if rem < 0 { rem + m } else { rem };
+}
+
+fn bc_unpack_1w(
+    pack_meta: []u64,
+    pack_mask: []u64,
+    pack_min: []i64,
+    nslots: i64,
+    word: u64,
+    var out_vals: []i64,
+) -> void {
+    var i: i64 = 0;
+    while i < nslots {
+        let pm = pack_meta[i];
+        let boff = (pm >> 8) & 63;
+        let ssh = (pm >> 16) & 63;
+        let raw = (word >> boff) & pack_mask[i];
+        out_vals[i] = cast<i64>(cast<u64>(pack_min[i]) + (raw << ssh));
+        i = i + 1;
+    }
+}
+
+fn bc_unpack_mw(
+    pack_meta: []u64,
+    pack_mask: []u64,
+    pack_min: []i64,
+    nslots: i64,
+    words: []u64,
+    off: i64,
+    var out_vals: []i64,
+) -> void {
+    var i: i64 = 0;
+    while i < nslots {
+        let pm = pack_meta[i];
+        let boff = (pm >> 8) & 63;
+        let ssh = (pm >> 16) & 63;
+        let wi = cast<i64>((pm >> 24) & 65535);
+        let raw = (words[off + wi] >> boff) & pack_mask[i];
+        out_vals[i] = cast<i64>(cast<u64>(pack_min[i]) + (raw << ssh));
+        i = i + 1;
+    }
+}
+
+fn bc_eval_bool(
+    code_op: []u64,
+    code_imm: []i64,
+    schemas: []MapSchema,
+    set_base: i64,
+    pre: []i64,
+    post: []i64,
+    var regs: []i64,
+    start_pc: i64,
+    var bail_kind: i64,
+) -> bool {
+    let hi_max: i64 = 9223372036854775807;
+    let lo_min = -hi_max - 1;
+    var pc = start_pc;
+    while true {
+        let cur_pc = pc;
+        let w = code_op[cur_pc];
+        pc = cur_pc + 1;
+        match w & 255 {
+            1 => return true,
+            2 => {
+                bail_kind = if (w >> 44) != 0 { 2 } else { 1 };
+                return false;
+            },
+            3 => return regs[cast<i64>((w >> 20) & 4095)] != 0,
+            4 => return code_imm[cur_pc] != 0,
+            5 => { regs[cast<i64>((w >> 8) & 4095)] = code_imm[cur_pc]; },
+            6 => { regs[cast<i64>((w >> 8) & 4095)] = regs[cast<i64>((w >> 20) & 4095)]; },
+            8 => { regs[cast<i64>((w >> 8) & 4095)] = pre[cast<i64>(w >> 44)]; },
+            9 => {
+                let idx = regs[cast<i64>((w >> 20) & 4095)];
+                if idx < 0 or idx >= cast<i64>((w >> 32) & 4095) { bail_kind = 1; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = pre[cast<i64>(w >> 44) + idx];
+            },
+            10 => { regs[cast<i64>((w >> 8) & 4095)] = post[cast<i64>(w >> 44)]; },
+            11 => {
+                let idx = regs[cast<i64>((w >> 20) & 4095)];
+                if idx < 0 or idx >= cast<i64>((w >> 32) & 4095) { bail_kind = 1; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = post[cast<i64>(w >> 44) + idx];
+            },
+            12 => {
+                let base = cast<i64>(w >> 44);
+                let cnt = cast<i64>((w >> 32) & 4095);
+                var acc: i64 = 0;
+                var k: i64 = 0;
+                while k < cnt {
+                    let v = pre[base + k];
+                    if (v > 0 and acc > hi_max - v) or (v < 0 and acc < lo_min - v) { bail_kind = 1; return false; }
+                    acc = acc + v;
+                    k = k + 1;
+                }
+                regs[cast<i64>((w >> 8) & 4095)] = acc;
+            },
+            13 => {
+                let base = cast<i64>(w >> 44);
+                let cnt = cast<i64>((w >> 32) & 4095);
+                var acc: i64 = 0;
+                var k: i64 = 0;
+                while k < cnt {
+                    let v = post[base + k];
+                    if (v > 0 and acc > hi_max - v) or (v < 0 and acc < lo_min - v) { bail_kind = 1; return false; }
+                    acc = acc + v;
+                    k = k + 1;
+                }
+                regs[cast<i64>((w >> 8) & 4095)] = acc;
+            },
+            19 => {
+                let v = regs[cast<i64>((w >> 20) & 4095)];
+                if v == lo_min { bail_kind = 1; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = -v;
+            },
+            20 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if (vb > 0 and va > hi_max - vb) or (vb < 0 and va < lo_min - vb) { bail_kind = 1; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = va + vb;
+            },
+            21 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if (vb > 0 and va > hi_max - vb) or (vb < 0 and va < lo_min - vb) { bail_kind = 1; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = va + vb;
+            },
+            22 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if (vb < 0 and va > hi_max + vb) or (vb > 0 and va < lo_min + vb) { bail_kind = 1; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = va - vb;
+            },
+            23 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if (vb < 0 and va > hi_max + vb) or (vb > 0 and va < lo_min + vb) { bail_kind = 1; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = va - vb;
+            },
+            24 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if va >= -3037000499 and va <= 3037000499 and vb >= -3037000499 and vb <= 3037000499 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va * vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mul(va, vb, var ok);
+                    if !ok { bail_kind = 1; return false; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            25 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if va >= -3037000499 and va <= 3037000499 and vb >= -3037000499 and vb <= 3037000499 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va * vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mul(va, vb, var ok);
+                    if !ok { bail_kind = 1; return false; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            26 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if vb == 0 or (va == lo_min and vb == -1) { bail_kind = 1; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = va / vb;
+            },
+            27 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if vb == 0 or (va == lo_min and vb == -1) { bail_kind = 1; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = va / vb;
+            },
+            28 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if va >= 0 and vb > 0 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va % vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mod(va, vb, var ok);
+                    if !ok { bail_kind = 1; return false; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            29 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if va >= 0 and vb > 0 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va % vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mod(va, vb, var ok);
+                    if !ok { bail_kind = 1; return false; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            30 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] == 0 { 1 } else { 0 }; },
+            31 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(regs[cast<i64>((w >> 32) & 4095)])); },
+            32 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(code_imm[cur_pc])); },
+            33 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) | cast<u64>(regs[cast<i64>((w >> 32) & 4095)])); },
+            34 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) | cast<u64>(code_imm[cur_pc])); },
+            35 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & (cast<u64>(regs[cast<i64>((w >> 32) & 4095)]) ^ 0xffffffffffffffff)); },
+            36 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] == regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            37 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] != regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            38 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] < regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            39 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] <= regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            40 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] > regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            41 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] >= regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            42 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] == code_imm[cur_pc] { 1 } else { 0 }; },
+            43 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] != code_imm[cur_pc] { 1 } else { 0 }; },
+            44 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] < code_imm[cur_pc] { 1 } else { 0 }; },
+            45 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] <= code_imm[cur_pc] { 1 } else { 0 }; },
+            46 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] > code_imm[cur_pc] { 1 } else { 0 }; },
+            47 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] >= code_imm[cur_pc] { 1 } else { 0 }; },
+            48 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_has(set_base, regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            49 => {
+                var ov = false;
+                let res = packed_set_add(set_base, regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)], var ov);
+                if ov { bail_kind = 2; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            50 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_remove(set_base, regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            51 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_size(regs[cast<i64>((w >> 20) & 4095)]); },
+            52 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_subset(regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            53 => {
+                let lo = regs[cast<i64>((w >> 20) & 4095)];
+                let hi = regs[cast<i64>((w >> 32) & 4095)];
+                if ast::range_too_wide(lo, hi, 4095) { bail_kind = 1; return false; }
+                var ov = false;
+                let res = packed_set_range(set_base, lo, hi, var ov);
+                if ov { bail_kind = 2; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            54 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                let bits = cast<u64>(regs[a]);
+                if bits == 0 {
+                    pc = cast<i64>(w >> 44);
+                } else {
+                    let tz = cast<i64>(math::trailing_zeros<u64>(bits));
+                    regs[a] = cast<i64>(bits & (bits - 1));
+                    regs[cast<i64>((w >> 8) & 4095)] = set_base + tz;
+                }
+            },
+            55 => { regs[cast<i64>((w >> 8) & 4095)] = packed_map_get(schemas[cast<i64>(w >> 44)], regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            56 => {
+                var ov = false;
+                let res = packed_map_set(schemas[cast<i64>(w >> 44)], regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)], regs[code_imm[cur_pc]], var ov);
+                if ov { bail_kind = 2; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            57 => { regs[cast<i64>((w >> 8) & 4095)] = packed_map_has(schemas[cast<i64>(w >> 44)], regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            58 => {
+                var ov = false;
+                let res = packed_map_keys(schemas[cast<i64>(w >> 44)], set_base, regs[cast<i64>((w >> 20) & 4095)], var ov);
+                if ov { bail_kind = 2; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            59 => {
+                let sc = schemas[cast<i64>(w >> 44)];
+                if sc.partial or regs[cast<i64>((w >> 20) & 4095)] != sc.default_val { bail_kind = 2; return false; }
+                regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(sc.empty_packed);
+            },
+            60 => { pc = cast<i64>(w >> 44); },
+            61 => { if regs[cast<i64>((w >> 20) & 4095)] == 0 { pc = cast<i64>(w >> 44); } },
+            62 => { if regs[cast<i64>((w >> 20) & 4095)] != 0 { pc = cast<i64>(w >> 44); } },
+            63 => { if regs[cast<i64>((w >> 20) & 4095)] == regs[cast<i64>((w >> 32) & 4095)] { pc = cast<i64>(w >> 44); } },
+            64 => { if regs[cast<i64>((w >> 20) & 4095)] != regs[cast<i64>((w >> 32) & 4095)] { pc = cast<i64>(w >> 44); } },
+            65 => { if regs[cast<i64>((w >> 20) & 4095)] < regs[cast<i64>((w >> 32) & 4095)] { pc = cast<i64>(w >> 44); } },
+            66 => { if regs[cast<i64>((w >> 20) & 4095)] <= regs[cast<i64>((w >> 32) & 4095)] { pc = cast<i64>(w >> 44); } },
+            67 => { if regs[cast<i64>((w >> 20) & 4095)] > regs[cast<i64>((w >> 32) & 4095)] { pc = cast<i64>(w >> 44); } },
+            68 => { if regs[cast<i64>((w >> 20) & 4095)] >= regs[cast<i64>((w >> 32) & 4095)] { pc = cast<i64>(w >> 44); } },
+            69 => { if regs[cast<i64>((w >> 20) & 4095)] == code_imm[cur_pc] { pc = cast<i64>(w >> 44); } },
+            70 => { if regs[cast<i64>((w >> 20) & 4095)] != code_imm[cur_pc] { pc = cast<i64>(w >> 44); } },
+            71 => { if regs[cast<i64>((w >> 20) & 4095)] < code_imm[cur_pc] { pc = cast<i64>(w >> 44); } },
+            72 => { if regs[cast<i64>((w >> 20) & 4095)] <= code_imm[cur_pc] { pc = cast<i64>(w >> 44); } },
+            73 => { if regs[cast<i64>((w >> 20) & 4095)] > code_imm[cur_pc] { pc = cast<i64>(w >> 44); } },
+            74 => { if regs[cast<i64>((w >> 20) & 4095)] >= code_imm[cur_pc] { pc = cast<i64>(w >> 44); } },
+            75 => { if (cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(code_imm[cur_pc])) != 0 { pc = cast<i64>(w >> 44); } },
+            76 => { if (cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(code_imm[cur_pc])) == 0 { pc = cast<i64>(w >> 44); } },
+            77 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                let nv = regs[a] + 1;
+                regs[a] = nv;
+                if nv <= code_imm[cur_pc] { pc = cast<i64>(w >> 44); }
+            },
+            78 => {
+                if ast::range_too_wide(regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)], code_imm[cur_pc]) {
+                    bail_kind = 1;
+                    return false;
+                }
+            },
+            0 => {},
+            _ => {
+                bail_kind = 1;
+                return false;
+            },
+        }
+    }
+    return false;
+}
+
+struct BcStep1wOut {
+    status: i64,
+    ai: i64,
+    pc: i64,
+    post_word: u64,
+    cur_has_step: bool,
+    total_edges: i64,
+    new_hash: u64,
+    new_pos: i64,
+    new_combo: i64,
+}
+
+fn bc_exec_all_actions_1w(
+    code_op: []u64,
+    code_imm: []i64,
+    pre: []i64,
+    var regs: []i64,
+    prog: BcProgram,
+    bslice: []u32,
+    sslice: []u64,
+    tbl_mask: u64,
+    cur_word: u64,
+    var st: BcStep1wOut,
+) -> void {
+    let hi_max: i64 = 9223372036854775807;
+    let lo_min = -hi_max - 1;
+
+    var l_ai = st.ai;
+    var l_pc = st.pc;
+    var l_post = st.post_word;
+    var l_has_step = st.cur_has_step;
+    var l_edges = st.total_edges;
+
+    while true {
+        let cur_pc = l_pc;
+        let w = code_op[cur_pc];
+        l_pc = cur_pc + 1;
+        match w & 255 {
+            1 => {
+                l_ai = l_ai + 1;
+                if l_ai >= prog.actions.len() {
+                    st.status = 0;
+                    st.ai = l_ai;
+                    st.pc = l_pc;
+                    st.post_word = l_post;
+                    st.cur_has_step = l_has_step;
+                    st.total_edges = l_edges;
+                    return;
+                }
+                let acts = prog.actions.as_slice();
+                l_pc = acts[l_ai].code_start;
+            },
+            2 => {
+                st.status = if (w >> 44) != 0 { 3 } else { 2 };
+                return;
+            },
+            5 => { regs[cast<i64>((w >> 8) & 4095)] = code_imm[cur_pc]; },
+            6 => { regs[cast<i64>((w >> 8) & 4095)] = regs[cast<i64>((w >> 20) & 4095)]; },
+            7 => {
+                let ptable = prog.param_table.as_slice();
+                regs[cast<i64>((w >> 8) & 4095)] = ptable[cast<i64>(w >> 44) + regs[cast<i64>((w >> 20) & 4095)]];
+            },
+            8 => { regs[cast<i64>((w >> 8) & 4095)] = pre[cast<i64>(w >> 44)]; },
+            9 => {
+                let idx = regs[cast<i64>((w >> 20) & 4095)];
+                if idx < 0 or idx >= cast<i64>((w >> 32) & 4095) { st.status = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = pre[cast<i64>(w >> 44) + idx];
+            },
+            12 => {
+                let base = cast<i64>(w >> 44);
+                let cnt = cast<i64>((w >> 32) & 4095);
+                var acc: i64 = 0;
+                var k: i64 = 0;
+                while k < cnt {
+                    let v = pre[base + k];
+                    if (v > 0 and acc > hi_max - v) or (v < 0 and acc < lo_min - v) { st.status = 2; return; }
+                    acc = acc + v;
+                    k = k + 1;
+                }
+                regs[cast<i64>((w >> 8) & 4095)] = acc;
+            },
+            14 => { l_post = cur_word; },
+            15 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                let pack_meta = prog.pack_meta.as_slice();
+                let pack_clear = prog.pack_clear.as_slice();
+                let pm = pack_meta[a];
+                let pk = pm & 7;
+                let boff = (pm >> 8) & 63;
+                let val = regs[cast<i64>((w >> 32) & 4095)];
+                var enc: u64 = 0;
+                if pk == 4 {
+                    let u = cast<u64>(val);
+                    if u > ((pm >> 40) & 65535) { st.status = 3; return; }
+                    enc = u << boff;
+                } else if pk == 0 {
+                    let pack_min = prog.pack_min.as_slice();
+                    let pack_limit = prog.pack_limit.as_slice();
+                    let mv = pack_min[a];
+                    if val < mv { st.status = 3; return; }
+                    let d = cast<u64>(val) - cast<u64>(mv);
+                    if d > pack_limit[a] { st.status = 3; return; }
+                    enc = d << boff;
+                } else if pk == 1 {
+                    enc = cast<u64>(val);
+                } else if pk == 2 {
+                    let pack_limit = prog.pack_limit.as_slice();
+                    let pack_mask = prog.pack_mask.as_slice();
+                    let raw = cast<u64>(val);
+                    if (raw & pack_limit[a]) != 0 { st.status = 3; return; }
+                    let ssh = (pm >> 16) & 63;
+                    enc = ((raw >> ssh) & pack_mask[a]) << boff;
+                } else {
+                    let pack_limit = prog.pack_limit.as_slice();
+                    let raw = cast<u64>(val);
+                    if (raw & pack_limit[a]) != 0 { st.status = 3; return; }
+                    enc = raw << boff;
+                }
+                l_post = (l_post & pack_clear[a]) | enc;
+            },
+            16 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                let pack_clear = prog.pack_clear.as_slice();
+                l_post = (l_post & pack_clear[a]) | cast<u64>(code_imm[cur_pc]);
+            },
+            17 => {
+                let idx = regs[cast<i64>((w >> 20) & 4095)];
+                if idx < 0 or idx >= code_imm[cur_pc] { st.status = 2; return; }
+                let s = cast<i64>(w >> 44) + idx;
+                let pack_meta = prog.pack_meta.as_slice();
+                let pack_clear = prog.pack_clear.as_slice();
+                let pm = pack_meta[s];
+                let pk = pm & 7;
+                let boff = (pm >> 8) & 63;
+                let val = regs[cast<i64>((w >> 32) & 4095)];
+                var enc: u64 = 0;
+                if pk == 4 {
+                    let u = cast<u64>(val);
+                    if u > ((pm >> 40) & 65535) { st.status = 3; return; }
+                    enc = u << boff;
+                } else if pk == 0 {
+                    let pack_min = prog.pack_min.as_slice();
+                    let pack_limit = prog.pack_limit.as_slice();
+                    let mv = pack_min[s];
+                    if val < mv { st.status = 3; return; }
+                    let d = cast<u64>(val) - cast<u64>(mv);
+                    if d > pack_limit[s] { st.status = 3; return; }
+                    enc = d << boff;
+                } else if pk == 1 {
+                    enc = cast<u64>(val);
+                } else if pk == 2 {
+                    let pack_limit = prog.pack_limit.as_slice();
+                    let pack_mask = prog.pack_mask.as_slice();
+                    let raw = cast<u64>(val);
+                    if (raw & pack_limit[s]) != 0 { st.status = 3; return; }
+                    let ssh = (pm >> 16) & 63;
+                    enc = ((raw >> ssh) & pack_mask[s]) << boff;
+                } else {
+                    let pack_limit = prog.pack_limit.as_slice();
+                    let raw = cast<u64>(val);
+                    if (raw & pack_limit[s]) != 0 { st.status = 3; return; }
+                    enc = raw << boff;
+                }
+                l_post = (l_post & pack_clear[s]) | enc;
+            },
+            18 => {
+                l_has_step = true;
+                let h = mix64(l_post);
+                var pos = cast<i64>(h & tbl_mask);
+                var found = false;
+                while true {
+                    let sid = bslice[pos];
+                    if sid == empty_u32 {
+                        break;
+                    }
+                    if sslice[cast<i64>(sid)] == l_post {
+                        found = true;
+                        break;
+                    }
+                    pos = cast<i64>((cast<u64>(pos) + 1) & tbl_mask);
+                }
+                if found {
+                    l_edges = l_edges + 1;
+                } else {
+                    st.status = 1;
+                    st.ai = l_ai;
+                    st.pc = l_pc;
+                    st.post_word = l_post;
+                    st.cur_has_step = l_has_step;
+                    st.total_edges = l_edges;
+                    st.new_hash = h;
+                    st.new_pos = pos;
+                    let b = cast<i64>((w >> 32) & 4095);
+                    st.new_combo = if b != 0 { regs[cast<i64>((w >> 20) & 4095)] } else { 0 };
+                    return;
+                }
+            },
+            19 => {
+                let v = regs[cast<i64>((w >> 20) & 4095)];
+                if v == lo_min { st.status = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = -v;
+            },
+            20 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if (vb > 0 and va > hi_max - vb) or (vb < 0 and va < lo_min - vb) { st.status = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = va + vb;
+            },
+            21 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if (vb > 0 and va > hi_max - vb) or (vb < 0 and va < lo_min - vb) { st.status = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = va + vb;
+            },
+            22 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if (vb < 0 and va > hi_max + vb) or (vb > 0 and va < lo_min + vb) { st.status = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = va - vb;
+            },
+            23 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if (vb < 0 and va > hi_max + vb) or (vb > 0 and va < lo_min + vb) { st.status = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = va - vb;
+            },
+            24 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if va >= -3037000499 and va <= 3037000499 and vb >= -3037000499 and vb <= 3037000499 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va * vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mul(va, vb, var ok);
+                    if !ok { st.status = 2; return; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            25 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if va >= -3037000499 and va <= 3037000499 and vb >= -3037000499 and vb <= 3037000499 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va * vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mul(va, vb, var ok);
+                    if !ok { st.status = 2; return; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            26 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if vb == 0 or (va == lo_min and vb == -1) { st.status = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = va / vb;
+            },
+            27 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if vb == 0 or (va == lo_min and vb == -1) { st.status = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = va / vb;
+            },
+            28 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if va >= 0 and vb > 0 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va % vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mod(va, vb, var ok);
+                    if !ok { st.status = 2; return; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            29 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if va >= 0 and vb > 0 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va % vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mod(va, vb, var ok);
+                    if !ok { st.status = 2; return; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            30 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] == 0 { 1 } else { 0 }; },
+            31 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(regs[cast<i64>((w >> 32) & 4095)])); },
+            32 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(code_imm[cur_pc])); },
+            33 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) | cast<u64>(regs[cast<i64>((w >> 32) & 4095)])); },
+            34 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) | cast<u64>(code_imm[cur_pc])); },
+            35 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & (cast<u64>(regs[cast<i64>((w >> 32) & 4095)]) ^ 0xffffffffffffffff)); },
+            36 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] == regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            37 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] != regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            38 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] < regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            39 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] <= regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            40 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] > regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            41 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] >= regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            42 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] == code_imm[cur_pc] { 1 } else { 0 }; },
+            43 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] != code_imm[cur_pc] { 1 } else { 0 }; },
+            44 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] < code_imm[cur_pc] { 1 } else { 0 }; },
+            45 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] <= code_imm[cur_pc] { 1 } else { 0 }; },
+            46 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] > code_imm[cur_pc] { 1 } else { 0 }; },
+            47 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] >= code_imm[cur_pc] { 1 } else { 0 }; },
+            48 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_has(prog.set_base, regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            49 => {
+                var ov = false;
+                let res = packed_set_add(prog.set_base, regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)], var ov);
+                if ov { st.status = 3; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            50 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_remove(prog.set_base, regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            51 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_size(regs[cast<i64>((w >> 20) & 4095)]); },
+            52 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_subset(regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            53 => {
+                let lo = regs[cast<i64>((w >> 20) & 4095)];
+                let hi = regs[cast<i64>((w >> 32) & 4095)];
+                if ast::range_too_wide(lo, hi, 4095) { st.status = 2; return; }
+                var ov = false;
+                let res = packed_set_range(prog.set_base, lo, hi, var ov);
+                if ov { st.status = 3; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            54 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                let bits = cast<u64>(regs[a]);
+                if bits == 0 {
+                    l_pc = cast<i64>(w >> 44);
+                } else {
+                    let tz = cast<i64>(math::trailing_zeros<u64>(bits));
+                    regs[a] = cast<i64>(bits & (bits - 1));
+                    regs[cast<i64>((w >> 8) & 4095)] = prog.set_base + tz;
+                }
+            },
+            55 => {
+                let schemas = prog.layout.map_schemas.as_slice();
+                regs[cast<i64>((w >> 8) & 4095)] = packed_map_get(schemas[cast<i64>(w >> 44)], regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]);
+            },
+            56 => {
+                let schemas = prog.layout.map_schemas.as_slice();
+                var ov = false;
+                let res = packed_map_set(schemas[cast<i64>(w >> 44)], regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)], regs[code_imm[cur_pc]], var ov);
+                if ov { st.status = 3; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            57 => {
+                let schemas = prog.layout.map_schemas.as_slice();
+                regs[cast<i64>((w >> 8) & 4095)] = packed_map_has(schemas[cast<i64>(w >> 44)], regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]);
+            },
+            58 => {
+                let schemas = prog.layout.map_schemas.as_slice();
+                var ov = false;
+                let res = packed_map_keys(schemas[cast<i64>(w >> 44)], prog.set_base, regs[cast<i64>((w >> 20) & 4095)], var ov);
+                if ov { st.status = 3; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            59 => {
+                let schemas = prog.layout.map_schemas.as_slice();
+                let sc = schemas[cast<i64>(w >> 44)];
+                if sc.partial or regs[cast<i64>((w >> 20) & 4095)] != sc.default_val { st.status = 3; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(sc.empty_packed);
+            },
+            60 => { l_pc = cast<i64>(w >> 44); },
+            61 => { if regs[cast<i64>((w >> 20) & 4095)] == 0 { l_pc = cast<i64>(w >> 44); } },
+            62 => { if regs[cast<i64>((w >> 20) & 4095)] != 0 { l_pc = cast<i64>(w >> 44); } },
+            63 => { if regs[cast<i64>((w >> 20) & 4095)] == regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            64 => { if regs[cast<i64>((w >> 20) & 4095)] != regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            65 => { if regs[cast<i64>((w >> 20) & 4095)] < regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            66 => { if regs[cast<i64>((w >> 20) & 4095)] <= regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            67 => { if regs[cast<i64>((w >> 20) & 4095)] > regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            68 => { if regs[cast<i64>((w >> 20) & 4095)] >= regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            69 => { if regs[cast<i64>((w >> 20) & 4095)] == code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            70 => { if regs[cast<i64>((w >> 20) & 4095)] != code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            71 => { if regs[cast<i64>((w >> 20) & 4095)] < code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            72 => { if regs[cast<i64>((w >> 20) & 4095)] <= code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            73 => { if regs[cast<i64>((w >> 20) & 4095)] > code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            74 => { if regs[cast<i64>((w >> 20) & 4095)] >= code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            75 => { if (cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(code_imm[cur_pc])) != 0 { l_pc = cast<i64>(w >> 44); } },
+            76 => { if (cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(code_imm[cur_pc])) == 0 { l_pc = cast<i64>(w >> 44); } },
+            77 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                let nv = regs[a] + 1;
+                regs[a] = nv;
+                if nv <= code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); }
+            },
+            78 => {
+                if ast::range_too_wide(regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)], code_imm[cur_pc]) {
+                    st.status = 2;
+                    return;
+                }
+            },
+            0 => {},
+            _ => {
+                st.status = 2;
+                return;
+            },
+        }
+    }
+}
+
+fn bc_build_trace(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    tbl1: PackedStateTable1,
+    tblw: PackedStateTableW,
+    var heap: ValHeap in out_r,
+    target_id: i64,
+) -> array::Array<TraceStep> in out_r {
+    var trace = array::new<TraceStep>(var out_r);
+    region tr_r(mem::page_backing()) {
+        var rev = array::new<i64>(var tr_r);
+        var need_env = false;
+        var cur = target_id;
+        while cur >= 0 {
+            rev.push(var tr_r, cur);
+            let pid = get_parent_id_tables(layout, tbl1, tblw, cur);
+            if pid == empty_u32 {
+                cur = -1;
+            } else {
+                let code = get_parent_step_tables(layout, tbl1, tblw, cur);
+                if code == step_reexec_u32 {
+                    need_env = true;
+                }
+                cur = cast<i64>(pid);
+            }
+        }
+        if need_env {
+            let env = build_packed_env(var tr_r, spec, layout, const_vals, mutant_idx);
+            return build_packed_trace(var out_r, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms, tbl1, tblw, var heap, target_id);
+        }
+        let nslots = layout.total_slots;
+        var cur_buf = array::with_capacity<i64>(var tr_r, nslots);
+        var si: i64 = 0;
+        while si < nslots {
+            cur_buf.push(var tr_r, 0);
+            si = si + 1;
+        }
+        var idx = rev.len() - 1;
+        while idx >= 0 {
+            if rev.get(idx) |nid| {
+                let c_mut = cur_buf.as_mut_slice();
+                unpack_from_tables(layout, tbl1, tblw, nid, var c_mut);
+                let mat_vals = materialize_packed_state_to_heap(var out_r, var tr_r, layout, c_mut, var heap);
+                let pid = get_parent_id_tables(layout, tbl1, tblw, nid);
+                var lbl = string::new(var out_r);
+                if pid == empty_u32 {
+                    lbl.append_bytes(var out_r, "init");
+                } else {
+                    let code = get_parent_step_tables(layout, tbl1, tblw, nid);
+                    lbl = format_step_label_from_code(var out_r, var tr_r, spec, mutant_idx, action_ov_idx, action_pdoms, heap, code);
+                }
+                let ts = TraceStep { action_label: move lbl, vals: move mat_vals };
+                trace.push(var out_r, move ts);
+            }
+            idx = idx - 1;
+        }
+    }
+    return move trace;
+}
+
+fn bc_check_state_all_conjuncts(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    tbl1: PackedStateTable1,
+    tblw: PackedStateTableW,
+    state_slots: []i64,
+    state_id: i64,
+    stop_on_fail_invs: array::Array<string::String>,
+    var inv_regs: []i64,
+    var inv_passed: []bool,
+    var active_invs: i64,
+    var heap: ValHeap in out_r,
+    var inv_results: array::Array<InvExploreResult> in out_r,
+    var stop_now: bool,
+    var bail_kind: i64,
+) -> void {
+    let code_op = prog.code_op.as_slice();
+    let code_imm = prog.code_imm.as_slice();
+    let schemas = prog.layout.map_schemas.as_slice();
+    let conjs = prog.conjuncts.as_slice();
+    let ncj = prog.conjuncts.len();
+    var ci: i64 = 0;
+    while ci < ncj and !stop_now and bail_kind == 0 {
+        let cj = conjs[ci];
+        if inv_passed[cj.inv_idx] {
+            let holds = bc_eval_bool(code_op, code_imm, schemas, prog.set_base, state_slots, state_slots, var inv_regs, cj.code_start, var bail_kind);
+            if bail_kind != 0 {
+                return;
+            }
+            if !holds {
+                inv_passed[cj.inv_idx] = false;
+                active_invs = active_invs - 1;
+                let tr = bc_build_trace(var out_r, spec, prog.layout, const_vals, mutant_idx, action_ov_idx, action_pdoms, tbl1, tblw, var heap, state_id);
+                if inv_results.at_mut(cj.inv_idx) |var ir| {
+                    ir.passed = false;
+                    ir.trace = move tr;
+                }
+                if stop_on_fail_invs.len() > 0 and all_stop_invs_failed(inv_results, stop_on_fail_invs) {
+                    stop_now = true;
+                }
+            }
+        }
+        ci = ci + 1;
+    }
+}
+
+fn bc_check_state_action_conjuncts(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    tbl1: PackedStateTable1,
+    tblw: PackedStateTableW,
+    state_slots: []i64,
+    state_id: i64,
+    cc_start: i64,
+    cc_len: i64,
+    var inv_regs: []i64,
+    var inv_passed: []bool,
+    var active_invs: i64,
+    var heap: ValHeap in out_r,
+    var inv_results: array::Array<InvExploreResult> in out_r,
+    var bail_kind: i64,
+) -> void {
+    let code_op = prog.code_op.as_slice();
+    let code_imm = prog.code_imm.as_slice();
+    let schemas = prog.layout.map_schemas.as_slice();
+    let conjs = prog.conjuncts.as_slice();
+    let act_conjs = prog.action_conjuncts.as_slice();
+    var pos = cc_start;
+    let end = cc_start + cc_len;
+    while pos < end and bail_kind == 0 {
+        let cj = conjs[act_conjs[pos]];
+        if inv_passed[cj.inv_idx] {
+            let holds = bc_eval_bool(code_op, code_imm, schemas, prog.set_base, state_slots, state_slots, var inv_regs, cj.code_start, var bail_kind);
+            if bail_kind != 0 {
+                return;
+            }
+            if !holds {
+                inv_passed[cj.inv_idx] = false;
+                active_invs = active_invs - 1;
+                let tr = bc_build_trace(var out_r, spec, prog.layout, const_vals, mutant_idx, action_ov_idx, action_pdoms, tbl1, tblw, var heap, state_id);
+                if inv_results.at_mut(cj.inv_idx) |var ir| {
+                    ir.passed = false;
+                    ir.trace = move tr;
+                }
+            }
+        }
+        pos = pos + 1;
+    }
+}
+
+fn bc_check_state_mask_conjuncts(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    tbl1: PackedStateTable1,
+    tblw: PackedStateTableW,
+    state_slots: []i64,
+    state_id: i64,
+    wmask: u64,
+    stop_on_fail_invs: array::Array<string::String>,
+    var inv_regs: []i64,
+    var inv_passed: []bool,
+    var active_invs: i64,
+    var heap: ValHeap in out_r,
+    var inv_results: array::Array<InvExploreResult> in out_r,
+    var stop_now: bool,
+    var bail_kind: i64,
+) -> void {
+    let code_op = prog.code_op.as_slice();
+    let code_imm = prog.code_imm.as_slice();
+    let schemas = prog.layout.map_schemas.as_slice();
+    let conjs = prog.conjuncts.as_slice();
+    let ncj = prog.conjuncts.len();
+    var ci: i64 = 0;
+    while ci < ncj and !stop_now and bail_kind == 0 {
+        let cj = conjs[ci];
+        if inv_passed[cj.inv_idx] and (cj.read_mask & wmask) != 0 {
+            let holds = bc_eval_bool(code_op, code_imm, schemas, prog.set_base, state_slots, state_slots, var inv_regs, cj.code_start, var bail_kind);
+            if bail_kind != 0 {
+                return;
+            }
+            if !holds {
+                inv_passed[cj.inv_idx] = false;
+                active_invs = active_invs - 1;
+                let tr = bc_build_trace(var out_r, spec, prog.layout, const_vals, mutant_idx, action_ov_idx, action_pdoms, tbl1, tblw, var heap, state_id);
+                if inv_results.at_mut(cj.inv_idx) |var ir| {
+                    ir.passed = false;
+                    ir.trace = move tr;
+                }
+                if stop_on_fail_invs.len() > 0 and all_stop_invs_failed(inv_results, stop_on_fail_invs) {
+                    stop_now = true;
+                }
+            }
+        }
+        ci = ci + 1;
+    }
+}
+
+fn bc_check_state_reaches(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    tbl1: PackedStateTable1,
+    tblw: PackedStateTableW,
+    state_slots: []i64,
+    state_id: i64,
+    var inv_regs: []i64,
+    var reach_done: []bool,
+    var active_reaches: i64,
+    var heap: ValHeap in out_r,
+    var reach_results: array::Array<ReachResult> in out_r,
+    var bail_kind: i64,
+) -> void {
+    let code_op = prog.code_op.as_slice();
+    let code_imm = prog.code_imm.as_slice();
+    let schemas = prog.layout.map_schemas.as_slice();
+    let rcs = prog.reaches.as_slice();
+    let nrc = prog.reaches.len();
+    var ri: i64 = 0;
+    while ri < nrc and bail_kind == 0 {
+        let rc = rcs[ri];
+        if !reach_done[rc.prop_idx] {
+            let hit = bc_eval_bool(code_op, code_imm, schemas, prog.set_base, state_slots, state_slots, var inv_regs, rc.code_start, var bail_kind);
+            if bail_kind != 0 {
+                return;
+            }
+            if hit {
+                reach_done[rc.prop_idx] = true;
+                active_reaches = active_reaches - 1;
+                let tr = bc_build_trace(var out_r, spec, prog.layout, const_vals, mutant_idx, action_ov_idx, action_pdoms, tbl1, tblw, var heap, state_id);
+                let depth_val = tr.len() - 1;
+                if reach_results.at_mut(rc.prop_idx) |var rr| {
+                    rr.reached = true;
+                    rr.depth = depth_val;
+                    rr.trace = move tr;
+                }
+            }
+        }
+        ri = ri + 1;
+    }
+}
+
+fn run_bc_bfs_fast_1w(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    need_deadlock: bool,
+    var tables: PackedTables,
+    var pre: []i64,
+    var inv_slots: []i64,
+    var regs: []i64,
+    var inv_regs: []i64,
+    var inv_passed: []bool,
+    var reach_done: []bool,
+    var active_invs: i64,
+    var active_reaches: i64,
+    var total_edges: i64,
+    var truncated: bool,
+    var bail_kind: i64,
+    var heap: ValHeap in out_r,
+    var inv_results: array::Array<InvExploreResult> in out_r,
+    var reach_results: array::Array<ReachResult> in out_r,
+) -> void {
+    let code_op = prog.code_op.as_slice();
+    let code_imm = prog.code_imm.as_slice();
+    let pack_meta = prog.pack_meta.as_slice();
+    let pack_mask = prog.pack_mask.as_slice();
+    let pack_min = prog.pack_min.as_slice();
+    let acts = prog.actions.as_slice();
+    let num_acts = prog.actions.len();
+    let nslots = prog.layout.total_slots;
+    let max_states = spec.explore_max_states;
+
+    var qhead: i64 = 0;
+
+    while bail_kind == 0 {
+        let total_now = tables.tbl1.states.len();
+        if qhead >= total_now {
+            break;
+        }
+        let cur_id = qhead;
+        qhead = qhead + 1;
+        if num_acts == 0 {
+            continue;
+        }
+        let cur_word = tables.tbl1.states.get_or_panic(cur_id);
+        bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, cur_word, var pre);
+
+        var st = BcStep1wOut {
+            status: 0,
+            ai: 0,
+            pc: acts[0].code_start,
+            post_word: cur_word,
+            cur_has_step: false,
+            total_edges: total_edges,
+            new_hash: 0,
+            new_pos: 0,
+            new_combo: 0,
+        };
+        while true {
+            {
+                let bslice = tables.tbl1.buckets.as_slice();
+                let sslice = tables.tbl1.states.as_slice();
+                bc_exec_all_actions_1w(code_op, code_imm, pre, var regs, prog, bslice, sslice, tables.tbl1.mask, cur_word, var st);
+            }
+            if st.status == 0 {
+                break;
+            }
+            if st.status != 1 {
+                bail_kind = if st.status == 3 { 2 } else { 1 };
+                break;
+            }
+            let act = acts[st.ai];
+            let step_code = encode_step_code(st.ai, st.new_combo);
+            let to_id = table1_insert_missing(
+                var tables.tbl1, st.post_word, st.new_hash, st.new_pos, cast<u32>(cur_id), step_code, max_states, var truncated,
+            );
+            if to_id >= 0 {
+                st.total_edges = st.total_edges + 1;
+                let need_inv = active_invs > 0 and act.check_conj_len > 0;
+                let need_rc = active_reaches > 0;
+                if need_inv or need_rc {
+                    bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, st.post_word, var inv_slots);
+                    if need_inv {
+                        bc_check_state_action_conjuncts(
+                            var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                            tables.tbl1, tables.tblw, inv_slots, to_id, act.check_conj_start, act.check_conj_len,
+                            var inv_regs, var inv_passed, var active_invs, var heap, var inv_results, var bail_kind,
+                        );
+                        if bail_kind != 0 { break; }
+                    }
+                    if need_rc {
+                        bc_check_state_reaches(
+                            var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                            tables.tbl1, tables.tblw, inv_slots, to_id,
+                            var inv_regs, var reach_done, var active_reaches, var heap, var reach_results, var bail_kind,
+                        );
+                        if bail_kind != 0 { break; }
+                    }
+                }
+            }
+        }
+        total_edges = st.total_edges;
+        if need_deadlock and st.cur_has_step and bail_kind == 0 {
+            bitflags_set(var tables.enabled_bits, cur_id);
+        }
+    }
+}
+
+struct BcGeneralBfs {
+    node_depths: array::Array<u32>,
+    state_wmask: array::Array<u64>,
+    node_en_lists: array::Array<array::Array<i64>>,
+    fair_inst_map: map::Map<[]u8, i64>,
+    all_from: array::Array<i64>,
+    all_to: array::Array<i64>,
+    all_act: array::Array<i64>,
+    all_step: array::Array<u32>,
+    num_fair_inst: i64,
+}
+
+fn bc_format_step_label(
+    var out_r: mem::Region,
+    var sr: mem::Region,
+    spec: ast::Spec,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    heap: ValHeap,
+    ai: i64,
+    combo: i64,
+) -> string::String in out_r {
+    if action_pdoms.at(ai) |apd| {
+        let pvals = decode_combo_pvals(var sr, apd, combo);
+        return format_step_label_for_action(var out_r, spec, mutant_idx, action_ov_idx, heap, ai, pvals);
+    }
+    return string::new(var out_r);
+}
+
+fn bc_exec_action_mw(
+    prog: BcProgram,
+    nwords: i64,
+    pre: []i64,
+    cur_words: []u64,
+    var post_words: []u64,
+    var regs: []i64,
+    var pc: i64,
+    var out_combo: i64,
+) -> i64 {
+    let hi_max: i64 = 9223372036854775807;
+    let lo_min = -hi_max - 1;
+    let code_op = prog.code_op.as_slice();
+    let code_imm = prog.code_imm.as_slice();
+    let pack_meta = prog.pack_meta.as_slice();
+    let pack_mask = prog.pack_mask.as_slice();
+    let pack_clear = prog.pack_clear.as_slice();
+    let pack_min = prog.pack_min.as_slice();
+    let pack_limit = prog.pack_limit.as_slice();
+    let schemas = prog.layout.map_schemas.as_slice();
+    let ptable = prog.param_table.as_slice();
+    let set_base = prog.set_base;
+    var l_pc = pc;
+    while true {
+        let cur_pc = l_pc;
+        let w = code_op[cur_pc];
+        l_pc = cur_pc + 1;
+        match w & 255 {
+            1 => {
+                pc = l_pc;
+                return 0;
+            },
+            2 => {
+                pc = l_pc;
+                return if (w >> 44) != 0 { 3 } else { 2 };
+            },
+            5 => { regs[cast<i64>((w >> 8) & 4095)] = code_imm[cur_pc]; },
+            6 => { regs[cast<i64>((w >> 8) & 4095)] = regs[cast<i64>((w >> 20) & 4095)]; },
+            7 => { regs[cast<i64>((w >> 8) & 4095)] = ptable[cast<i64>(w >> 44) + regs[cast<i64>((w >> 20) & 4095)]]; },
+            8 => { regs[cast<i64>((w >> 8) & 4095)] = pre[cast<i64>(w >> 44)]; },
+            9 => {
+                let idx = regs[cast<i64>((w >> 20) & 4095)];
+                if idx < 0 or idx >= cast<i64>((w >> 32) & 4095) { return 2; }
+                regs[cast<i64>((w >> 8) & 4095)] = pre[cast<i64>(w >> 44) + idx];
+            },
+            12 => {
+                let base = cast<i64>(w >> 44);
+                let cnt = cast<i64>((w >> 32) & 4095);
+                var acc: i64 = 0;
+                var k: i64 = 0;
+                while k < cnt {
+                    let v = pre[base + k];
+                    if (v > 0 and acc > hi_max - v) or (v < 0 and acc < lo_min - v) { return 2; }
+                    acc = acc + v;
+                    k = k + 1;
+                }
+                regs[cast<i64>((w >> 8) & 4095)] = acc;
+            },
+            14 => {
+                var wi: i64 = 0;
+                while wi < nwords {
+                    post_words[wi] = cur_words[wi];
+                    wi = wi + 1;
+                }
+            },
+            15 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                let pm = pack_meta[a];
+                let pk = pm & 7;
+                let boff = (pm >> 8) & 63;
+                let wi = cast<i64>((pm >> 24) & 65535);
+                let val = regs[cast<i64>((w >> 32) & 4095)];
+                var enc: u64 = 0;
+                if pk == 4 {
+                    let u = cast<u64>(val);
+                    if u > ((pm >> 40) & 65535) { return 3; }
+                    enc = u << boff;
+                } else if pk == 0 {
+                    let mv = pack_min[a];
+                    if val < mv { return 3; }
+                    let d = cast<u64>(val) - cast<u64>(mv);
+                    if d > pack_limit[a] { return 3; }
+                    enc = d << boff;
+                } else if pk == 1 {
+                    enc = cast<u64>(val);
+                } else if pk == 2 {
+                    let raw = cast<u64>(val);
+                    if (raw & pack_limit[a]) != 0 { return 3; }
+                    let ssh = (pm >> 16) & 63;
+                    enc = ((raw >> ssh) & pack_mask[a]) << boff;
+                } else {
+                    let raw = cast<u64>(val);
+                    if (raw & pack_limit[a]) != 0 { return 3; }
+                    enc = raw << boff;
+                }
+                post_words[wi] = (post_words[wi] & pack_clear[a]) | enc;
+            },
+            16 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                let wi = cast<i64>((pack_meta[a] >> 24) & 65535);
+                post_words[wi] = (post_words[wi] & pack_clear[a]) | cast<u64>(code_imm[cur_pc]);
+            },
+            17 => {
+                let idx = regs[cast<i64>((w >> 20) & 4095)];
+                if idx < 0 or idx >= code_imm[cur_pc] { return 2; }
+                let s = cast<i64>(w >> 44) + idx;
+                let pm = pack_meta[s];
+                let pk = pm & 7;
+                let boff = (pm >> 8) & 63;
+                let wi = cast<i64>((pm >> 24) & 65535);
+                let val = regs[cast<i64>((w >> 32) & 4095)];
+                var enc: u64 = 0;
+                if pk == 4 {
+                    let u = cast<u64>(val);
+                    if u > ((pm >> 40) & 65535) { return 3; }
+                    enc = u << boff;
+                } else if pk == 0 {
+                    let mv = pack_min[s];
+                    if val < mv { return 3; }
+                    let d = cast<u64>(val) - cast<u64>(mv);
+                    if d > pack_limit[s] { return 3; }
+                    enc = d << boff;
+                } else if pk == 1 {
+                    enc = cast<u64>(val);
+                } else if pk == 2 {
+                    let raw = cast<u64>(val);
+                    if (raw & pack_limit[s]) != 0 { return 3; }
+                    let ssh = (pm >> 16) & 63;
+                    enc = ((raw >> ssh) & pack_mask[s]) << boff;
+                } else {
+                    let raw = cast<u64>(val);
+                    if (raw & pack_limit[s]) != 0 { return 3; }
+                    enc = raw << boff;
+                }
+                post_words[wi] = (post_words[wi] & pack_clear[s]) | enc;
+            },
+            18 => {
+                let b = cast<i64>((w >> 32) & 4095);
+                out_combo = if b != 0 { regs[cast<i64>((w >> 20) & 4095)] } else { 0 };
+                pc = l_pc;
+                return 1;
+            },
+            19 => {
+                let v = regs[cast<i64>((w >> 20) & 4095)];
+                if v == lo_min { return 2; }
+                regs[cast<i64>((w >> 8) & 4095)] = -v;
+            },
+            20 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if (vb > 0 and va > hi_max - vb) or (vb < 0 and va < lo_min - vb) { return 2; }
+                regs[cast<i64>((w >> 8) & 4095)] = va + vb;
+            },
+            21 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if (vb > 0 and va > hi_max - vb) or (vb < 0 and va < lo_min - vb) { return 2; }
+                regs[cast<i64>((w >> 8) & 4095)] = va + vb;
+            },
+            22 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if (vb < 0 and va > hi_max + vb) or (vb > 0 and va < lo_min + vb) { return 2; }
+                regs[cast<i64>((w >> 8) & 4095)] = va - vb;
+            },
+            23 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if (vb < 0 and va > hi_max + vb) or (vb > 0 and va < lo_min + vb) { return 2; }
+                regs[cast<i64>((w >> 8) & 4095)] = va - vb;
+            },
+            24 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if va >= -3037000499 and va <= 3037000499 and vb >= -3037000499 and vb <= 3037000499 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va * vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mul(va, vb, var ok);
+                    if !ok { return 2; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            25 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if va >= -3037000499 and va <= 3037000499 and vb >= -3037000499 and vb <= 3037000499 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va * vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mul(va, vb, var ok);
+                    if !ok { return 2; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            26 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if vb == 0 or (va == lo_min and vb == -1) { return 2; }
+                regs[cast<i64>((w >> 8) & 4095)] = va / vb;
+            },
+            27 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if vb == 0 or (va == lo_min and vb == -1) { return 2; }
+                regs[cast<i64>((w >> 8) & 4095)] = va / vb;
+            },
+            28 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if va >= 0 and vb > 0 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va % vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mod(va, vb, var ok);
+                    if !ok { return 2; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            29 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = code_imm[cur_pc];
+                if va >= 0 and vb > 0 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va % vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mod(va, vb, var ok);
+                    if !ok { return 2; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            30 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] == 0 { 1 } else { 0 }; },
+            31 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(regs[cast<i64>((w >> 32) & 4095)])); },
+            32 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(code_imm[cur_pc])); },
+            33 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) | cast<u64>(regs[cast<i64>((w >> 32) & 4095)])); },
+            34 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) | cast<u64>(code_imm[cur_pc])); },
+            35 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & (cast<u64>(regs[cast<i64>((w >> 32) & 4095)]) ^ 0xffffffffffffffff)); },
+            36 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] == regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            37 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] != regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            38 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] < regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            39 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] <= regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            40 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] > regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            41 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] >= regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            42 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] == code_imm[cur_pc] { 1 } else { 0 }; },
+            43 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] != code_imm[cur_pc] { 1 } else { 0 }; },
+            44 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] < code_imm[cur_pc] { 1 } else { 0 }; },
+            45 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] <= code_imm[cur_pc] { 1 } else { 0 }; },
+            46 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] > code_imm[cur_pc] { 1 } else { 0 }; },
+            47 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] >= code_imm[cur_pc] { 1 } else { 0 }; },
+            48 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_has(set_base, regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            49 => {
+                var ov = false;
+                let res = packed_set_add(set_base, regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)], var ov);
+                if ov { return 3; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            50 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_remove(set_base, regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            51 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_size(regs[cast<i64>((w >> 20) & 4095)]); },
+            52 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_subset(regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            53 => {
+                let lo = regs[cast<i64>((w >> 20) & 4095)];
+                let hi = regs[cast<i64>((w >> 32) & 4095)];
+                if ast::range_too_wide(lo, hi, 4095) { return 2; }
+                var ov = false;
+                let res = packed_set_range(set_base, lo, hi, var ov);
+                if ov { return 3; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            54 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                let bits = cast<u64>(regs[a]);
+                if bits == 0 {
+                    l_pc = cast<i64>(w >> 44);
+                } else {
+                    let tz = cast<i64>(math::trailing_zeros<u64>(bits));
+                    regs[a] = cast<i64>(bits & (bits - 1));
+                    regs[cast<i64>((w >> 8) & 4095)] = set_base + tz;
+                }
+            },
+            55 => { regs[cast<i64>((w >> 8) & 4095)] = packed_map_get(schemas[cast<i64>(w >> 44)], regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            56 => {
+                var ov = false;
+                let res = packed_map_set(schemas[cast<i64>(w >> 44)], regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)], regs[code_imm[cur_pc]], var ov);
+                if ov { return 3; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            57 => { regs[cast<i64>((w >> 8) & 4095)] = packed_map_has(schemas[cast<i64>(w >> 44)], regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            58 => {
+                var ov = false;
+                let res = packed_map_keys(schemas[cast<i64>(w >> 44)], set_base, regs[cast<i64>((w >> 20) & 4095)], var ov);
+                if ov { return 3; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            59 => {
+                let sc = schemas[cast<i64>(w >> 44)];
+                if sc.partial or regs[cast<i64>((w >> 20) & 4095)] != sc.default_val { return 3; }
+                regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(sc.empty_packed);
+            },
+            60 => { l_pc = cast<i64>(w >> 44); },
+            61 => { if regs[cast<i64>((w >> 20) & 4095)] == 0 { l_pc = cast<i64>(w >> 44); } },
+            62 => { if regs[cast<i64>((w >> 20) & 4095)] != 0 { l_pc = cast<i64>(w >> 44); } },
+            63 => { if regs[cast<i64>((w >> 20) & 4095)] == regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            64 => { if regs[cast<i64>((w >> 20) & 4095)] != regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            65 => { if regs[cast<i64>((w >> 20) & 4095)] < regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            66 => { if regs[cast<i64>((w >> 20) & 4095)] <= regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            67 => { if regs[cast<i64>((w >> 20) & 4095)] > regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            68 => { if regs[cast<i64>((w >> 20) & 4095)] >= regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            69 => { if regs[cast<i64>((w >> 20) & 4095)] == code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            70 => { if regs[cast<i64>((w >> 20) & 4095)] != code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            71 => { if regs[cast<i64>((w >> 20) & 4095)] < code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            72 => { if regs[cast<i64>((w >> 20) & 4095)] <= code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            73 => { if regs[cast<i64>((w >> 20) & 4095)] > code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            74 => { if regs[cast<i64>((w >> 20) & 4095)] >= code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            75 => { if (cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(code_imm[cur_pc])) != 0 { l_pc = cast<i64>(w >> 44); } },
+            76 => { if (cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(code_imm[cur_pc])) == 0 { l_pc = cast<i64>(w >> 44); } },
+            77 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                let nv = regs[a] + 1;
+                regs[a] = nv;
+                if nv <= code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); }
+            },
+            78 => {
+                if ast::range_too_wide(regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)], code_imm[cur_pc]) {
+                    return 2;
+                }
+            },
+            0 => {},
+            _ => return 2,
+        }
+    }
+    return 0;
+}
+
+fn run_bc_bfs_general(
+    var out_r: mem::Region,
+    var bfs_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    opts: ExploreOptions,
+    stop_on_fail_invs: array::Array<string::String>,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    need_deadlock: bool,
+    need_liveness_graph: bool,
+    init_count: i64,
+    var tables: PackedTables,
+    var gbfs: BcGeneralBfs in bfs_r,
+    var cur_words: []u64,
+    var post_words: []u64,
+    var pre: []i64,
+    var post_slots: []i64,
+    var regs: []i64,
+    var inv_regs: []i64,
+    var inv_passed: []bool,
+    var reach_done: []bool,
+    var active_invs: i64,
+    var active_reaches: i64,
+    var total_edges: i64,
+    var truncated: bool,
+    var stop_now: bool,
+    var bail_kind: i64,
+    var heap: ValHeap in out_r,
+    var nodes: array::Array<StateNode> in out_r,
+    var edges: array::Array<StateEdge> in out_r,
+    var inv_results: array::Array<InvExploreResult> in out_r,
+    var reach_results: array::Array<ReachResult> in out_r,
+) -> void {
+    let code_op = prog.code_op.as_slice();
+    let code_imm = prog.code_imm.as_slice();
+    let pack_meta = prog.pack_meta.as_slice();
+    let pack_mask = prog.pack_mask.as_slice();
+    let pack_min = prog.pack_min.as_slice();
+    let schemas = prog.layout.map_schemas.as_slice();
+    let acts = prog.actions.as_slice();
+    let pinvs = prog.prime_invs.as_slice();
+    let num_acts = prog.actions.len();
+    let num_pinvs = prog.prime_invs.len();
+    let nslots = prog.layout.total_slots;
+    let nwords = prog.layout.words;
+    let is_1w = nwords == 1;
+    let set_base = prog.set_base;
+    let max_states = spec.explore_max_states;
+    let defer_check = stop_on_fail_invs.len() > 0;
+    let liveness_edge_cap: i64 = if spec.explore_max_liveness_edges > 0 { spec.explore_max_liveness_edges } else { 10000000 };
+    let liveness_mem_cap: i64 = 1073741824;
+
+    var qhead: i64 = 0;
+    while !stop_now and bail_kind == 0 {
+        let total_now = if is_1w { tables.tbl1.states.len() } else { tables.tblw.count };
+        if qhead >= total_now {
+            break;
+        }
+        let cur_id = qhead;
+        qhead = qhead + 1;
+        let cur_depth = if need_liveness_graph or opts.record_graph {
+            cast<i64>(gbfs.node_depths.get_or_panic(cur_id))
+        } else {
+            0
+        };
+        if is_1w {
+            let cw = tables.tbl1.states.get_or_panic(cur_id);
+            cur_words[0] = cw;
+            bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, cw, var pre);
+        } else {
+            let pslice = tables.tblw.pool.as_slice();
+            let base = cur_id * nwords;
+            var wi: i64 = 0;
+            while wi < nwords {
+                cur_words[wi] = pslice[base + wi];
+                wi = wi + 1;
+            }
+            bc_unpack_mw(pack_meta, pack_mask, pack_min, nslots, pslice, base, var pre);
+        }
+
+        if defer_check {
+            if active_invs > 0 {
+                if cur_id < init_count {
+                    bc_check_state_all_conjuncts(
+                        var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                        tables.tbl1, tables.tblw, pre, cur_id, stop_on_fail_invs,
+                        var inv_regs, var inv_passed, var active_invs, var heap, var inv_results, var stop_now, var bail_kind,
+                    );
+                } else {
+                    let wm = gbfs.state_wmask.get_or_panic(cur_id);
+                    bc_check_state_mask_conjuncts(
+                        var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                        tables.tbl1, tables.tblw, pre, cur_id, wm, stop_on_fail_invs,
+                        var inv_regs, var inv_passed, var active_invs, var heap, var inv_results, var stop_now, var bail_kind,
+                    );
+                }
+                if stop_now or bail_kind != 0 {
+                    break;
+                }
+            }
+            if active_reaches > 0 {
+                bc_check_state_reaches(
+                    var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                    tables.tbl1, tables.tblw, pre, cur_id,
+                    var inv_regs, var reach_done, var active_reaches, var heap, var reach_results, var bail_kind,
+                );
+                if bail_kind != 0 {
+                    break;
+                }
+            }
+        }
+
+        var cur_has_step = false;
+        var ai: i64 = 0;
+        while ai < num_acts and !stop_now and bail_kind == 0 {
+            let act = acts[ai];
+            let cc_start = act.check_conj_start;
+            let cc_len = act.check_conj_len;
+            var pc = act.code_start;
+            while !stop_now {
+                var combo: i64 = 0;
+                let status = bc_exec_action_mw(
+                    prog, nwords, pre, cur_words, var post_words, var regs, var pc, var combo,
+                );
+                if status == 0 {
+                    break;
+                }
+                if status != 1 {
+                    bail_kind = if status == 3 { 2 } else { 1 };
+                    break;
+                }
+                cur_has_step = true;
+                let step_code = encode_step_code(ai, combo);
+                var post_unpacked = false;
+
+                if num_pinvs > 0 {
+                    var pi: i64 = 0;
+                    while pi < num_pinvs and !stop_now and bail_kind == 0 {
+                        let pv = pinvs[pi];
+                        if inv_passed[pv.inv_idx] {
+                            if !post_unpacked {
+                                if is_1w {
+                                    bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, post_words[0], var post_slots);
+                                } else {
+                                    bc_unpack_mw(pack_meta, pack_mask, pack_min, nslots, post_words, 0, var post_slots);
+                                }
+                                post_unpacked = true;
+                            }
+                            let holds = bc_eval_bool(code_op, code_imm, schemas, set_base, pre, post_slots, var inv_regs, pv.code_start, var bail_kind);
+                            if bail_kind != 0 { break; }
+                            if !holds {
+                                inv_passed[pv.inv_idx] = false;
+                                let lbl = bc_format_step_label(var out_r, var bfs_r, spec, mutant_idx, action_ov_idx, action_pdoms, heap, ai, combo);
+                                var tr = bc_build_trace(var out_r, spec, prog.layout, const_vals, mutant_idx, action_ov_idx, action_pdoms, tables.tbl1, tables.tblw, var heap, cur_id);
+                                let mat_post = materialize_packed_state_to_heap(var out_r, var bfs_r, prog.layout, post_slots, var heap);
+                                let mat_post2 = copy_vals(var out_r, mat_post);
+                                let step_last = TraceStep {
+                                    action_label: string::from_bytes(var out_r, lbl.as_bytes()),
+                                    vals: move mat_post,
+                                };
+                                tr.push(var out_r, move step_last);
+                                if inv_results.at_mut(pv.inv_idx) |var ir| {
+                                    ir.passed = false;
+                                    ir.trace = move tr;
+                                    ir.violated_action = move lbl;
+                                    ir.violated_post = move mat_post2;
+                                }
+                                if stop_on_fail_invs.len() > 0 and all_stop_invs_failed(inv_results, stop_on_fail_invs) {
+                                    stop_now = true;
+                                }
+                            }
+                        }
+                        pi = pi + 1;
+                    }
+                    if bail_kind != 0 { break; }
+                }
+
+                var edge_fair_id: i64 = -1;
+                if need_liveness_graph and act.is_fair {
+                    var changed = false;
+                    var wi: i64 = 0;
+                    while wi < nwords {
+                        if post_words[wi] != cur_words[wi] {
+                            changed = true;
+                            break;
+                        }
+                        wi = wi + 1;
+                    }
+                    if changed {
+                        if action_pdoms.at(ai) |apd| {
+                            let pvals = decode_combo_pvals(var bfs_r, apd, combo);
+                            let fkey = fair_inst_key_n(var bfs_r, ai, pvals, apd.doms.len());
+                            if gbfs.fair_inst_map.get(fkey.as_bytes()) |existing_fid| {
+                                edge_fair_id = existing_fid;
+                            } else {
+                                edge_fair_id = gbfs.num_fair_inst;
+                                gbfs.num_fair_inst = gbfs.num_fair_inst + 1;
+                                let _ = gbfs.fair_inst_map.put(var bfs_r, fkey.as_bytes(), edge_fair_id);
+                            }
+                            if gbfs.node_en_lists.at_mut(cur_id) |var elist| {
+                                if !array_contains_i64(elist, edge_fair_id) {
+                                    elist.push(var bfs_r, edge_fair_id);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                var is_new = false;
+                var to_id: i64 = -1;
+                if is_1w {
+                    to_id = table1_find_or_insert(
+                        var tables.tbl1, post_words[0], cast<u32>(cur_id), step_code, max_states, var is_new, var truncated,
+                    );
+                } else {
+                    to_id = tablew_find_or_insert(
+                        var tables.tblw, post_words, cast<u32>(cur_id), step_code, max_states, var is_new, var truncated,
+                    );
+                }
+
+                if is_new and to_id >= 0 {
+                    if defer_check {
+                        gbfs.state_wmask.push(var bfs_r, act.write_mask);
+                    }
+                    if need_liveness_graph or opts.record_graph {
+                        gbfs.node_depths.push(var bfs_r, cast<u32>(cur_depth + 1));
+                    }
+                    if need_liveness_graph {
+                        let empty_en = array::new<i64>(var bfs_r);
+                        gbfs.node_en_lists.push(var bfs_r, move empty_en);
+                    }
+                    if !defer_check {
+                        let need_inv = active_invs > 0 and cc_len > 0;
+                        let need_rc = active_reaches > 0;
+                        if need_inv or need_rc {
+                            if !post_unpacked {
+                                if is_1w {
+                                    bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, post_words[0], var post_slots);
+                                } else {
+                                    bc_unpack_mw(pack_meta, pack_mask, pack_min, nslots, post_words, 0, var post_slots);
+                                }
+                                post_unpacked = true;
+                            }
+                            if need_inv {
+                                bc_check_state_action_conjuncts(
+                                    var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                                    tables.tbl1, tables.tblw, post_slots, to_id, cc_start, cc_len,
+                                    var inv_regs, var inv_passed, var active_invs, var heap, var inv_results, var bail_kind,
+                                );
+                                if bail_kind != 0 { break; }
+                            }
+                            if need_rc {
+                                bc_check_state_reaches(
+                                    var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                                    tables.tbl1, tables.tblw, post_slots, to_id,
+                                    var inv_regs, var reach_done, var active_reaches, var heap, var reach_results, var bail_kind,
+                                );
+                                if bail_kind != 0 { break; }
+                            }
+                        }
+                    }
+                    if opts.record_graph and to_id < opts.max_graph_nodes {
+                        if !post_unpacked {
+                            if is_1w {
+                                bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, post_words[0], var post_slots);
+                            } else {
+                                bc_unpack_mw(pack_meta, pack_mask, pack_min, nslots, post_words, 0, var post_slots);
+                            }
+                            post_unpacked = true;
+                        }
+                        let lbl = bc_format_step_label(var out_r, var bfs_r, spec, mutant_idx, action_ov_idx, action_pdoms, heap, ai, combo);
+                        let mat = materialize_packed_state_to_heap(var out_r, var bfs_r, prog.layout, post_slots, var heap);
+                        let sn = StateNode {
+                            id: to_id,
+                            vals: move mat,
+                            parent_id: cur_id,
+                            action_label: move lbl,
+                            depth: cur_depth + 1,
+                            is_init: false,
+                        };
+                        nodes.push(var out_r, move sn);
+                    }
+                }
+
+                if to_id >= 0 {
+                    total_edges = total_edges + 1;
+                    if opts.record_graph and cur_id < opts.max_graph_nodes and to_id < opts.max_graph_nodes and edges.len() < opts.max_graph_edges {
+                        let lbl = bc_format_step_label(var out_r, var bfs_r, spec, mutant_idx, action_ov_idx, action_pdoms, heap, ai, combo);
+                        let ed = StateEdge {
+                            from_id: cur_id,
+                            to_id: to_id,
+                            label: move lbl,
+                        };
+                        edges.push(var out_r, move ed);
+                    }
+                    if need_liveness_graph {
+                        let can_add = gbfs.all_from.len() < liveness_edge_cap
+                            and (spec.explore_max_liveness_edges > 0 or bfs_r.bytes_reserved() < liveness_mem_cap);
+                        if can_add {
+                            gbfs.all_from.push(var bfs_r, cur_id);
+                            gbfs.all_to.push(var bfs_r, to_id);
+                            gbfs.all_act.push(var bfs_r, edge_fair_id);
+                            gbfs.all_step.push(var bfs_r, step_code);
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                }
+            }
+            ai = ai + 1;
+        }
+        if need_deadlock and cur_has_step and bail_kind == 0 {
+            bitflags_set(var tables.enabled_bits, cur_id);
+        }
+    }
+}
+
+fn bc_find_liveness_pred(prog: BcProgram, lv_idx: i64) -> ?BcLivenessPred {
+    var i: i64 = 0;
+    while prog.liveness_preds.get(i) |lp| {
+        if lp.lv_idx == lv_idx {
+            return lp;
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn check_single_liveness_bc(
+    var out_r: mem::Region,
+    var lv_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    tbl1: PackedStateTable1,
+    tblw: PackedStateTableW,
+    node_depths: array::Array<u32>,
+    g: PackedAdjGraph,
+    enabled_bits: BitFlags,
+    fair_actions: array::Array<i64>,
+    node_fair_en: array::Array<i64>,
+    truncated: bool,
+    lv_idx: i64,
+    lv: ast::LivenessDecl,
+    var heap: ValHeap in out_r,
+    var bail_kind: i64,
+) -> LivenessResult in out_r {
+    let n = g.n;
+    if lv.kind == ast::LivenessKind::NoDeadlock {
+        var u: i64 = 0;
+        while u < n {
+            if !bitflags_get(enabled_bits, u) {
+                let tr = bc_build_trace(var out_r, spec, prog.layout, const_vals, mutant_idx, action_ov_idx, action_pdoms, tbl1, tblw, var heap, u);
+                return LivenessResult {
+                    name: string::from_bytes(var out_r, lv.name.as_bytes()),
+                    passed: false,
+                    incomplete: false,
+                    is_deadlock: true,
+                    loop_start: -1,
+                    trace: move tr,
+                    reason: string::from_bytes(var out_r, "deadlock"),
+                };
+            }
+            u = u + 1;
+        }
+        if truncated {
+            return LivenessResult {
+                name: string::from_bytes(var out_r, lv.name.as_bytes()),
+                passed: false,
+                incomplete: true,
+                is_deadlock: false,
+                loop_start: -1,
+                trace: array::new<TraceStep>(var out_r),
+                reason: string::from_bytes(var out_r, "incomplete: state space truncated"),
+            };
+        }
+        return LivenessResult {
+            name: string::from_bytes(var out_r, lv.name.as_bytes()),
+            passed: true,
+            incomplete: false,
+            is_deadlock: false,
+            loop_start: -1,
+            trace: array::new<TraceStep>(var out_r),
+            reason: string::new(var out_r),
+        };
+    }
+
+    var pred_a_start: i64 = 0;
+    var pred_b_start: i64 = 0;
+    if bc_find_liveness_pred(prog, lv_idx) |lp| {
+        pred_a_start = lp.cond_a_start;
+        pred_b_start = lp.cond_b_start;
+    } else {
+        bail_kind = 1;
+        return LivenessResult {
+            name: string::from_bytes(var out_r, lv.name.as_bytes()),
+            passed: false,
+            incomplete: true,
+            is_deadlock: false,
+            loop_start: -1,
+            trace: array::new<TraceStep>(var out_r),
+            reason: string::from_bytes(var out_r, "evaluation error"),
+        };
+    }
+
+    let code_op = prog.code_op.as_slice();
+    let code_imm = prog.code_imm.as_slice();
+    let pack_meta = prog.pack_meta.as_slice();
+    let pack_mask = prog.pack_mask.as_slice();
+    let pack_min = prog.pack_min.as_slice();
+    let schemas = prog.layout.map_schemas.as_slice();
+    let nslots = prog.layout.total_slots;
+    let is_1w = prog.layout.words == 1;
+    let nwords = prog.layout.words;
+
+    var slots_arr = array::with_capacity<i64>(var lv_r, nslots);
+    var si: i64 = 0;
+    while si < nslots {
+        slots_arr.push(var lv_r, 0);
+        si = si + 1;
+    }
+    var regs_arr = array::with_capacity<i64>(var lv_r, prog.max_inv_regs + 1);
+    var ri: i64 = 0;
+    while ri <= prog.max_inv_regs {
+        regs_arr.push(var lv_r, 0);
+        ri = ri + 1;
+    }
+    let slots = slots_arr.as_mut_slice();
+    let regs = regs_arr.as_mut_slice();
+
+    var allowed = array::with_capacity<i64>(var lv_r, n);
+    var p_nodes = array::new<i64>(var lv_r);
+    var u: i64 = 0;
+    while u < n and bail_kind == 0 {
+        if is_1w {
+            bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, tbl1.states.get_or_panic(u), var slots);
+        } else {
+            let pslice = tblw.pool.as_slice();
+            bc_unpack_mw(pack_meta, pack_mask, pack_min, nslots, pslice, u * nwords, var slots);
+        }
+        if lv.kind == ast::LivenessKind::AlwaysEventually {
+            let holds_p = bc_eval_bool(code_op, code_imm, schemas, prog.set_base, slots, slots, var regs, pred_a_start, var bail_kind);
+            allowed.push(var lv_r, if holds_p { 0 } else { 1 });
+        } else {
+            let holds_q = bc_eval_bool(code_op, code_imm, schemas, prog.set_base, slots, slots, var regs, pred_b_start, var bail_kind);
+            allowed.push(var lv_r, if holds_q { 0 } else { 1 });
+            if !holds_q and bail_kind == 0 {
+                let holds_p = bc_eval_bool(code_op, code_imm, schemas, prog.set_base, slots, slots, var regs, pred_a_start, var bail_kind);
+                if holds_p {
+                    p_nodes.push(var lv_r, u);
+                }
+            }
+        }
+        u = u + 1;
+    }
+
+    if bail_kind != 0 {
+        return LivenessResult {
+            name: string::from_bytes(var out_r, lv.name.as_bytes()),
+            passed: false,
+            incomplete: true,
+            is_deadlock: false,
+            loop_start: -1,
+            trace: array::new<TraceStep>(var out_r),
+            reason: string::from_bytes(var out_r, "evaluation error"),
+        };
+    }
+
+    var reachable = array::with_capacity<i64>(var lv_r, n);
+    var p_parent = array::with_capacity<i64>(var lv_r, n);
+    var p_edge = array::with_capacity<i64>(var lv_r, n);
+    u = 0;
+    while u < n {
+        reachable.push(var lv_r, 0);
+        p_parent.push(var lv_r, -1);
+        p_edge.push(var lv_r, -1);
+        u = u + 1;
+    }
+
+    var rq = array::new<i64>(var lv_r);
+    if lv.kind == ast::LivenessKind::AlwaysEventually {
+        u = 0;
+        while u < n {
+            var ok_u: i64 = 0;
+            if allowed.get(u) |av| { ok_u = av; }
+            if ok_u != 0 {
+                if reachable.at_mut(u) |var slot| { slot = 1; }
+                rq.push(var lv_r, u);
+            }
+            u = u + 1;
+        }
+    } else {
+        var pi: i64 = 0;
+        while p_nodes.get(pi) |pu| {
+            if reachable.at_mut(pu) |var slot| { slot = 1; }
+            rq.push(var lv_r, pu);
+            pi = pi + 1;
+        }
+        var qh: i64 = 0;
+        while qh < rq.len() {
+            var cur: i64 = -1;
+            if rq.get(qh) |cv| { cur = cv; }
+            qh = qh + 1;
+            var e: i64 = -1;
+            if g.edge_head.get(cur) |hv| { e = hv; }
+            while e >= 0 {
+                var nxt: i64 = -1;
+                if g.edge_to.get(e) |tv| { nxt = tv; }
+                var ok_n: i64 = 0;
+                if allowed.get(nxt) |av| { ok_n = av; }
+                var r_n: i64 = 0;
+                if reachable.get(nxt) |rv| { r_n = rv; }
+                if ok_n != 0 and r_n == 0 {
+                    if reachable.at_mut(nxt) |var slot| { slot = 1; }
+                    if p_parent.at_mut(nxt) |var slot| { slot = cur; }
+                    if p_edge.at_mut(nxt) |var slot| { slot = e; }
+                    rq.push(var lv_r, nxt);
+                }
+                if g.edge_next.get(e) |nx| { e = nx; } else { e = -1; }
+            }
+        }
+    }
+
+    u = 0;
+    while u < n {
+        var r_u: i64 = 0;
+        if reachable.get(u) |rv| { r_u = rv; }
+        if r_u != 0 and !bitflags_get(enabled_bits, u) {
+            let env = build_packed_env(var lv_r, spec, prog.layout, const_vals, mutant_idx);
+            var dead_loop: i64 = -1;
+            let empty_cn = array::new<i64>(var lv_r);
+            let empty_ce = array::new<i64>(var lv_r);
+            let dead_tr = build_packed_liveness_lasso_trace(
+                var out_r, spec, prog.layout, env, mutant_idx, action_ov_idx, action_pdoms,
+                tbl1, tblw, var heap, lv, g, p_parent, p_edge, u, empty_cn, empty_ce, var dead_loop,
+            );
+            return LivenessResult {
+                name: string::from_bytes(var out_r, lv.name.as_bytes()),
+                passed: false,
+                incomplete: false,
+                is_deadlock: true,
+                loop_start: -1,
+                trace: move dead_tr,
+                reason: string::from_bytes(var out_r, "deadlock"),
+            };
+        }
+        u = u + 1;
+    }
+
+    var fair_anchor: i64 = -1;
+    var fair_cyc_nodes = array::new<i64>(var lv_r);
+    var fair_cyc_edges = array::new<i64>(var lv_r);
+    if find_packed_fair_bad_lasso(
+        var lv_r, g, node_depths, reachable, fair_actions, node_fair_en,
+        var fair_anchor, var fair_cyc_nodes, var fair_cyc_edges,
+    ) {
+        let env = build_packed_env(var lv_r, spec, prog.layout, const_vals, mutant_idx);
+        var loop_start: i64 = -1;
+        let tr = build_packed_liveness_lasso_trace(
+            var out_r, spec, prog.layout, env, mutant_idx, action_ov_idx, action_pdoms,
+            tbl1, tblw, var heap, lv, g, p_parent, p_edge, fair_anchor, fair_cyc_nodes, fair_cyc_edges, var loop_start,
+        );
+        return LivenessResult {
+            name: string::from_bytes(var out_r, lv.name.as_bytes()),
+            passed: false,
+            incomplete: false,
+            is_deadlock: false,
+            loop_start: loop_start,
+            trace: move tr,
+            reason: string::from_bytes(var out_r, "lasso counterexample"),
+        };
+    }
+
+    if truncated {
+        return LivenessResult {
+            name: string::from_bytes(var out_r, lv.name.as_bytes()),
+            passed: false,
+            incomplete: true,
+            is_deadlock: false,
+            loop_start: -1,
+            trace: array::new<TraceStep>(var out_r),
+            reason: string::from_bytes(var out_r, "incomplete: state space truncated"),
+        };
+    }
+
+    return LivenessResult {
+        name: string::from_bytes(var out_r, lv.name.as_bytes()),
+        passed: true,
+        incomplete: false,
+        is_deadlock: false,
+        loop_start: -1,
+        trace: array::new<TraceStep>(var out_r),
+        reason: string::new(var out_r),
+    };
+}
+
+struct BcBfsOutcome {
+    layout_supported: bool,
+    bc_compiled: bool,
+    fell_back: bool,
+    bail_to_generic: bool,
+    layout_words: i64,
+    report: ExploreReport,
+}
+
+fn empty_bc_outcome(
+    var r: mem::Region,
+    layout_supported: bool,
+    bc_compiled: bool,
+    fell_back: bool,
+    bail_to_generic: bool,
+) -> BcBfsOutcome {
+    return BcBfsOutcome {
+        layout_supported: layout_supported,
+        bc_compiled: bc_compiled,
+        fell_back: fell_back,
+        bail_to_generic: bail_to_generic,
+        layout_words: 0,
+        report: ExploreReport {
+            heap: new_val_heap(var r),
+            const_vals: array::new<i64>(var r),
+            distinct_states: 0,
+            nodes: array::new<StateNode>(var r),
+            edges: array::new<StateEdge>(var r),
+            total_edges: 0,
+            truncated: false,
+            eval_error: false,
+            eval_error_msg: string::new(var r),
+            inv_results: array::new<InvExploreResult>(var r),
+            reach_results: array::new<ReachResult>(var r),
+            liveness_results: array::new<LivenessResult>(var r),
+            mutant_results: array::new<MutantResult>(var r),
+        },
+    };
+}
+
+fn run_bfs_bc(
+    var r: mem::Region,
+    spec: ast::Spec,
+    mutant_idx: i64,
+    opts: ExploreOptions,
+    stop_on_fail_invs: array::Array<string::String>,
+) -> BcBfsOutcome {
+    var fell_back = false;
+    var bail_to_generic = false;
+    var layout_supported = false;
+    var bc_compiled = false;
+    var out_layout_words: i64 = 0;
+
+    var heap = new_val_heap(var r);
+    var const_vals = array::new<i64>(var r);
+    var nodes = array::new<StateNode>(var r);
+    var edges = array::new<StateEdge>(var r);
+    var total_edges: i64 = 0;
+    var distinct_states: i64 = 0;
+    var truncated = false;
+    var inv_results = array::with_capacity<InvExploreResult>(var r, spec.invariants.len());
+    var reach_results = array::with_capacity<ReachResult>(var r, spec.reaches.len());
+    var liveness_results = array::new<LivenessResult>(var r);
+
+    region init_r(mem::page_backing()) {
+        var init_heap = new_val_heap(var init_r);
+        let init_consts = resolve_consts_for_mutant_in_heap(var init_r, spec, mutant_idx, var init_heap);
+        var init_truncated = false;
+        var init_eval_err = init_heap.fault.len() > 0;
+
+        region bfs_r(mem::page_backing()) {
+            let init_cache = build_eval_cache(var bfs_r, spec);
+            let init_states = enumerate_init_states_core(var bfs_r, var init_r, spec, init_cache, init_consts, var init_heap, var init_truncated, var init_eval_err);
+            init_eval_err = init_eval_err or init_heap.fault.len() > 0;
+
+            if init_eval_err or init_states.len() == 0 {
+                fell_back = true;
+                bail_to_generic = true;
+            }
+
+            var layout = unsupported_layout(var bfs_r);
+            if !fell_back {
+                layout = analyze_state_layout(var bfs_r, spec, mutant_idx, init_consts, init_states, init_heap);
+                if !layout.supported {
+                    fell_back = true;
+                    bail_to_generic = true;
+                } else {
+                    layout_supported = true;
+                    out_layout_words = layout.words;
+                }
+            }
+
+            var action_ov_idx = array::with_capacity<i64>(var bfs_r, spec.actions.len());
+            var action_pdoms = array::with_capacity<ActionParamDomains>(var bfs_r, spec.actions.len());
+            if !fell_back {
+                var ci: i64 = 0;
+                while init_consts.get(ci) |cv| {
+                    const_vals.push(var r, cv);
+                    ci = ci + 1;
+                }
+
+                var fai: i64 = 0;
+                while spec.actions.at(fai) |act| {
+                    let ov_pos = find_mutant_action_override(spec, mutant_idx, act.name.as_bytes());
+                    if ov_pos >= 0 and mutant_idx >= 0 {
+                        if spec.mutants.at(mutant_idx) |mut_decl| {
+                            if mut_decl.override_actions.at(ov_pos) |oa| {
+                                let pd = build_action_param_domains(var init_r, var bfs_r, spec, oa, const_vals, var init_heap);
+                                action_pdoms.push(var bfs_r, move pd);
+                            }
+                        }
+                    } else {
+                        let pd = build_action_param_domains(var init_r, var bfs_r, spec, act, const_vals, var init_heap);
+                        action_pdoms.push(var bfs_r, move pd);
+                    }
+                    action_ov_idx.push(var bfs_r, ov_pos);
+                    fai = fai + 1;
+                }
+
+                if init_heap.fault.len() > 0 {
+                    fell_back = true;
+                    bail_to_generic = true;
+                }
+            }
+
+            if !fell_back {
+                let prog = compile_bc_program(var bfs_r, spec, move layout, const_vals, action_pdoms, mutant_idx);
+                if !prog.supported {
+                    fell_back = true;
+                    bail_to_generic = false;
+                } else {
+                    bc_compiled = true;
+
+                    var inv_passed_arr = array::with_capacity<bool>(var bfs_r, spec.invariants.len());
+                    var active_invs: i64 = 0;
+                    var ii: i64 = 0;
+                    while spec.invariants.at(ii) |inv| {
+                        let ir = InvExploreResult {
+                            name: string::from_bytes(var r, inv.name.as_bytes()),
+                            passed: true,
+                            trace: array::new<TraceStep>(var r),
+                            violated_action: string::new(var r),
+                            violated_post: array::new<i64>(var r),
+                        };
+                        inv_results.push(var r, move ir);
+                        inv_passed_arr.push(var bfs_r, true);
+                        if !inv.has_prime {
+                            active_invs = active_invs + 1;
+                        }
+                        ii = ii + 1;
+                    }
+
+                    var reach_done_arr = array::with_capacity<bool>(var bfs_r, spec.reaches.len());
+                    var active_reaches = spec.reaches.len();
+                    var ri: i64 = 0;
+                    while spec.reaches.at(ri) |rc| {
+                        let rr = ReachResult {
+                            name: string::from_bytes(var r, rc.name.as_bytes()),
+                            reached: false,
+                            depth: -1,
+                            trace: array::new<TraceStep>(var r),
+                        };
+                        reach_results.push(var r, move rr);
+                        reach_done_arr.push(var bfs_r, false);
+                        ri = ri + 1;
+                    }
+
+                    var need_deadlock = false;
+                    var need_liveness_graph = false;
+                    var lvi: i64 = 0;
+                    while spec.liveness.at(lvi) |lv| {
+                        need_deadlock = true;
+                        if lv.kind != ast::LivenessKind::NoDeadlock {
+                            need_liveness_graph = true;
+                        }
+                        lvi = lvi + 1;
+                    }
+
+                    let nslots = prog.layout.total_slots;
+                    let nwords = prog.layout.words;
+                    let is_1w = nwords == 1;
+                    let use_fast_1w = is_1w and !prog.has_prime_invs and !need_liveness_graph and !opts.record_graph and stop_on_fail_invs.len() == 0;
+                    let defer_check = stop_on_fail_invs.len() > 0;
+
+                    var pre_slots_arr = array::with_capacity<i64>(var bfs_r, nslots);
+                    var post_slots_arr = array::with_capacity<i64>(var bfs_r, nslots);
+                    var si: i64 = 0;
+                    while si < nslots {
+                        pre_slots_arr.push(var bfs_r, 0);
+                        post_slots_arr.push(var bfs_r, 0);
+                        si = si + 1;
+                    }
+                    var regs_arr = array::with_capacity<i64>(var bfs_r, prog.max_regs + 1);
+                    var rki: i64 = 0;
+                    while rki <= prog.max_regs {
+                        regs_arr.push(var bfs_r, 0);
+                        rki = rki + 1;
+                    }
+                    var inv_regs_arr = array::with_capacity<i64>(var bfs_r, prog.max_inv_regs + 1);
+                    rki = 0;
+                    while rki <= prog.max_inv_regs {
+                        inv_regs_arr.push(var bfs_r, 0);
+                        rki = rki + 1;
+                    }
+                    var cur_words_arr = array::with_capacity<u64>(var bfs_r, nwords);
+                    var post_words_arr = array::with_capacity<u64>(var bfs_r, nwords);
+                    var wi: i64 = 0;
+                    while wi < nwords {
+                        cur_words_arr.push(var bfs_r, 0);
+                        post_words_arr.push(var bfs_r, 0);
+                        wi = wi + 1;
+                    }
+
+                    var tables = PackedTables {
+                        tbl1: table1_new(if is_1w { spec.explore_max_states } else { 16 }),
+                        tblw: tablew_new(if !is_1w { nwords } else { 2 }, if !is_1w { spec.explore_max_states } else { 16 }),
+                        enabled_bits: bitflags_new(),
+                    };
+                    defer packed_tables_deinit(move tables);
+
+                    var gbfs = BcGeneralBfs {
+                        node_depths: array::new<u32>(var bfs_r),
+                        state_wmask: array::new<u64>(var bfs_r),
+                        node_en_lists: array::new<array::Array<i64>>(var bfs_r),
+                        fair_inst_map: map::new<[]u8, i64>(var bfs_r),
+                        all_from: array::new<i64>(var bfs_r),
+                        all_to: array::new<i64>(var bfs_r),
+                        all_act: array::new<i64>(var bfs_r),
+                        all_step: array::new<u32>(var bfs_r),
+                        num_fair_inst: 0,
+                    };
+
+                    truncated = init_truncated;
+                    var stop_now = false;
+                    var bail_kind: i64 = 0;
+
+                    var isi: i64 = 0;
+                    while init_states.at(isi) |st_raw| {
+                        var conv_ok = true;
+                        {
+                            let pre_mut = pre_slots_arr.as_mut_slice();
+                            convert_heap_state_to_packed(prog.layout, init_heap, st_raw, var pre_mut, var conv_ok);
+                        }
+                        if !conv_ok {
+                            bail_kind = 2;
+                            break;
+                        }
+                        var pack_ok = true;
+                        var is_new = false;
+                        var nid: i64 = -1;
+                        if is_1w {
+                            let p1 = pack_state_u64(prog.layout, pre_slots_arr.as_slice(), var pack_ok);
+                            if !pack_ok {
+                                bail_kind = 2;
+                                break;
+                            }
+                            nid = table1_find_or_insert(var tables.tbl1, p1, empty_u32, empty_u32, spec.explore_max_states, var is_new, var truncated);
+                        } else {
+                            {
+                                let tw_mut = cur_words_arr.as_mut_slice();
+                                pack_state_words(prog.layout, pre_slots_arr.as_slice(), var tw_mut, var pack_ok);
+                            }
+                            if !pack_ok {
+                                bail_kind = 2;
+                                break;
+                            }
+                            nid = tablew_find_or_insert(var tables.tblw, cur_words_arr.as_slice(), empty_u32, empty_u32, spec.explore_max_states, var is_new, var truncated);
+                        }
+                        if is_new and nid >= 0 {
+                            if defer_check {
+                                gbfs.state_wmask.push(var bfs_r, 0xffffffffffffffff);
+                            }
+                            if need_liveness_graph or opts.record_graph {
+                                gbfs.node_depths.push(var bfs_r, 0);
+                            }
+                            if need_liveness_graph {
+                                let empty_en = array::new<i64>(var bfs_r);
+                                gbfs.node_en_lists.push(var bfs_r, move empty_en);
+                            }
+                            if !defer_check {
+                                if active_invs > 0 {
+                                    let inv_regs_m = inv_regs_arr.as_mut_slice();
+                                    let inv_passed_m = inv_passed_arr.as_mut_slice();
+                                    bc_check_state_all_conjuncts(
+                                        var r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                                        tables.tbl1, tables.tblw, pre_slots_arr.as_slice(), nid, stop_on_fail_invs,
+                                        var inv_regs_m, var inv_passed_m, var active_invs, var heap, var inv_results, var stop_now, var bail_kind,
+                                    );
+                                    if bail_kind != 0 { break; }
+                                }
+                                if active_reaches > 0 {
+                                    let inv_regs_m = inv_regs_arr.as_mut_slice();
+                                    let reach_done_m = reach_done_arr.as_mut_slice();
+                                    bc_check_state_reaches(
+                                        var r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                                        tables.tbl1, tables.tblw, pre_slots_arr.as_slice(), nid,
+                                        var inv_regs_m, var reach_done_m, var active_reaches, var heap, var reach_results, var bail_kind,
+                                    );
+                                    if bail_kind != 0 { break; }
+                                }
+                            }
+                            if opts.record_graph and nid < opts.max_graph_nodes {
+                                let mat = materialize_packed_state_to_heap(var r, var bfs_r, prog.layout, pre_slots_arr.as_slice(), var heap);
+                                let sn = StateNode {
+                                    id: nid,
+                                    vals: move mat,
+                                    parent_id: -1,
+                                    action_label: string::from_bytes(var r, "init"),
+                                    depth: 0,
+                                    is_init: true,
+                                };
+                                nodes.push(var r, move sn);
+                            }
+                        }
+                        isi = isi + 1;
+                    }
+
+                    let init_count = if is_1w { tables.tbl1.states.len() } else { tables.tblw.count };
+
+                    if bail_kind == 0 and !stop_now {
+                        let cw_m = cur_words_arr.as_mut_slice();
+                        let pw_m = post_words_arr.as_mut_slice();
+                        let pre_m = pre_slots_arr.as_mut_slice();
+                        let post_m = post_slots_arr.as_mut_slice();
+                        let regs_m = regs_arr.as_mut_slice();
+                        let iregs_m = inv_regs_arr.as_mut_slice();
+                        let ipass_m = inv_passed_arr.as_mut_slice();
+                        let rdone_m = reach_done_arr.as_mut_slice();
+                        if use_fast_1w {
+                            run_bc_bfs_fast_1w(
+                                var r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                                need_deadlock, var tables, var pre_m, var post_m, var regs_m, var iregs_m,
+                                var ipass_m, var rdone_m, var active_invs, var active_reaches,
+                                var total_edges, var truncated, var bail_kind, var heap, var inv_results, var reach_results,
+                            );
+                        } else {
+                            run_bc_bfs_general(
+                                var r, var bfs_r, spec, prog, const_vals, mutant_idx, opts, stop_on_fail_invs,
+                                action_ov_idx, action_pdoms, need_deadlock, need_liveness_graph, init_count,
+                                var tables, var gbfs, var cw_m, var pw_m, var pre_m, var post_m,
+                                var regs_m, var iregs_m, var ipass_m, var rdone_m,
+                                var active_invs, var active_reaches, var total_edges, var truncated, var stop_now, var bail_kind,
+                                var heap, var nodes, var edges, var inv_results, var reach_results,
+                            );
+                        }
+                    }
+
+                    if bail_kind != 0 {
+                        fell_back = true;
+                        bail_to_generic = bail_kind == 2;
+                    } else {
+                        distinct_states = if is_1w { tables.tbl1.states.len() } else { tables.tblw.count };
+                        if distinct_states == 0 {
+                            var li: i64 = 0;
+                            while spec.liveness.at(li) |lv| {
+                                let lres = LivenessResult {
+                                    name: string::from_bytes(var r, lv.name.as_bytes()),
+                                    passed: false,
+                                    incomplete: true,
+                                    is_deadlock: false,
+                                    loop_start: -1,
+                                    trace: array::new<TraceStep>(var r),
+                                    reason: string::from_bytes(var r, "no initial states"),
+                                };
+                                liveness_results.push(var r, move lres);
+                                li = li + 1;
+                            }
+                        } else if need_deadlock and !need_liveness_graph and !stop_now {
+                            var li: i64 = 0;
+                            while spec.liveness.at(li) |lv| {
+                                var dead_u: i64 = -1;
+                                var u: i64 = 0;
+                                while u < distinct_states {
+                                    if !bitflags_get(tables.enabled_bits, u) {
+                                        dead_u = u;
+                                        break;
+                                    }
+                                    u = u + 1;
+                                }
+                                if dead_u >= 0 {
+                                    let tr = bc_build_trace(var r, spec, prog.layout, const_vals, mutant_idx, action_ov_idx, action_pdoms, tables.tbl1, tables.tblw, var heap, dead_u);
+                                    let lres = LivenessResult {
+                                        name: string::from_bytes(var r, lv.name.as_bytes()),
+                                        passed: false,
+                                        incomplete: false,
+                                        is_deadlock: true,
+                                        loop_start: -1,
+                                        trace: move tr,
+                                        reason: string::from_bytes(var r, "deadlock"),
+                                    };
+                                    liveness_results.push(var r, move lres);
+                                } else if truncated {
+                                    let lres = LivenessResult {
+                                        name: string::from_bytes(var r, lv.name.as_bytes()),
+                                        passed: false,
+                                        incomplete: true,
+                                        is_deadlock: false,
+                                        loop_start: -1,
+                                        trace: array::new<TraceStep>(var r),
+                                        reason: string::from_bytes(var r, "incomplete: state space truncated"),
+                                    };
+                                    liveness_results.push(var r, move lres);
+                                } else {
+                                    let lres = LivenessResult {
+                                        name: string::from_bytes(var r, lv.name.as_bytes()),
+                                        passed: true,
+                                        incomplete: false,
+                                        is_deadlock: false,
+                                        loop_start: -1,
+                                        trace: array::new<TraceStep>(var r),
+                                        reason: string::new(var r),
+                                    };
+                                    liveness_results.push(var r, move lres);
+                                }
+                                li = li + 1;
+                            }
+                        } else if need_liveness_graph and !stop_now {
+                            let num_fair_inst = gbfs.num_fair_inst;
+                            var fair_actions = array::with_capacity<i64>(var bfs_r, num_fair_inst);
+                            var fidx: i64 = 0;
+                            while fidx < num_fair_inst {
+                                fair_actions.push(var bfs_r, fidx);
+                                fidx = fidx + 1;
+                            }
+                            let total_fair_cells = distinct_states * num_fair_inst;
+                            var node_fair_en = array::with_capacity<i64>(var bfs_r, total_fair_cells);
+                            var fc: i64 = 0;
+                            while fc < total_fair_cells {
+                                node_fair_en.push(var bfs_r, 0);
+                                fc = fc + 1;
+                            }
+                            var nu: i64 = 0;
+                            while nu < distinct_states {
+                                if gbfs.node_en_lists.at(nu) |elist| {
+                                    var ek: i64 = 0;
+                                    while elist.get(ek) |fid| {
+                                        if fid >= 0 and fid < num_fair_inst {
+                                            if node_fair_en.at_mut(nu * num_fair_inst + fid) |var slot| { slot = 1; }
+                                        }
+                                        ek = ek + 1;
+                                    }
+                                }
+                                nu = nu + 1;
+                            }
+                            let adj = build_packed_adj_graph(var bfs_r, distinct_states, gbfs.all_from, gbfs.all_to, gbfs.all_act, gbfs.all_step);
+                            var li: i64 = 0;
+                            while spec.liveness.at(li) |lv| {
+                                if !fell_back {
+                                    region lv_r(mem::page_backing()) {
+                                        var lv_bail: i64 = 0;
+                                        let lres = check_single_liveness_bc(
+                                            var r, var lv_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                                            tables.tbl1, tables.tblw, gbfs.node_depths, adj, tables.enabled_bits, fair_actions, node_fair_en,
+                                            truncated, li, lv, var heap, var lv_bail,
+                                        );
+                                        if lv_bail != 0 {
+                                            fell_back = true;
+                                            bail_to_generic = lv_bail == 2;
+                                        } else {
+                                            liveness_results.push(var r, move lres);
+                                        }
+                                    }
+                                }
+                                li = li + 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if fell_back {
+        return empty_bc_outcome(var r, layout_supported, bc_compiled, true, bail_to_generic);
+    }
+
+    return BcBfsOutcome {
+        layout_supported: layout_supported,
+        bc_compiled: bc_compiled,
+        fell_back: false,
+        bail_to_generic: false,
+        layout_words: out_layout_words,
+        report: ExploreReport {
+            heap: move heap,
+            const_vals: move const_vals,
+            distinct_states: distinct_states,
+            nodes: move nodes,
+            edges: move edges,
+            total_edges: total_edges,
+            truncated: truncated,
+            eval_error: false,
+            eval_error_msg: string::new(var r),
+            inv_results: move inv_results,
+            reach_results: move reach_results,
+            liveness_results: move liveness_results,
+            mutant_results: array::new<MutantResult>(var r),
+        },
+    };
+}

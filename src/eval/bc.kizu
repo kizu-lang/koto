@@ -1,0 +1,3973 @@
+import koto::ast;
+import std::array;
+import std::mem;
+import std::string;
+
+pub enum BcOp {
+    Nop,
+    Halt,
+    Bailout,
+    ReturnReg,
+    ReturnImm,
+    LoadImm,
+    Move,
+    LoadConstTable,
+    LoadPre,
+    LoadPreIdx,
+    LoadPost,
+    LoadPostIdx,
+    SumPre,
+    SumPost,
+    ResetPost,
+    StorePost,
+    StorePostEncImm,
+    StorePostIdx,
+    Emit,
+    Neg,
+    Add,
+    AddImm,
+    Sub,
+    SubImm,
+    Mul,
+    MulImm,
+    Div,
+    DivImm,
+    Mod,
+    ModImm,
+    Not,
+    BitAnd,
+    BitAndImm,
+    BitOr,
+    BitOrImm,
+    BitAndNot,
+    CmpEq,
+    CmpNe,
+    CmpLt,
+    CmpLe,
+    CmpGt,
+    CmpGe,
+    CmpEqImm,
+    CmpNeImm,
+    CmpLtImm,
+    CmpLeImm,
+    CmpGtImm,
+    CmpGeImm,
+    SetHas,
+    SetAdd,
+    SetRemove,
+    SetSize,
+    SetSubset,
+    SetRange,
+    BitIterNext,
+    MapGet,
+    MapSet,
+    MapHas,
+    MapKeys,
+    MapEmptyCheck,
+    Jmp,
+    JmpIfFalse,
+    JmpIfTrue,
+    JmpIfEq,
+    JmpIfNe,
+    JmpIfLt,
+    JmpIfLe,
+    JmpIfGt,
+    JmpIfGe,
+    JmpIfEqImm,
+    JmpIfNeImm,
+    JmpIfLtImm,
+    JmpIfLeImm,
+    JmpIfGtImm,
+    JmpIfGeImm,
+    JmpIfBitSet,
+    JmpIfBitClear,
+    LoopIncLeImm,
+    CheckRangeLimit,
+}
+
+pub struct BcInst {
+    pub op: BcOp,
+    pub dst: u16,
+    pub a: u16,
+    pub b: u16,
+    pub c: u16,
+    pub aux: i32,
+    pub imm: i64,
+}
+
+pub enum BcMaskMode {
+    BySlot,
+    ByVar,
+    ConservativeAll,
+}
+
+pub struct BcSlotPack {
+    pub pack_kind: u8,
+    pub word_idx: i64,
+    pub bit_offset: u64,
+    pub set_shift: u64,
+    pub mask: u64,
+    pub min_val: i64,
+    pub max_enc: u64,
+    pub clear_mask: u64,
+    pub disallowed_mask: u64,
+}
+
+pub struct BcAction {
+    pub action_idx: i64,
+    pub code_start: i64,
+    pub code_len: i64,
+    pub num_regs: i64,
+    pub param_count: i64,
+    pub is_fair: bool,
+    pub write_mask: u64,
+    pub check_conj_start: i64,
+    pub check_conj_len: i64,
+}
+
+pub struct BcConjunct {
+    pub inv_idx: i64,
+    pub code_start: i64,
+    pub code_len: i64,
+    pub num_regs: i64,
+    pub read_mask: u64,
+}
+
+pub struct BcPrimeInv {
+    pub inv_idx: i64,
+    pub code_start: i64,
+    pub code_len: i64,
+    pub num_regs: i64,
+}
+
+pub struct BcExprFn {
+    pub prop_idx: i64,
+    pub code_start: i64,
+    pub code_len: i64,
+    pub num_regs: i64,
+}
+
+pub struct BcLivenessPred {
+    pub lv_idx: i64,
+    pub kind: ast::LivenessKind,
+    pub cond_a_start: i64,
+    pub cond_a_len: i64,
+    pub cond_a_regs: i64,
+    pub cond_b_start: i64,
+    pub cond_b_len: i64,
+    pub cond_b_regs: i64,
+}
+
+pub struct BcProgram {
+    pub supported: bool,
+    pub layout: StateLayout,
+    pub mask_mode: BcMaskMode,
+    pub set_base: i64,
+    pub max_regs: i64,
+    pub max_inv_regs: i64,
+    pub has_prime_invs: bool,
+    pub slot_packs: array::Array<BcSlotPack>,
+    pub pack_meta: array::Array<u64>,
+    pub pack_mask: array::Array<u64>,
+    pub pack_clear: array::Array<u64>,
+    pub pack_min: array::Array<i64>,
+    pub pack_limit: array::Array<u64>,
+    pub code: array::Array<BcInst>,
+    pub code_op: array::Array<u64>,
+    pub code_imm: array::Array<i64>,
+    pub param_table: array::Array<i64>,
+    pub actions: array::Array<BcAction>,
+    pub conjuncts: array::Array<BcConjunct>,
+    pub action_conjuncts: array::Array<i64>,
+    pub prime_invs: array::Array<BcPrimeInv>,
+    pub reaches: array::Array<BcExprFn>,
+    pub liveness_preds: array::Array<BcLivenessPred>,
+}
+
+struct BcLocal {
+    name: string::String,
+    reg: u16,
+    is_const: bool,
+    const_val: i64,
+    has_range: bool,
+    range_lo: i64,
+    range_hi: i64,
+}
+
+struct BcCompiler {
+    ok: bool,
+    set_base: i64,
+    next_reg: i64,
+    max_reg: i64,
+    scope_base: i64,
+    inline_depth: i64,
+    code: array::Array<BcInst>,
+    param_table: array::Array<i64>,
+    var_offsets: array::Array<i64>,
+    var_lens: array::Array<i64>,
+    const_vals: array::Array<i64>,
+    locals: array::Array<BcLocal>,
+    active_defs: array::Array<i64>,
+}
+
+fn bc_inst(op: BcOp, dst: u16, a: u16, b: u16, c: u16, aux: i32, imm: i64) -> BcInst {
+    return BcInst {
+        op: op,
+        dst: dst,
+        a: a,
+        b: b,
+        c: c,
+        aux: aux,
+        imm: imm,
+    };
+}
+
+fn bc_unsupported_program(var r: mem::Region, move layout: StateLayout) -> BcProgram {
+    return BcProgram {
+        supported: false,
+        layout: move layout,
+        mask_mode: BcMaskMode::ConservativeAll,
+        set_base: 0,
+        max_regs: 0,
+        max_inv_regs: 0,
+        has_prime_invs: false,
+        slot_packs: array::new<BcSlotPack>(var r),
+        pack_meta: array::new<u64>(var r),
+        pack_mask: array::new<u64>(var r),
+        pack_clear: array::new<u64>(var r),
+        pack_min: array::new<i64>(var r),
+        pack_limit: array::new<u64>(var r),
+        code: array::new<BcInst>(var r),
+        code_op: array::new<u64>(var r),
+        code_imm: array::new<i64>(var r),
+        param_table: array::new<i64>(var r),
+        actions: array::new<BcAction>(var r),
+        conjuncts: array::new<BcConjunct>(var r),
+        action_conjuncts: array::new<i64>(var r),
+        prime_invs: array::new<BcPrimeInv>(var r),
+        reaches: array::new<BcExprFn>(var r),
+        liveness_preds: array::new<BcLivenessPred>(var r),
+    };
+}
+
+fn bc_op_tag(op: BcOp) -> u64 {
+    match op {
+        Nop => return 0,
+        Halt => return 1,
+        Bailout => return 2,
+        ReturnReg => return 3,
+        ReturnImm => return 4,
+        LoadImm => return 5,
+        Move => return 6,
+        LoadConstTable => return 7,
+        LoadPre => return 8,
+        LoadPreIdx => return 9,
+        LoadPost => return 10,
+        LoadPostIdx => return 11,
+        SumPre => return 12,
+        SumPost => return 13,
+        ResetPost => return 14,
+        StorePost => return 15,
+        StorePostEncImm => return 16,
+        StorePostIdx => return 17,
+        Emit => return 18,
+        Neg => return 19,
+        Add => return 20,
+        AddImm => return 21,
+        Sub => return 22,
+        SubImm => return 23,
+        Mul => return 24,
+        MulImm => return 25,
+        Div => return 26,
+        DivImm => return 27,
+        Mod => return 28,
+        ModImm => return 29,
+        Not => return 30,
+        BitAnd => return 31,
+        BitAndImm => return 32,
+        BitOr => return 33,
+        BitOrImm => return 34,
+        BitAndNot => return 35,
+        CmpEq => return 36,
+        CmpNe => return 37,
+        CmpLt => return 38,
+        CmpLe => return 39,
+        CmpGt => return 40,
+        CmpGe => return 41,
+        CmpEqImm => return 42,
+        CmpNeImm => return 43,
+        CmpLtImm => return 44,
+        CmpLeImm => return 45,
+        CmpGtImm => return 46,
+        CmpGeImm => return 47,
+        SetHas => return 48,
+        SetAdd => return 49,
+        SetRemove => return 50,
+        SetSize => return 51,
+        SetSubset => return 52,
+        SetRange => return 53,
+        BitIterNext => return 54,
+        MapGet => return 55,
+        MapSet => return 56,
+        MapHas => return 57,
+        MapKeys => return 58,
+        MapEmptyCheck => return 59,
+        Jmp => return 60,
+        JmpIfFalse => return 61,
+        JmpIfTrue => return 62,
+        JmpIfEq => return 63,
+        JmpIfNe => return 64,
+        JmpIfLt => return 65,
+        JmpIfLe => return 66,
+        JmpIfGt => return 67,
+        JmpIfGe => return 68,
+        JmpIfEqImm => return 69,
+        JmpIfNeImm => return 70,
+        JmpIfLtImm => return 71,
+        JmpIfLeImm => return 72,
+        JmpIfGtImm => return 73,
+        JmpIfGeImm => return 74,
+        JmpIfBitSet => return 75,
+        JmpIfBitClear => return 76,
+        LoopIncLeImm => return 77,
+        CheckRangeLimit => return 78,
+    }
+}
+
+fn bc_encode_inst_word(inst: BcInst, var out_imm: i64) -> u64 {
+    let tag = bc_op_tag(inst.op);
+    var b_field = cast<u64>(inst.b);
+    out_imm = inst.imm;
+    if inst.op == BcOp::LoadPreIdx or inst.op == BcOp::LoadPostIdx or inst.op == BcOp::SumPre or inst.op == BcOp::SumPost {
+        b_field = cast<u64>(inst.c);
+    } else if inst.op == BcOp::StorePostIdx {
+        out_imm = cast<i64>(inst.c);
+    } else if inst.op == BcOp::MapSet {
+        out_imm = cast<i64>(inst.c);
+    }
+    let dst_u = cast<u64>(inst.dst) & 4095;
+    let a_u = cast<u64>(inst.a) & 4095;
+    let b_u = b_field & 4095;
+    let aux_u = cast<u64>(inst.aux) & 1048575;
+    return tag | (dst_u << 8) | (a_u << 20) | (b_u << 32) | (aux_u << 44);
+}
+
+fn build_slot_packs(var r: mem::Region, layout: StateLayout) -> array::Array<BcSlotPack> {
+    var out = array::with_capacity<BcSlotPack>(var r, layout.total_slots);
+    var i: i64 = 0;
+    while layout.slots.get(i) |sl| {
+        var pk: u8 = 0;
+        var mv: i64 = 0;
+        var me: u64 = sl.mask;
+        var dm: u64 = 0;
+        match sl.kind {
+            Bool => {
+                pk = 0;
+                mv = 0;
+                me = 1;
+            },
+            Enum => {
+                pk = 0;
+                mv = 0;
+                me = cast<u64>(sl.max_val);
+            },
+            BoundedInt => {
+                pk = 0;
+                mv = sl.min_val;
+                me = sl.mask;
+            },
+            FullInt => {
+                pk = 1;
+                mv = 0;
+                me = 0xffffffffffffffff;
+            },
+            BitSet => {
+                pk = 2;
+                mv = 0;
+                me = sl.mask;
+                dm = sl.set_allowed_mask ^ 0xffffffffffffffff;
+            },
+            PackedMap => {
+                pk = 3;
+                mv = 0;
+                me = sl.mask;
+                dm = sl.mask ^ 0xffffffffffffffff;
+            },
+        }
+        let cm: u64 = if sl.bit_width >= 64 {
+            0
+        } else {
+            (sl.mask << cast<u64>(sl.bit_offset)) ^ 0xffffffffffffffff
+        };
+        out.push(var r, BcSlotPack {
+            pack_kind: pk,
+            word_idx: sl.word_idx,
+            bit_offset: cast<u64>(sl.bit_offset),
+            set_shift: cast<u64>(sl.set_shift),
+            mask: sl.mask,
+            min_val: mv,
+            max_enc: me,
+            clear_mask: cm,
+            disallowed_mask: dm,
+        });
+        i = i + 1;
+    }
+    return move out;
+}
+
+fn try_encode_slot_const(sp: BcSlotPack, v: i64) -> ?u64 {
+    if sp.pack_kind == 0 {
+        if v < sp.min_val {
+            return null;
+        }
+        let enc = cast<u64>(v) - cast<u64>(sp.min_val);
+        if enc > sp.max_enc {
+            return null;
+        }
+        return enc << sp.bit_offset;
+    }
+    if sp.pack_kind == 1 {
+        return cast<u64>(v);
+    }
+    if sp.pack_kind == 2 {
+        let raw = cast<u64>(v);
+        if (raw & sp.disallowed_mask) != 0 {
+            return null;
+        }
+        let enc = (raw >> sp.set_shift) & sp.mask;
+        return enc << sp.bit_offset;
+    }
+    let raw = cast<u64>(v);
+    if (raw & sp.disallowed_mask) != 0 {
+        return null;
+    }
+    return raw << sp.bit_offset;
+}
+
+fn bc_alloc_reg(var c: BcCompiler) -> u16 {
+    let r = c.next_reg;
+    if r >= 4095 {
+        c.ok = false;
+        return 0;
+    }
+    c.next_reg = r + 1;
+    if c.next_reg > c.max_reg {
+        c.max_reg = c.next_reg;
+    }
+    return cast<u16>(r);
+}
+
+fn bc_emit(var sr: mem::Region, var c: BcCompiler in sr, inst: BcInst) -> i64 {
+    let pc = c.code.len();
+    if pc >= 200000 {
+        c.ok = false;
+        return pc;
+    }
+    c.code.push(var sr, inst);
+    return pc;
+}
+
+fn bc_patch_aux(var c: BcCompiler, pc: i64, target: i64) -> void {
+    if pc >= 0 and pc < c.code.len() {
+        if c.code.at_mut(pc) |var inst| {
+            inst.aux = cast<i32>(target);
+        }
+    }
+}
+
+fn bc_patch_aux_here(var c: BcCompiler, pc: i64) -> void {
+    let target = c.code.len();
+    bc_patch_aux(var c, pc, target);
+}
+
+fn bc_patch_all(var c: BcCompiler, patches: array::Array<i64>, target: i64) -> void {
+    var i: i64 = 0;
+    while patches.get(i) |pc| {
+        bc_patch_aux(var c, pc, target);
+        i = i + 1;
+    }
+}
+
+fn bc_patch_here(var c: BcCompiler, patches: array::Array<i64>) -> void {
+    let target = c.code.len();
+    bc_patch_all(var c, patches, target);
+}
+
+fn bc_lookup_local(c: BcCompiler, name: []u8) -> i64 {
+    if mem::len(name) == 0 or mem::equal_bytes(name, "_") {
+        return -1;
+    }
+    var i = c.locals.len() - 1;
+    while i >= c.scope_base {
+        if c.locals.at(i) |loc| {
+            if mem::equal_bytes(loc.name.as_bytes(), name) {
+                return i;
+            }
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn bc_push_local_reg(var sr: mem::Region, var c: BcCompiler in sr, name: []u8, reg: u16) -> void {
+    if mem::len(name) == 0 or mem::equal_bytes(name, "_") {
+        return;
+    }
+    let loc = BcLocal {
+        name: string::from_bytes(var sr, name),
+        reg: reg,
+        is_const: false,
+        const_val: 0,
+        has_range: false,
+        range_lo: 0,
+        range_hi: 0,
+    };
+    c.locals.push(var sr, move loc);
+}
+
+fn bc_push_local_reg_range(
+    var sr: mem::Region,
+    var c: BcCompiler in sr,
+    name: []u8,
+    reg: u16,
+    lo: i64,
+    hi: i64,
+) -> void {
+    if mem::len(name) == 0 or mem::equal_bytes(name, "_") {
+        return;
+    }
+    let loc = BcLocal {
+        name: string::from_bytes(var sr, name),
+        reg: reg,
+        is_const: false,
+        const_val: 0,
+        has_range: true,
+        range_lo: lo,
+        range_hi: hi,
+    };
+    c.locals.push(var sr, move loc);
+}
+
+fn bc_push_local_const(var sr: mem::Region, var c: BcCompiler in sr, name: []u8, val: i64) -> void {
+    if mem::len(name) == 0 or mem::equal_bytes(name, "_") {
+        return;
+    }
+    let loc = BcLocal {
+        name: string::from_bytes(var sr, name),
+        reg: 0,
+        is_const: true,
+        const_val: val,
+        has_range: true,
+        range_lo: val,
+        range_hi: val,
+    };
+    c.locals.push(var sr, move loc);
+}
+
+fn bc_expr_uses_name(spec: ast::Spec, eid: i64, name: []u8, depth: i64) -> bool {
+    if eid < 0 or depth > 32 {
+        return true;
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => return false,
+            BoolLit => return false,
+            EnumLit => return false,
+            SetEmpty => return false,
+            PrimeRef => return false,
+            Sum => return false,
+            VarRef => return mem::equal_bytes(nd.name.as_bytes(), name),
+            Index => return bc_expr_uses_name(spec, nd.a, name, depth + 1),
+            PrimeIndex => return bc_expr_uses_name(spec, nd.a, name, depth + 1),
+            Neg => return bc_expr_uses_name(spec, nd.a, name, depth + 1),
+            Not => return bc_expr_uses_name(spec, nd.a, name, depth + 1),
+            SetSize => return bc_expr_uses_name(spec, nd.a, name, depth + 1),
+            MapKeys => return bc_expr_uses_name(spec, nd.a, name, depth + 1),
+            MapEmpty => return bc_expr_uses_name(spec, nd.a, name, depth + 1),
+            Add => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            Sub => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            Mul => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            Div => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            Mod => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            Eq => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            Ne => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            Lt => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            Le => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            Gt => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            Ge => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            And => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            Or => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            Implies => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            SetHas => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            SetAdd => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            SetRemove => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            SetUnion => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            SetInter => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            SetDiff => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            SetSubset => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            SetRange => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            MapGet => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            MapHas => return bc_expr_uses_name(spec, nd.a, name, depth + 1) or bc_expr_uses_name(spec, nd.b, name, depth + 1),
+            Ite => {
+                return bc_expr_uses_name(spec, nd.a, name, depth + 1)
+                    or bc_expr_uses_name(spec, nd.b, name, depth + 1)
+                    or bc_expr_uses_name(spec, nd.c, name, depth + 1);
+            },
+            MapSet => {
+                return bc_expr_uses_name(spec, nd.a, name, depth + 1)
+                    or bc_expr_uses_name(spec, nd.b, name, depth + 1)
+                    or bc_expr_uses_name(spec, nd.c, name, depth + 1);
+            },
+            LetExpr => {
+                if bc_expr_uses_name(spec, nd.a, name, depth + 1) {
+                    return true;
+                }
+                if mem::equal_bytes(nd.name.as_bytes(), name) {
+                    return false;
+                }
+                return bc_expr_uses_name(spec, nd.b, name, depth + 1);
+            },
+            Forall => {
+                if nd.int_val != 0 {
+                    if bc_expr_uses_name(spec, nd.a, name, depth + 1)
+                        or bc_expr_uses_name(spec, nd.b, name, depth + 1) {
+                        return true;
+                    }
+                }
+                if mem::equal_bytes(nd.name.as_bytes(), name) {
+                    return false;
+                }
+                return bc_expr_uses_name(spec, nd.c, name, depth + 1);
+            },
+            Exists => {
+                if nd.int_val != 0 {
+                    if bc_expr_uses_name(spec, nd.a, name, depth + 1)
+                        or bc_expr_uses_name(spec, nd.b, name, depth + 1) {
+                        return true;
+                    }
+                }
+                if mem::equal_bytes(nd.name.as_bytes(), name) {
+                    return false;
+                }
+                return bc_expr_uses_name(spec, nd.c, name, depth + 1);
+            },
+            ForallColl => {
+                if bc_expr_uses_name(spec, nd.a, name, depth + 1) {
+                    return true;
+                }
+                if mem::equal_bytes(nd.name.as_bytes(), name) {
+                    return false;
+                }
+                return bc_expr_uses_name(spec, nd.b, name, depth + 1);
+            },
+            ExistsColl => {
+                if bc_expr_uses_name(spec, nd.a, name, depth + 1) {
+                    return true;
+                }
+                if mem::equal_bytes(nd.name.as_bytes(), name) {
+                    return false;
+                }
+                return bc_expr_uses_name(spec, nd.b, name, depth + 1);
+            },
+            _ => return true,
+        }
+    }
+    return true;
+}
+
+fn bc_expr_error_free(
+    spec: ast::Spec,
+    layout: StateLayout,
+    c: BcCompiler,
+    eid: i64,
+    depth: i64,
+) -> bool {
+    if eid < 0 or depth > 32 {
+        return false;
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => return true,
+            BoolLit => return true,
+            EnumLit => return true,
+            SetEmpty => return true,
+            VarRef => return true,
+            PrimeRef => return true,
+            Not => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1),
+            SetSize => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1),
+            Eq => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            Ne => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            Lt => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            Le => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            Gt => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            Ge => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            And => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            Or => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            Implies => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            SetHas => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            SetRemove => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            SetUnion => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            SetInter => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            SetDiff => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            SetSubset => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            MapGet => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            MapHas => return bc_expr_error_free(spec, layout, c, nd.a, depth + 1) and bc_expr_error_free(spec, layout, c, nd.b, depth + 1),
+            Ite => {
+                return bc_expr_error_free(spec, layout, c, nd.a, depth + 1)
+                    and bc_expr_error_free(spec, layout, c, nd.b, depth + 1)
+                    and bc_expr_error_free(spec, layout, c, nd.c, depth + 1);
+            },
+            Index => {
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi < 0 {
+                    return false;
+                }
+                var vlen: i64 = 0;
+                if c.var_lens.get(vi) |vl| { vlen = vl; }
+                if vlen <= 0 {
+                    return false;
+                }
+                if bc_try_eval_const(spec, layout, c, nd.a, 0) |k| {
+                    return k >= 0 and k < vlen;
+                }
+                if spec.exprs.at(nd.a) |ind| {
+                    if ind.kind == ast::ExprKind::VarRef {
+                        let li = bc_lookup_local(c, ind.name.as_bytes());
+                        if li >= 0 {
+                            if c.locals.at(li) |loc| {
+                                return loc.has_range and loc.range_lo >= 0 and loc.range_hi < vlen;
+                            }
+                        }
+                    }
+                }
+                return false;
+            },
+            _ => return false,
+        }
+    }
+    return false;
+}
+
+fn bc_pop_locals(var sr: mem::Region, var c: BcCompiler in sr, saved: i64) -> void {
+    while c.locals.len() > saved {
+        let _ = c.locals.pop();
+    }
+}
+
+fn bc_is_pow2_pos(v: i64) -> bool {
+    if v <= 0 {
+        return false;
+    }
+    let u = cast<u64>(v);
+    return (u & (u - 1)) == 0;
+}
+
+fn bc_try_eval_const_pure(spec: ast::Spec, eid: i64, const_vals: array::Array<i64>, depth: i64) -> ?i64 {
+    if eid < 0 or depth > 32 {
+        return null;
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => return nd.int_val,
+            BoolLit => return nd.int_val,
+            EnumLit => return nd.int_val,
+            SetEmpty => return 0,
+            VarRef => {
+                if ast::find_var(spec, nd.name.as_bytes()) >= 0 {
+                    return null;
+                }
+                let ci = ast::find_const(spec, nd.name.as_bytes());
+                if ci >= 0 {
+                    return const_vals.get(ci);
+                }
+                return null;
+            },
+            Not => {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |v| {
+                    return if v == 0 { 1 } else { 0 };
+                }
+                return null;
+            },
+            Neg => {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |v| {
+                    return ast::checked_int(ast::ExprKind::Neg, v, 0);
+                }
+                return null;
+            },
+            Add => {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |a| {
+                    if bc_try_eval_const_pure(spec, nd.b, const_vals, depth + 1) |b| {
+                        return ast::checked_int(ast::ExprKind::Add, a, b);
+                    }
+                }
+                return null;
+            },
+            Sub => {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |a| {
+                    if bc_try_eval_const_pure(spec, nd.b, const_vals, depth + 1) |b| {
+                        return ast::checked_int(ast::ExprKind::Sub, a, b);
+                    }
+                }
+                return null;
+            },
+            Mul => {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |a| {
+                    if bc_try_eval_const_pure(spec, nd.b, const_vals, depth + 1) |b| {
+                        return ast::checked_int(ast::ExprKind::Mul, a, b);
+                    }
+                }
+                return null;
+            },
+            Div => {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |a| {
+                    if bc_try_eval_const_pure(spec, nd.b, const_vals, depth + 1) |b| {
+                        return ast::checked_int(ast::ExprKind::Div, a, b);
+                    }
+                }
+                return null;
+            },
+            Mod => {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |a| {
+                    if bc_try_eval_const_pure(spec, nd.b, const_vals, depth + 1) |b| {
+                        return ast::checked_int(ast::ExprKind::Mod, a, b);
+                    }
+                }
+                return null;
+            },
+            _ => return null,
+        }
+    }
+    return null;
+}
+
+fn bc_try_eval_const(
+    spec: ast::Spec,
+    layout: StateLayout,
+    c: BcCompiler,
+    eid: i64,
+    depth: i64,
+) -> ?i64 {
+    if eid < 0 or depth > 32 {
+        return null;
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => return nd.int_val,
+            BoolLit => return nd.int_val,
+            EnumLit => return nd.int_val,
+            SetEmpty => return 0,
+            VarRef => {
+                let li = bc_lookup_local(c, nd.name.as_bytes());
+                if li >= 0 {
+                    if c.locals.at(li) |loc| {
+                        if loc.is_const {
+                            return loc.const_val;
+                        }
+                    }
+                    return null;
+                }
+                if ast::find_var(spec, nd.name.as_bytes()) >= 0 {
+                    return null;
+                }
+                let ci = ast::find_const(spec, nd.name.as_bytes());
+                if ci >= 0 {
+                    return c.const_vals.get(ci);
+                }
+                return null;
+            },
+            Not => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |v| {
+                    return if v == 0 { 1 } else { 0 };
+                }
+                return null;
+            },
+            Neg => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |v| {
+                    return ast::checked_int(ast::ExprKind::Neg, v, 0);
+                }
+                return null;
+            },
+            Add => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return ast::checked_int(ast::ExprKind::Add, a, b);
+                    }
+                }
+                return null;
+            },
+            Sub => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return ast::checked_int(ast::ExprKind::Sub, a, b);
+                    }
+                }
+                return null;
+            },
+            Mul => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return ast::checked_int(ast::ExprKind::Mul, a, b);
+                    }
+                }
+                return null;
+            },
+            Div => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return ast::checked_int(ast::ExprKind::Div, a, b);
+                    }
+                }
+                return null;
+            },
+            Mod => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return ast::checked_int(ast::ExprKind::Mod, a, b);
+                    }
+                }
+                return null;
+            },
+            Eq => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return if a == b { 1 } else { 0 };
+                    }
+                }
+                return null;
+            },
+            Ne => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return if a != b { 1 } else { 0 };
+                    }
+                }
+                return null;
+            },
+            Lt => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return if a < b { 1 } else { 0 };
+                    }
+                }
+                return null;
+            },
+            Le => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return if a <= b { 1 } else { 0 };
+                    }
+                }
+                return null;
+            },
+            Gt => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return if a > b { 1 } else { 0 };
+                    }
+                }
+                return null;
+            },
+            Ge => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return if a >= b { 1 } else { 0 };
+                    }
+                }
+                return null;
+            },
+            And => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if a == 0 {
+                        return 0;
+                    }
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return if b != 0 { 1 } else { 0 };
+                    }
+                }
+                return null;
+            },
+            Or => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if a != 0 {
+                        return 1;
+                    }
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return if b != 0 { 1 } else { 0 };
+                    }
+                }
+                return null;
+            },
+            Implies => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |a| {
+                    if a == 0 {
+                        return 1;
+                    }
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |b| {
+                        return if b != 0 { 1 } else { 0 };
+                    }
+                }
+                return null;
+            },
+            Ite => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |cond| {
+                    if cond != 0 {
+                        return bc_try_eval_const(spec, layout, c, nd.b, depth + 1);
+                    }
+                    return bc_try_eval_const(spec, layout, c, nd.c, depth + 1);
+                }
+                return null;
+            },
+            SetOf => {
+                var s: i64 = 0;
+                var ov = false;
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        if bc_try_eval_const(spec, layout, c, aid, depth + 1) |ev| {
+                            s = packed_set_add(c.set_base, s, ev, var ov);
+                            if ov {
+                                return null;
+                            }
+                        } else {
+                            return null;
+                        }
+                    } else {
+                        return null;
+                    }
+                    k = k + 1;
+                }
+                return s;
+            },
+            SetRange => {
+                if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |lo| {
+                    if bc_try_eval_const(spec, layout, c, nd.b, depth + 1) |hi| {
+                        if ast::range_too_wide(lo, hi, 4095) {
+                            return null;
+                        }
+                        var ov = false;
+                        let s = packed_set_range(c.set_base, lo, hi, var ov);
+                        if ov {
+                            return null;
+                        }
+                        return s;
+                    }
+                }
+                return null;
+            },
+            MapPartialEmpty => {
+                if layout.expr_map_schema.get(eid) |ms| {
+                    if layout.map_schemas.get(ms) |schema| {
+                        if schema.partial {
+                            return 0;
+                        }
+                    }
+                }
+                return null;
+            },
+            MapEmpty => {
+                if layout.expr_map_schema.get(eid) |ms| {
+                    if layout.map_schemas.get(ms) |schema| {
+                        if !schema.partial {
+                            if bc_try_eval_const(spec, layout, c, nd.a, depth + 1) |dv| {
+                                if dv == schema.default_val {
+                                    return cast<i64>(schema.empty_packed);
+                                }
+                            }
+                        }
+                    }
+                }
+                return null;
+            },
+            _ => return null,
+        }
+    }
+    return null;
+}
+
+fn bc_mask_for_var(
+    mode: BcMaskMode,
+    var_offsets: array::Array<i64>,
+    var_lens: array::Array<i64>,
+    vi: i64,
+    const_idx: ?i64,
+) -> u64 {
+    if vi < 0 {
+        return 0;
+    }
+    match mode {
+        ConservativeAll => return 0xffffffffffffffff,
+        ByVar => {
+            if vi >= 64 {
+                return 0xffffffffffffffff;
+            }
+            return cast<u64>(1) << cast<u64>(vi);
+        },
+        BySlot => {
+            var off: i64 = 0;
+            var ln: i64 = 0;
+            if var_offsets.get(vi) |o| { off = o; }
+            if var_lens.get(vi) |l| { ln = l; }
+            let cnt = if ln > 0 { ln } else { 1 };
+            if off < 0 or off + cnt > 64 {
+                return 0xffffffffffffffff;
+            }
+            if cnt == 1 {
+                return cast<u64>(1) << cast<u64>(off);
+            }
+            if const_idx |k| {
+                if k >= 0 and k < cnt {
+                    return cast<u64>(1) << cast<u64>(off + k);
+                }
+            }
+            return mask_for_bits(cnt) << cast<u64>(off);
+        },
+    }
+}
+
+fn bc_name_in_slice(names: array::Array<string::String>, start: i64, name: []u8) -> bool {
+    var i = names.len() - 1;
+    while i >= start {
+        if names.at(i) |s| {
+            if mem::equal_bytes(s.as_bytes(), name) {
+                return true;
+            }
+        }
+        i = i - 1;
+    }
+    return false;
+}
+
+fn bc_compute_expr_read_mask(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    eid: i64,
+    mode: BcMaskMode,
+    var_offsets: array::Array<i64>,
+    var_lens: array::Array<i64>,
+    const_vals: array::Array<i64>,
+    var local_names: array::Array<string::String> in sr,
+    scope_base: i64,
+    depth: i64,
+) -> u64 {
+    if eid < 0 {
+        return 0;
+    }
+    if depth > 64 {
+        return 0xffffffffffffffff;
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => return 0,
+            BoolLit => return 0,
+            EnumLit => return 0,
+            SetEmpty => return 0,
+            MapPartialEmpty => return 0,
+            VarRef => {
+                if bc_name_in_slice(local_names, scope_base, nd.name.as_bytes()) {
+                    return 0;
+                }
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                return bc_mask_for_var(mode, var_offsets, var_lens, vi, null);
+            },
+            PrimeRef => {
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                return bc_mask_for_var(mode, var_offsets, var_lens, vi, null);
+            },
+            Index => {
+                let m_idx = bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                var cidx: ?i64 = null;
+                if local_names.len() == scope_base {
+                    cidx = bc_try_eval_const_pure(spec, nd.a, const_vals, 0);
+                }
+                return m_idx | bc_mask_for_var(mode, var_offsets, var_lens, vi, cidx);
+            },
+            PrimeIndex => {
+                let m_idx = bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                var cidx: ?i64 = null;
+                if local_names.len() == scope_base {
+                    cidx = bc_try_eval_const_pure(spec, nd.a, const_vals, 0);
+                }
+                return m_idx | bc_mask_for_var(mode, var_offsets, var_lens, vi, cidx);
+            },
+            Sum => {
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                return bc_mask_for_var(mode, var_offsets, var_lens, vi, null);
+            },
+            Call => {
+                var acc: u64 = 0;
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        acc = acc | bc_compute_expr_read_mask(var sr, spec, aid, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                let df = ast::find_def(spec, nd.name.as_bytes());
+                if df >= 0 {
+                    if spec.defs.at(df) |dd| {
+                        if dd.is_rec {
+                            return 0xffffffffffffffff;
+                        }
+                        let saved = local_names.len();
+                        var pi: i64 = 0;
+                        while dd.params.at(pi) |pm| {
+                            let ps = string::from_bytes(var sr, pm.name.as_bytes());
+                            local_names.push(var sr, move ps);
+                            pi = pi + 1;
+                        }
+                        acc = acc | bc_compute_expr_read_mask(var sr, spec, dd.body_expr, mode, var_offsets, var_lens, const_vals, var local_names, saved, depth + 1);
+                        while local_names.len() > saved { let _ = local_names.pop(); }
+                    }
+                }
+                return acc;
+            },
+            SetOf => {
+                var acc: u64 = 0;
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        acc = acc | bc_compute_expr_read_mask(var sr, spec, aid, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                return acc;
+            },
+            MapOf => {
+                var acc: u64 = 0;
+                var k: i64 = 0;
+                while k < nd.b * 2 {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        acc = acc | bc_compute_expr_read_mask(var sr, spec, aid, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                return acc;
+            },
+            LetExpr => {
+                let ma = bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                let saved = local_names.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                local_names.push(var sr, move ns);
+                let mb = bc_compute_expr_read_mask(var sr, spec, nd.b, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                while local_names.len() > saved { let _ = local_names.pop(); }
+                return ma | mb;
+            },
+            Forall => {
+                var acc: u64 = 0;
+                if nd.int_val != 0 {
+                    acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                    acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.b, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                }
+                let saved = local_names.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                local_names.push(var sr, move ns);
+                acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.c, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                while local_names.len() > saved { let _ = local_names.pop(); }
+                return acc;
+            },
+            Exists => {
+                var acc: u64 = 0;
+                if nd.int_val != 0 {
+                    acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                    acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.b, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                }
+                let saved = local_names.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                local_names.push(var sr, move ns);
+                acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.c, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                while local_names.len() > saved { let _ = local_names.pop(); }
+                return acc;
+            },
+            Count => {
+                var acc: u64 = 0;
+                if nd.int_val != 0 {
+                    acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                    acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.b, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                }
+                let saved = local_names.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                local_names.push(var sr, move ns);
+                acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.c, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                while local_names.len() > saved { let _ = local_names.pop(); }
+                return acc;
+            },
+            ForallColl => {
+                var acc = bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                let saved = local_names.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                local_names.push(var sr, move ns);
+                acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.c, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                while local_names.len() > saved { let _ = local_names.pop(); }
+                return acc;
+            },
+            ExistsColl => {
+                var acc = bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                let saved = local_names.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                local_names.push(var sr, move ns);
+                acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.c, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                while local_names.len() > saved { let _ = local_names.pop(); }
+                return acc;
+            },
+            CollFold => {
+                var acc = bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.b, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                let saved = local_names.len();
+                let ns1 = string::from_bytes(var sr, nd.name.as_bytes());
+                let ns2 = string::from_bytes(var sr, nd.enum_variant.as_bytes());
+                local_names.push(var sr, move ns1);
+                local_names.push(var sr, move ns2);
+                acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.c, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                while local_names.len() > saved { let _ = local_names.pop(); }
+                return acc;
+            },
+            CollMap => {
+                var acc = bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                let saved = local_names.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                local_names.push(var sr, move ns);
+                acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.c, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                while local_names.len() > saved { let _ = local_names.pop(); }
+                return acc;
+            },
+            CollFilter => {
+                var acc = bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                let saved = local_names.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                local_names.push(var sr, move ns);
+                acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.c, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                while local_names.len() > saved { let _ = local_names.pop(); }
+                return acc;
+            },
+            Match => {
+                var acc = bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                var k: i64 = 0;
+                while k < nd.c {
+                    if spec.match_arms.at(nd.b + k) |arm| {
+                        if !arm.is_wildcard {
+                            acc = acc | bc_compute_expr_read_mask(var sr, spec, arm.pat_expr, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                        }
+                        acc = acc | bc_compute_expr_read_mask(var sr, spec, arm.body_expr, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                return acc;
+            },
+            _ => {
+                var acc = bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.b, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                acc = acc | bc_compute_expr_read_mask(var sr, spec, nd.c, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
+                return acc;
+            },
+        }
+    }
+    return 0;
+}
+
+fn bc_compute_stmt_write_mask(
+    spec: ast::Spec,
+    sid: i64,
+    mode: BcMaskMode,
+    var_offsets: array::Array<i64>,
+    var_lens: array::Array<i64>,
+    const_vals: array::Array<i64>,
+    depth: i64,
+) -> u64 {
+    if sid < 0 {
+        return 0;
+    }
+    if depth > 64 {
+        return 0xffffffffffffffff;
+    }
+    if spec.stmts.at(sid) |st| {
+        match st.kind {
+            Assign => {
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                return bc_mask_for_var(mode, var_offsets, var_lens, vi, null);
+            },
+            AssignIndex => {
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                let cidx = bc_try_eval_const_pure(spec, st.index_expr, const_vals, 0);
+                return bc_mask_for_var(mode, var_offsets, var_lens, vi, cidx);
+            },
+            IfBranch => {
+                var acc: u64 = 0;
+                var k: i64 = 0;
+                while k < st.then_len {
+                    if spec.stmt_lists.get(st.then_start + k) |sub| {
+                        acc = acc | bc_compute_stmt_write_mask(spec, sub, mode, var_offsets, var_lens, const_vals, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                k = 0;
+                while k < st.else_len {
+                    if spec.stmt_lists.get(st.else_start + k) |sub| {
+                        acc = acc | bc_compute_stmt_write_mask(spec, sub, mode, var_offsets, var_lens, const_vals, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                return acc;
+            },
+            Require => return 0,
+            Assert => return 0,
+            LetBind => return 0,
+            _ => return 0xffffffffffffffff,
+        }
+    }
+    return 0;
+}
+
+fn bc_stmt_can_write(spec: ast::Spec, sid: i64, depth: i64) -> bool {
+    if sid < 0 or depth > 64 {
+        return true;
+    }
+    if spec.stmts.at(sid) |st| {
+        match st.kind {
+            Assign => return true,
+            AssignIndex => return true,
+            IfBranch => {
+                var k: i64 = 0;
+                while k < st.then_len {
+                    if spec.stmt_lists.get(st.then_start + k) |sub| {
+                        if bc_stmt_can_write(spec, sub, depth + 1) { return true; }
+                    }
+                    k = k + 1;
+                }
+                k = 0;
+                while k < st.else_len {
+                    if spec.stmt_lists.get(st.else_start + k) |sub| {
+                        if bc_stmt_can_write(spec, sub, depth + 1) { return true; }
+                    }
+                    k = k + 1;
+                }
+                return false;
+            },
+            Require => return false,
+            Assert => return false,
+            LetBind => return false,
+            _ => return true,
+        }
+    }
+    return false;
+}
+
+fn bc_expr_max_param(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    eid: i64,
+    params: array::Array<ast::VarDecl>,
+    var shadowed: array::Array<string::String> in sr,
+    depth: i64,
+) -> i64 {
+    let np = params.len();
+    if eid < 0 {
+        return -1;
+    }
+    if depth > 64 {
+        return np;
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => return -1,
+            BoolLit => return -1,
+            EnumLit => return -1,
+            SetEmpty => return -1,
+            MapPartialEmpty => return -1,
+            Sum => return -1,
+            PrimeRef => return -1,
+            VarRef => {
+                let nb = nd.name.as_bytes();
+                if bc_name_in_slice(shadowed, 0, nb) {
+                    return -1;
+                }
+                var pi = np - 1;
+                while pi >= 0 {
+                    if params.at(pi) |pm| {
+                        if mem::equal_bytes(pm.name.as_bytes(), nb) {
+                            return pi;
+                        }
+                    }
+                    pi = pi - 1;
+                }
+                return -1;
+            },
+            Call => {
+                var mx: i64 = -1;
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        let m = bc_expr_max_param(var sr, spec, aid, params, var shadowed, depth + 1);
+                        if m > mx { mx = m; }
+                    }
+                    k = k + 1;
+                }
+                return mx;
+            },
+            SetOf => {
+                var mx: i64 = -1;
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        let m = bc_expr_max_param(var sr, spec, aid, params, var shadowed, depth + 1);
+                        if m > mx { mx = m; }
+                    }
+                    k = k + 1;
+                }
+                return mx;
+            },
+            MapOf => {
+                var mx: i64 = -1;
+                var k: i64 = 0;
+                while k < nd.b * 2 {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        let m = bc_expr_max_param(var sr, spec, aid, params, var shadowed, depth + 1);
+                        if m > mx { mx = m; }
+                    }
+                    k = k + 1;
+                }
+                return mx;
+            },
+            LetExpr => {
+                var mx = bc_expr_max_param(var sr, spec, nd.a, params, var shadowed, depth + 1);
+                let saved = shadowed.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                shadowed.push(var sr, move ns);
+                let mb = bc_expr_max_param(var sr, spec, nd.b, params, var shadowed, depth + 1);
+                while shadowed.len() > saved { let _ = shadowed.pop(); }
+                return if mb > mx { mb } else { mx };
+            },
+            Forall => {
+                var mx: i64 = -1;
+                if nd.int_val != 0 {
+                    let ma = bc_expr_max_param(var sr, spec, nd.a, params, var shadowed, depth + 1);
+                    let mb = bc_expr_max_param(var sr, spec, nd.b, params, var shadowed, depth + 1);
+                    if ma > mx { mx = ma; }
+                    if mb > mx { mx = mb; }
+                }
+                let saved = shadowed.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                shadowed.push(var sr, move ns);
+                let mc = bc_expr_max_param(var sr, spec, nd.c, params, var shadowed, depth + 1);
+                while shadowed.len() > saved { let _ = shadowed.pop(); }
+                return if mc > mx { mc } else { mx };
+            },
+            Exists => {
+                var mx: i64 = -1;
+                if nd.int_val != 0 {
+                    let ma = bc_expr_max_param(var sr, spec, nd.a, params, var shadowed, depth + 1);
+                    let mb = bc_expr_max_param(var sr, spec, nd.b, params, var shadowed, depth + 1);
+                    if ma > mx { mx = ma; }
+                    if mb > mx { mx = mb; }
+                }
+                let saved = shadowed.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                shadowed.push(var sr, move ns);
+                let mc = bc_expr_max_param(var sr, spec, nd.c, params, var shadowed, depth + 1);
+                while shadowed.len() > saved { let _ = shadowed.pop(); }
+                return if mc > mx { mc } else { mx };
+            },
+            Count => {
+                var mx: i64 = -1;
+                if nd.int_val != 0 {
+                    let ma = bc_expr_max_param(var sr, spec, nd.a, params, var shadowed, depth + 1);
+                    let mb = bc_expr_max_param(var sr, spec, nd.b, params, var shadowed, depth + 1);
+                    if ma > mx { mx = ma; }
+                    if mb > mx { mx = mb; }
+                }
+                let saved = shadowed.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                shadowed.push(var sr, move ns);
+                let mc = bc_expr_max_param(var sr, spec, nd.c, params, var shadowed, depth + 1);
+                while shadowed.len() > saved { let _ = shadowed.pop(); }
+                return if mc > mx { mc } else { mx };
+            },
+            ForallColl => {
+                var mx = bc_expr_max_param(var sr, spec, nd.a, params, var shadowed, depth + 1);
+                let saved = shadowed.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                shadowed.push(var sr, move ns);
+                let mc = bc_expr_max_param(var sr, spec, nd.c, params, var shadowed, depth + 1);
+                while shadowed.len() > saved { let _ = shadowed.pop(); }
+                return if mc > mx { mc } else { mx };
+            },
+            ExistsColl => {
+                var mx = bc_expr_max_param(var sr, spec, nd.a, params, var shadowed, depth + 1);
+                let saved = shadowed.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                shadowed.push(var sr, move ns);
+                let mc = bc_expr_max_param(var sr, spec, nd.c, params, var shadowed, depth + 1);
+                while shadowed.len() > saved { let _ = shadowed.pop(); }
+                return if mc > mx { mc } else { mx };
+            },
+            CollFold => {
+                var mx = bc_expr_max_param(var sr, spec, nd.a, params, var shadowed, depth + 1);
+                let mb = bc_expr_max_param(var sr, spec, nd.b, params, var shadowed, depth + 1);
+                if mb > mx { mx = mb; }
+                let saved = shadowed.len();
+                let ns1 = string::from_bytes(var sr, nd.name.as_bytes());
+                let ns2 = string::from_bytes(var sr, nd.enum_variant.as_bytes());
+                shadowed.push(var sr, move ns1);
+                shadowed.push(var sr, move ns2);
+                let mc = bc_expr_max_param(var sr, spec, nd.c, params, var shadowed, depth + 1);
+                while shadowed.len() > saved { let _ = shadowed.pop(); }
+                return if mc > mx { mc } else { mx };
+            },
+            CollMap => {
+                var mx = bc_expr_max_param(var sr, spec, nd.a, params, var shadowed, depth + 1);
+                let saved = shadowed.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                shadowed.push(var sr, move ns);
+                let mc = bc_expr_max_param(var sr, spec, nd.c, params, var shadowed, depth + 1);
+                while shadowed.len() > saved { let _ = shadowed.pop(); }
+                return if mc > mx { mc } else { mx };
+            },
+            CollFilter => {
+                var mx = bc_expr_max_param(var sr, spec, nd.a, params, var shadowed, depth + 1);
+                let saved = shadowed.len();
+                let ns = string::from_bytes(var sr, nd.name.as_bytes());
+                shadowed.push(var sr, move ns);
+                let mc = bc_expr_max_param(var sr, spec, nd.c, params, var shadowed, depth + 1);
+                while shadowed.len() > saved { let _ = shadowed.pop(); }
+                return if mc > mx { mc } else { mx };
+            },
+            Match => {
+                var mx = bc_expr_max_param(var sr, spec, nd.a, params, var shadowed, depth + 1);
+                var k: i64 = 0;
+                while k < nd.c {
+                    if spec.match_arms.at(nd.b + k) |arm| {
+                        if !arm.is_wildcard {
+                            let mp = bc_expr_max_param(var sr, spec, arm.pat_expr, params, var shadowed, depth + 1);
+                            if mp > mx { mx = mp; }
+                        }
+                        let mb = bc_expr_max_param(var sr, spec, arm.body_expr, params, var shadowed, depth + 1);
+                        if mb > mx { mx = mb; }
+                    }
+                    k = k + 1;
+                }
+                return mx;
+            },
+            _ => {
+                var mx = bc_expr_max_param(var sr, spec, nd.a, params, var shadowed, depth + 1);
+                let mb = bc_expr_max_param(var sr, spec, nd.b, params, var shadowed, depth + 1);
+                let mc = bc_expr_max_param(var sr, spec, nd.c, params, var shadowed, depth + 1);
+                if mb > mx { mx = mb; }
+                if mc > mx { mx = mc; }
+                return mx;
+            },
+        }
+    }
+    return -1;
+}
+
+fn bc_collect_conjuncts(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    eid: i64,
+    var out: array::Array<i64> in sr,
+    depth: i64,
+) -> void {
+    if depth < 64 and eid >= 0 {
+        if spec.exprs.at(eid) |nd| {
+            if nd.kind == ast::ExprKind::And {
+                bc_collect_conjuncts(var sr, spec, nd.a, var out, depth + 1);
+                bc_collect_conjuncts(var sr, spec, nd.b, var out, depth + 1);
+                return;
+            }
+        }
+    }
+    out.push(var sr, eid);
+}
+
+fn bc_cmp_jmp_op(kind: ast::ExprKind, jump_if_true: bool, imm_mode: bool) -> BcOp {
+    match kind {
+        Eq => {
+            if jump_if_true {
+                return if imm_mode { BcOp::JmpIfEqImm } else { BcOp::JmpIfEq };
+            }
+            return if imm_mode { BcOp::JmpIfNeImm } else { BcOp::JmpIfNe };
+        },
+        Ne => {
+            if jump_if_true {
+                return if imm_mode { BcOp::JmpIfNeImm } else { BcOp::JmpIfNe };
+            }
+            return if imm_mode { BcOp::JmpIfEqImm } else { BcOp::JmpIfEq };
+        },
+        Lt => {
+            if jump_if_true {
+                return if imm_mode { BcOp::JmpIfLtImm } else { BcOp::JmpIfLt };
+            }
+            return if imm_mode { BcOp::JmpIfGeImm } else { BcOp::JmpIfGe };
+        },
+        Le => {
+            if jump_if_true {
+                return if imm_mode { BcOp::JmpIfLeImm } else { BcOp::JmpIfLe };
+            }
+            return if imm_mode { BcOp::JmpIfGtImm } else { BcOp::JmpIfGt };
+        },
+        Gt => {
+            if jump_if_true {
+                return if imm_mode { BcOp::JmpIfGtImm } else { BcOp::JmpIfGt };
+            }
+            return if imm_mode { BcOp::JmpIfLeImm } else { BcOp::JmpIfLe };
+        },
+        Ge => {
+            if jump_if_true {
+                return if imm_mode { BcOp::JmpIfGeImm } else { BcOp::JmpIfGe };
+            }
+            return if imm_mode { BcOp::JmpIfLtImm } else { BcOp::JmpIfLt };
+        },
+        _ => return BcOp::Nop,
+    }
+}
+
+fn bc_flip_cmp_kind(kind: ast::ExprKind) -> ast::ExprKind {
+    match kind {
+        Eq => return ast::ExprKind::Eq,
+        Ne => return ast::ExprKind::Ne,
+        Lt => return ast::ExprKind::Gt,
+        Le => return ast::ExprKind::Ge,
+        Gt => return ast::ExprKind::Lt,
+        Ge => return ast::ExprKind::Le,
+        _ => return kind,
+    }
+}
+
+fn bc_is_cmp_kind(kind: ast::ExprKind) -> bool {
+    return kind == ast::ExprKind::Eq
+        or kind == ast::ExprKind::Ne
+        or kind == ast::ExprKind::Lt
+        or kind == ast::ExprKind::Le
+        or kind == ast::ExprKind::Gt
+        or kind == ast::ExprKind::Ge;
+}
+
+fn bc_active_def_contains(active: array::Array<i64>, df: i64) -> bool {
+    var i: i64 = 0;
+    while active.get(i) |d| {
+        if d == df { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn bc_compile_branch(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    var c: BcCompiler in sr,
+    eid: i64,
+    var patches: array::Array<i64> in sr,
+    jump_if_true: bool,
+    depth: i64,
+) -> void {
+    if !c.ok or eid < 0 {
+        return;
+    }
+    if depth > 128 {
+        c.ok = false;
+        return;
+    }
+    if bc_try_eval_const(spec, layout, c, eid, 0) |cv| {
+        let is_t = cv != 0;
+        if is_t == jump_if_true {
+            let jpc = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+            patches.push(var sr, jpc);
+        }
+        return;
+    }
+    let saved_reg = c.next_reg;
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            Not => {
+                bc_compile_branch(var sr, spec, layout, var c, nd.a, var patches, !jump_if_true, depth + 1);
+                c.next_reg = saved_reg;
+                return;
+            },
+            And => {
+                if !jump_if_true {
+                    bc_compile_branch(var sr, spec, layout, var c, nd.a, var patches, false, depth + 1);
+                    bc_compile_branch(var sr, spec, layout, var c, nd.b, var patches, false, depth + 1);
+                } else {
+                    var skip = array::new<i64>(var sr);
+                    bc_compile_branch(var sr, spec, layout, var c, nd.a, var skip, false, depth + 1);
+                    bc_compile_branch(var sr, spec, layout, var c, nd.b, var patches, true, depth + 1);
+                    bc_patch_here(var c, skip);
+                }
+                c.next_reg = saved_reg;
+                return;
+            },
+            Or => {
+                if jump_if_true {
+                    bc_compile_branch(var sr, spec, layout, var c, nd.a, var patches, true, depth + 1);
+                    bc_compile_branch(var sr, spec, layout, var c, nd.b, var patches, true, depth + 1);
+                } else {
+                    var skip = array::new<i64>(var sr);
+                    bc_compile_branch(var sr, spec, layout, var c, nd.a, var skip, true, depth + 1);
+                    bc_compile_branch(var sr, spec, layout, var c, nd.b, var patches, false, depth + 1);
+                    bc_patch_here(var c, skip);
+                }
+                c.next_reg = saved_reg;
+                return;
+            },
+            Implies => {
+                if jump_if_true {
+                    bc_compile_branch(var sr, spec, layout, var c, nd.a, var patches, false, depth + 1);
+                    bc_compile_branch(var sr, spec, layout, var c, nd.b, var patches, true, depth + 1);
+                } else {
+                    var skip = array::new<i64>(var sr);
+                    bc_compile_branch(var sr, spec, layout, var c, nd.a, var skip, false, depth + 1);
+                    bc_compile_branch(var sr, spec, layout, var c, nd.b, var patches, false, depth + 1);
+                    bc_patch_here(var c, skip);
+                }
+                c.next_reg = saved_reg;
+                return;
+            },
+            Ite => {
+                var else_p = array::new<i64>(var sr);
+                var end_p = array::new<i64>(var sr);
+                bc_compile_branch(var sr, spec, layout, var c, nd.a, var else_p, false, depth + 1);
+                bc_compile_branch(var sr, spec, layout, var c, nd.b, var patches, jump_if_true, depth + 1);
+                let j_end = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                end_p.push(var sr, j_end);
+                bc_patch_here(var c, else_p);
+                bc_compile_branch(var sr, spec, layout, var c, nd.c, var patches, jump_if_true, depth + 1);
+                bc_patch_here(var c, end_p);
+                c.next_reg = saved_reg;
+                return;
+            },
+            LetExpr => {
+                let saved_loc = c.locals.len();
+                if bc_try_eval_const(spec, layout, c, nd.a, 0) |cv| {
+                    bc_push_local_const(var sr, var c, nd.name.as_bytes(), cv);
+                } else {
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    bc_push_local_reg(var sr, var c, nd.name.as_bytes(), ra);
+                }
+                bc_compile_branch(var sr, spec, layout, var c, nd.b, var patches, jump_if_true, depth + 1);
+                bc_pop_locals(var sr, var c, saved_loc);
+                c.next_reg = saved_reg;
+                return;
+            },
+            SetHas => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |kv| {
+                    if kv >= c.set_base and !ast::range_too_wide(c.set_base, kv, 63) {
+                        let rs = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                        let bit = cast<i64>(cast<u64>(1) << cast<u64>(kv - c.set_base));
+                        let op = if jump_if_true { BcOp::JmpIfBitSet } else { BcOp::JmpIfBitClear };
+                        let jpc = bc_emit(var sr, var c, bc_inst(op, 0, rs, 0, 0, 0, bit));
+                        patches.push(var sr, jpc);
+                        c.next_reg = saved_reg;
+                        return;
+                    } else {
+                        let _ = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                        if !jump_if_true {
+                            let jpc = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                            patches.push(var sr, jpc);
+                        }
+                        c.next_reg = saved_reg;
+                        return;
+                    }
+                }
+            },
+            Forall => {
+                if jump_if_true {
+                    var fail_p = array::new<i64>(var sr);
+                    bc_compile_branch(var sr, spec, layout, var c, eid, var fail_p, false, depth + 1);
+                    let j_ok = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                    patches.push(var sr, j_ok);
+                    bc_patch_here(var c, fail_p);
+                    c.next_reg = saved_reg;
+                    return;
+                }
+                var const_bounds = false;
+                var clo: i64 = 0;
+                var chi: i64 = 0;
+                if nd.int_val == 0 {
+                    const_bounds = true;
+                    clo = nd.a;
+                    chi = nd.b;
+                } else {
+                    if bc_try_eval_const(spec, layout, c, nd.a, 0) |la| {
+                        if bc_try_eval_const(spec, layout, c, nd.b, 0) |lb| {
+                            const_bounds = true;
+                            clo = la;
+                            chi = lb;
+                        }
+                    }
+                }
+                let hi_max: i64 = 9223372036854775807;
+                if const_bounds and clo > chi {
+                    c.next_reg = saved_reg;
+                    return;
+                }
+                if const_bounds and chi < hi_max and !ast::range_too_wide(clo, chi, 999999) {
+                    let vname = nd.name.as_bytes();
+                    var hoist_kind: i64 = 0;
+                    var hoist_cond: i64 = -1;
+                    var body_a: i64 = -1;
+                    var body_b: i64 = -1;
+                    if spec.exprs.at(nd.c) |bnd| {
+                        match bnd.kind {
+                            Implies => {
+                                if !bc_expr_uses_name(spec, bnd.a, vname, 0) {
+                                    hoist_kind = 1;
+                                    hoist_cond = bnd.a;
+                                    body_a = bnd.b;
+                                } else {
+                                    var handled = false;
+                                    if spec.exprs.at(bnd.a) |and_nd| {
+                                        if and_nd.kind == ast::ExprKind::And {
+                                            if !bc_expr_uses_name(spec, and_nd.a, vname, 0) {
+                                                hoist_kind = 2;
+                                                hoist_cond = and_nd.a;
+                                                body_a = and_nd.b;
+                                                body_b = bnd.b;
+                                                handled = true;
+                                            } else if !bc_expr_uses_name(spec, and_nd.b, vname, 0)
+                                                and bc_expr_error_free(spec, layout, c, and_nd.a, 0)
+                                                and bc_expr_error_free(spec, layout, c, and_nd.b, 0) {
+                                                hoist_kind = 2;
+                                                hoist_cond = and_nd.b;
+                                                body_a = and_nd.a;
+                                                body_b = bnd.b;
+                                                handled = true;
+                                            }
+                                        }
+                                    }
+                                    if !handled {
+                                        if spec.exprs.at(bnd.b) |not_nd| {
+                                            if not_nd.kind == ast::ExprKind::Not {
+                                                if spec.exprs.at(not_nd.a) |and_nd| {
+                                                    if and_nd.kind == ast::ExprKind::And
+                                                        and bc_expr_error_free(spec, layout, c, bnd.a, 0) {
+                                                        if !bc_expr_uses_name(spec, and_nd.a, vname, 0)
+                                                            and bc_expr_error_free(spec, layout, c, and_nd.a, 0) {
+                                                            hoist_kind = 3;
+                                                            hoist_cond = and_nd.a;
+                                                            body_a = bnd.a;
+                                                            body_b = and_nd.b;
+                                                        } else if !bc_expr_uses_name(spec, and_nd.b, vname, 0)
+                                                            and bc_expr_error_free(spec, layout, c, and_nd.a, 0)
+                                                            and bc_expr_error_free(spec, layout, c, and_nd.b, 0) {
+                                                            hoist_kind = 3;
+                                                            hoist_cond = and_nd.b;
+                                                            body_a = bnd.a;
+                                                            body_b = and_nd.a;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            Not => {
+                                if spec.exprs.at(bnd.a) |and_nd| {
+                                    if and_nd.kind == ast::ExprKind::And {
+                                        if !bc_expr_uses_name(spec, and_nd.a, vname, 0) {
+                                            hoist_kind = 4;
+                                            hoist_cond = and_nd.a;
+                                            body_a = and_nd.b;
+                                        } else if !bc_expr_uses_name(spec, and_nd.b, vname, 0)
+                                            and bc_expr_error_free(spec, layout, c, and_nd.a, 0)
+                                            and bc_expr_error_free(spec, layout, c, and_nd.b, 0) {
+                                            hoist_kind = 4;
+                                            hoist_cond = and_nd.b;
+                                            body_a = and_nd.a;
+                                        }
+                                    }
+                                }
+                            },
+                            Or => {
+                                if !bc_expr_uses_name(spec, bnd.a, vname, 0) {
+                                    hoist_kind = 5;
+                                    hoist_cond = bnd.a;
+                                    body_a = bnd.b;
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    var skip_loop = array::new<i64>(var sr);
+                    if hoist_kind >= 1 and hoist_kind <= 4 {
+                        bc_compile_branch(var sr, spec, layout, var c, hoist_cond, var skip_loop, false, depth + 1);
+                    } else if hoist_kind == 5 {
+                        bc_compile_branch(var sr, spec, layout, var c, hoist_cond, var skip_loop, true, depth + 1);
+                    }
+                    let ri = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, ri, 0, 0, 0, 0, clo));
+                    let loop_head = c.code.len();
+                    let saved_loc = c.locals.len();
+                    bc_push_local_reg_range(var sr, var c, vname, ri, clo, chi);
+                    if hoist_kind == 1 or hoist_kind == 5 {
+                        bc_compile_branch(var sr, spec, layout, var c, body_a, var patches, false, depth + 1);
+                    } else if hoist_kind == 2 {
+                        var skip_iter = array::new<i64>(var sr);
+                        bc_compile_branch(var sr, spec, layout, var c, body_a, var skip_iter, false, depth + 1);
+                        bc_compile_branch(var sr, spec, layout, var c, body_b, var patches, false, depth + 1);
+                        bc_patch_here(var c, skip_iter);
+                    } else if hoist_kind == 3 {
+                        var skip_iter = array::new<i64>(var sr);
+                        bc_compile_branch(var sr, spec, layout, var c, body_a, var skip_iter, false, depth + 1);
+                        bc_compile_branch(var sr, spec, layout, var c, body_b, var patches, true, depth + 1);
+                        bc_patch_here(var c, skip_iter);
+                    } else if hoist_kind == 4 {
+                        bc_compile_branch(var sr, spec, layout, var c, body_a, var patches, true, depth + 1);
+                    } else {
+                        bc_compile_branch(var sr, spec, layout, var c, nd.c, var patches, false, depth + 1);
+                    }
+                    bc_pop_locals(var sr, var c, saved_loc);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoopIncLeImm, 0, ri, 0, 0, cast<i32>(loop_head), chi));
+                    if hoist_kind != 0 {
+                        bc_patch_here(var c, skip_loop);
+                    }
+                    c.next_reg = saved_reg;
+                    return;
+                }
+                let r_lo = if nd.int_val != 0 {
+                    bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1)
+                } else {
+                    let t = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, t, 0, 0, 0, 0, nd.a));
+                    t
+                };
+                let r_hi = if nd.int_val != 0 {
+                    bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1)
+                } else {
+                    let t = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, t, 0, 0, 0, 0, nd.b));
+                    t
+                };
+                let j_empty = bc_emit(var sr, var c, bc_inst(BcOp::JmpIfGt, 0, r_lo, r_hi, 0, 0, 0));
+                let ri = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Move, ri, r_lo, 0, 0, 0, 0));
+                let loop_head = c.code.len();
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::CheckRangeLimit, 0, r_lo, ri, 0, 0, 999999));
+                let saved_loc = c.locals.len();
+                bc_push_local_reg(var sr, var c, nd.name.as_bytes(), ri);
+                bc_compile_branch(var sr, spec, layout, var c, nd.c, var patches, false, depth + 1);
+                bc_pop_locals(var sr, var c, saved_loc);
+                let j_done = bc_emit(var sr, var c, bc_inst(BcOp::JmpIfEq, 0, ri, r_hi, 0, 0, 0));
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::AddImm, ri, ri, 0, 0, 0, 1));
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, cast<i32>(loop_head), 0));
+                let exit_pc = c.code.len();
+                bc_patch_aux(var c, j_empty, exit_pc);
+                bc_patch_aux(var c, j_done, exit_pc);
+                c.next_reg = saved_reg;
+                return;
+            },
+            Exists => {
+                if !jump_if_true {
+                    var hit_p = array::new<i64>(var sr);
+                    bc_compile_branch(var sr, spec, layout, var c, eid, var hit_p, true, depth + 1);
+                    let j_fail = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                    patches.push(var sr, j_fail);
+                    bc_patch_here(var c, hit_p);
+                    c.next_reg = saved_reg;
+                    return;
+                }
+                var const_bounds = false;
+                var clo: i64 = 0;
+                var chi: i64 = 0;
+                if nd.int_val == 0 {
+                    const_bounds = true;
+                    clo = nd.a;
+                    chi = nd.b;
+                } else {
+                    if bc_try_eval_const(spec, layout, c, nd.a, 0) |la| {
+                        if bc_try_eval_const(spec, layout, c, nd.b, 0) |lb| {
+                            const_bounds = true;
+                            clo = la;
+                            chi = lb;
+                        }
+                    }
+                }
+                let hi_max: i64 = 9223372036854775807;
+                if const_bounds and clo > chi {
+                    c.next_reg = saved_reg;
+                    return;
+                }
+                if const_bounds and chi < hi_max and !ast::range_too_wide(clo, chi, 999999) {
+                    let ri = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, ri, 0, 0, 0, 0, clo));
+                    let loop_head = c.code.len();
+                    let saved_loc = c.locals.len();
+                    bc_push_local_reg(var sr, var c, nd.name.as_bytes(), ri);
+                    bc_compile_branch(var sr, spec, layout, var c, nd.c, var patches, true, depth + 1);
+                    bc_pop_locals(var sr, var c, saved_loc);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoopIncLeImm, 0, ri, 0, 0, cast<i32>(loop_head), chi));
+                    c.next_reg = saved_reg;
+                    return;
+                }
+                let r_lo = if nd.int_val != 0 {
+                    bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1)
+                } else {
+                    let t = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, t, 0, 0, 0, 0, nd.a));
+                    t
+                };
+                let r_hi = if nd.int_val != 0 {
+                    bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1)
+                } else {
+                    let t = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, t, 0, 0, 0, 0, nd.b));
+                    t
+                };
+                let j_empty = bc_emit(var sr, var c, bc_inst(BcOp::JmpIfGt, 0, r_lo, r_hi, 0, 0, 0));
+                let ri = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Move, ri, r_lo, 0, 0, 0, 0));
+                let loop_head = c.code.len();
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::CheckRangeLimit, 0, r_lo, ri, 0, 0, 999999));
+                let saved_loc = c.locals.len();
+                bc_push_local_reg(var sr, var c, nd.name.as_bytes(), ri);
+                bc_compile_branch(var sr, spec, layout, var c, nd.c, var patches, true, depth + 1);
+                bc_pop_locals(var sr, var c, saved_loc);
+                let j_done = bc_emit(var sr, var c, bc_inst(BcOp::JmpIfEq, 0, ri, r_hi, 0, 0, 0));
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::AddImm, ri, ri, 0, 0, 0, 1));
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, cast<i32>(loop_head), 0));
+                let exit_pc = c.code.len();
+                bc_patch_aux(var c, j_empty, exit_pc);
+                bc_patch_aux(var c, j_done, exit_pc);
+                c.next_reg = saved_reg;
+                return;
+            },
+            ForallColl => {
+                if jump_if_true {
+                    var fail_p = array::new<i64>(var sr);
+                    bc_compile_branch(var sr, spec, layout, var c, eid, var fail_p, false, depth + 1);
+                    let j_ok = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                    patches.push(var sr, j_ok);
+                    bc_patch_here(var c, fail_p);
+                    c.next_reg = saved_reg;
+                    return;
+                }
+                let r_coll = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let r_bits = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Move, r_bits, r_coll, 0, 0, 0, 0));
+                let r_el = bc_alloc_reg(var c);
+                let loop_head = c.code.len();
+                let j_done = bc_emit(var sr, var c, bc_inst(BcOp::BitIterNext, r_el, r_bits, 0, 0, 0, 0));
+                let saved_loc = c.locals.len();
+                bc_push_local_reg(var sr, var c, nd.name.as_bytes(), r_el);
+                bc_compile_branch(var sr, spec, layout, var c, nd.c, var patches, false, depth + 1);
+                bc_pop_locals(var sr, var c, saved_loc);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, cast<i32>(loop_head), 0));
+                bc_patch_aux_here(var c, j_done);
+                c.next_reg = saved_reg;
+                return;
+            },
+            ExistsColl => {
+                if !jump_if_true {
+                    var hit_p = array::new<i64>(var sr);
+                    bc_compile_branch(var sr, spec, layout, var c, eid, var hit_p, true, depth + 1);
+                    let j_fail = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                    patches.push(var sr, j_fail);
+                    bc_patch_here(var c, hit_p);
+                    c.next_reg = saved_reg;
+                    return;
+                }
+                let r_coll = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let r_bits = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Move, r_bits, r_coll, 0, 0, 0, 0));
+                let r_el = bc_alloc_reg(var c);
+                let loop_head = c.code.len();
+                let j_done = bc_emit(var sr, var c, bc_inst(BcOp::BitIterNext, r_el, r_bits, 0, 0, 0, 0));
+                let saved_loc = c.locals.len();
+                bc_push_local_reg(var sr, var c, nd.name.as_bytes(), r_el);
+                bc_compile_branch(var sr, spec, layout, var c, nd.c, var patches, true, depth + 1);
+                bc_pop_locals(var sr, var c, saved_loc);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, cast<i32>(loop_head), 0));
+                bc_patch_aux_here(var c, j_done);
+                c.next_reg = saved_reg;
+                return;
+            },
+            Call => {
+                let df = ast::find_def(spec, nd.name.as_bytes());
+                if df >= 0 {
+                    if spec.defs.at(df) |dd| {
+                        if dd.is_rec or c.inline_depth >= 8 or bc_active_def_contains(c.active_defs, df) {
+                            c.ok = false;
+                            c.next_reg = saved_reg;
+                            return;
+                        }
+                        var arg_regs = array::with_capacity<u16>(var sr, nd.b);
+                        var arg_is_c = array::with_capacity<bool>(var sr, nd.b);
+                        var arg_cval = array::with_capacity<i64>(var sr, nd.b);
+                        var k: i64 = 0;
+                        while k < nd.b {
+                            var aid: i64 = -1;
+                            if spec.expr_lists.get(nd.a + k) |x| { aid = x; }
+                            if bc_try_eval_const(spec, layout, c, aid, 0) |cv| {
+                                arg_regs.push(var sr, 0);
+                                arg_is_c.push(var sr, true);
+                                arg_cval.push(var sr, cv);
+                            } else {
+                                let ar = bc_compile_expr(var sr, spec, layout, var c, aid, depth + 1);
+                                arg_regs.push(var sr, ar);
+                                arg_is_c.push(var sr, false);
+                                arg_cval.push(var sr, 0);
+                            }
+                            k = k + 1;
+                        }
+                        let saved_loc = c.locals.len();
+                        let saved_base = c.scope_base;
+                        c.scope_base = saved_loc;
+                        k = 0;
+                        while dd.params.at(k) |pm| {
+                            var ic = false;
+                            var cv: i64 = 0;
+                            var ar: u16 = 0;
+                            if arg_is_c.get(k) |b| { ic = b; }
+                            if arg_cval.get(k) |v| { cv = v; }
+                            if arg_regs.get(k) |r| { ar = r; }
+                            if ic {
+                                bc_push_local_const(var sr, var c, pm.name.as_bytes(), cv);
+                            } else {
+                                bc_push_local_reg(var sr, var c, pm.name.as_bytes(), ar);
+                            }
+                            k = k + 1;
+                        }
+                        c.active_defs.push(var sr, df);
+                        c.inline_depth = c.inline_depth + 1;
+                        bc_compile_branch(var sr, spec, layout, var c, dd.body_expr, var patches, jump_if_true, depth + 1);
+                        c.inline_depth = c.inline_depth - 1;
+                        let _ = c.active_defs.pop();
+                        bc_pop_locals(var sr, var c, saved_loc);
+                        c.scope_base = saved_base;
+                        c.next_reg = saved_reg;
+                        return;
+                    }
+                }
+                c.ok = false;
+                c.next_reg = saved_reg;
+                return;
+            },
+            _ => {
+                if bc_is_cmp_kind(nd.kind) {
+                    if bc_try_eval_const(spec, layout, c, nd.b, 0) |cb| {
+                        let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                        let op = bc_cmp_jmp_op(nd.kind, jump_if_true, true);
+                        let jpc = bc_emit(var sr, var c, bc_inst(op, 0, ra, 0, 0, 0, cb));
+                        patches.push(var sr, jpc);
+                        c.next_reg = saved_reg;
+                        return;
+                    }
+                    if bc_try_eval_const(spec, layout, c, nd.a, 0) |ca| {
+                        let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                        let fk = bc_flip_cmp_kind(nd.kind);
+                        let op = bc_cmp_jmp_op(fk, jump_if_true, true);
+                        let jpc = bc_emit(var sr, var c, bc_inst(op, 0, rb, 0, 0, 0, ca));
+                        patches.push(var sr, jpc);
+                        c.next_reg = saved_reg;
+                        return;
+                    }
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                    let op = bc_cmp_jmp_op(nd.kind, jump_if_true, false);
+                    let jpc = bc_emit(var sr, var c, bc_inst(op, 0, ra, rb, 0, 0, 0));
+                    patches.push(var sr, jpc);
+                    c.next_reg = saved_reg;
+                    return;
+                }
+            },
+        }
+    }
+    let rv = bc_compile_expr(var sr, spec, layout, var c, eid, depth + 1);
+    let op = if jump_if_true { BcOp::JmpIfTrue } else { BcOp::JmpIfFalse };
+    let jpc = bc_emit(var sr, var c, bc_inst(op, 0, rv, 0, 0, 0, 0));
+    patches.push(var sr, jpc);
+    c.next_reg = saved_reg;
+}
+
+fn bc_compile_expr_into(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    var c: BcCompiler in sr,
+    eid: i64,
+    dst: u16,
+    depth: i64,
+) -> void {
+    let saved_reg = c.next_reg;
+    let r = bc_compile_expr(var sr, spec, layout, var c, eid, depth);
+    if r != dst {
+        let _ = bc_emit(var sr, var c, bc_inst(BcOp::Move, dst, r, 0, 0, 0, 0));
+    }
+    c.next_reg = saved_reg;
+}
+
+fn bc_compile_expr(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    var c: BcCompiler in sr,
+    eid: i64,
+    depth: i64,
+) -> u16 {
+    if !c.ok or eid < 0 {
+        return 0;
+    }
+    if depth > 128 {
+        c.ok = false;
+        return 0;
+    }
+    if bc_try_eval_const(spec, layout, c, eid, 0) |cv| {
+        let dst = bc_alloc_reg(var c);
+        let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, cv));
+        return dst;
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => {
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, nd.int_val));
+                return dst;
+            },
+            BoolLit => {
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, nd.int_val));
+                return dst;
+            },
+            EnumLit => {
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, nd.int_val));
+                return dst;
+            },
+            SetEmpty => {
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                return dst;
+            },
+            VarRef => {
+                let li = bc_lookup_local(c, nd.name.as_bytes());
+                if li >= 0 {
+                    var loc_is_c = false;
+                    var loc_cv: i64 = 0;
+                    var loc_reg: u16 = 0;
+                    if c.locals.at(li) |loc| {
+                        loc_is_c = loc.is_const;
+                        loc_cv = loc.const_val;
+                        loc_reg = loc.reg;
+                    }
+                    if loc_is_c {
+                        let dst = bc_alloc_reg(var c);
+                        let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, loc_cv));
+                        return dst;
+                    }
+                    return loc_reg;
+                }
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi >= 0 {
+                    var off: i64 = 0;
+                    if c.var_offsets.get(vi) |o| { off = o; }
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadPre, dst, 0, 0, 0, cast<i32>(off), 0));
+                    return dst;
+                }
+                let ci = ast::find_const(spec, nd.name.as_bytes());
+                if ci >= 0 {
+                    var cv: i64 = 0;
+                    if c.const_vals.get(ci) |v| { cv = v; }
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, cv));
+                    return dst;
+                }
+                c.ok = false;
+                return 0;
+            },
+            PrimeRef => {
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi >= 0 {
+                    var off: i64 = 0;
+                    if c.var_offsets.get(vi) |o| { off = o; }
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadPost, dst, 0, 0, 0, cast<i32>(off), 0));
+                    return dst;
+                }
+                c.ok = false;
+                return 0;
+            },
+            Index => {
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi < 0 {
+                    c.ok = false;
+                    return 0;
+                }
+                var off: i64 = 0;
+                var alen: i64 = 0;
+                if c.var_offsets.get(vi) |o| { off = o; }
+                if c.var_lens.get(vi) |l| { alen = l; }
+                if alen <= 0 or alen > 4095 {
+                    c.ok = false;
+                    return 0;
+                }
+                if bc_try_eval_const(spec, layout, c, nd.a, 0) |k| {
+                    let dst = bc_alloc_reg(var c);
+                    if k >= 0 and k < alen {
+                        let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadPre, dst, 0, 0, 0, cast<i32>(off + k), 0));
+                    } else {
+                        let _ = bc_emit(var sr, var c, bc_inst(BcOp::Bailout, 0, 0, 0, 0, 0, 0));
+                    }
+                    return dst;
+                }
+                let r_idx = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadPreIdx, dst, r_idx, 0, cast<u16>(alen), cast<i32>(off), 0));
+                return dst;
+            },
+            PrimeIndex => {
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi < 0 {
+                    c.ok = false;
+                    return 0;
+                }
+                var off: i64 = 0;
+                var alen: i64 = 0;
+                if c.var_offsets.get(vi) |o| { off = o; }
+                if c.var_lens.get(vi) |l| { alen = l; }
+                if alen <= 0 or alen > 4095 {
+                    c.ok = false;
+                    return 0;
+                }
+                if bc_try_eval_const(spec, layout, c, nd.a, 0) |k| {
+                    let dst = bc_alloc_reg(var c);
+                    if k >= 0 and k < alen {
+                        let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadPost, dst, 0, 0, 0, cast<i32>(off + k), 0));
+                    } else {
+                        let _ = bc_emit(var sr, var c, bc_inst(BcOp::Bailout, 0, 0, 0, 0, 0, 0));
+                    }
+                    return dst;
+                }
+                let r_idx = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadPostIdx, dst, r_idx, 0, cast<u16>(alen), cast<i32>(off), 0));
+                return dst;
+            },
+            Sum => {
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi < 0 {
+                    c.ok = false;
+                    return 0;
+                }
+                var off: i64 = 0;
+                var alen: i64 = 0;
+                if c.var_offsets.get(vi) |o| { off = o; }
+                if c.var_lens.get(vi) |l| { alen = l; }
+                if alen < 0 or alen > 4095 {
+                    c.ok = false;
+                    return 0;
+                }
+                let dst = bc_alloc_reg(var c);
+                let op = if nd.int_val != 0 { BcOp::SumPost } else { BcOp::SumPre };
+                let _ = bc_emit(var sr, var c, bc_inst(op, dst, 0, 0, cast<u16>(alen), cast<i32>(off), 0));
+                return dst;
+            },
+            Call => {
+                let df = ast::find_def(spec, nd.name.as_bytes());
+                if df < 0 {
+                    c.ok = false;
+                    return 0;
+                }
+                if spec.defs.at(df) |dd| {
+                    if dd.is_rec or c.inline_depth >= 8 or bc_active_def_contains(c.active_defs, df) {
+                        c.ok = false;
+                        return 0;
+                    }
+                    let dst = bc_alloc_reg(var c);
+                    let saved_reg = c.next_reg;
+                    var arg_regs = array::with_capacity<u16>(var sr, nd.b);
+                    var arg_is_c = array::with_capacity<bool>(var sr, nd.b);
+                    var arg_cval = array::with_capacity<i64>(var sr, nd.b);
+                    var k: i64 = 0;
+                    while k < nd.b {
+                        var aid: i64 = -1;
+                        if spec.expr_lists.get(nd.a + k) |x| { aid = x; }
+                        if bc_try_eval_const(spec, layout, c, aid, 0) |cv| {
+                            arg_regs.push(var sr, 0);
+                            arg_is_c.push(var sr, true);
+                            arg_cval.push(var sr, cv);
+                        } else {
+                            let ar = bc_compile_expr(var sr, spec, layout, var c, aid, depth + 1);
+                            arg_regs.push(var sr, ar);
+                            arg_is_c.push(var sr, false);
+                            arg_cval.push(var sr, 0);
+                        }
+                        k = k + 1;
+                    }
+                    let saved_loc = c.locals.len();
+                    let saved_base = c.scope_base;
+                    c.scope_base = saved_loc;
+                    k = 0;
+                    while dd.params.at(k) |pm| {
+                        var ic = false;
+                        var cv: i64 = 0;
+                        var ar: u16 = 0;
+                        if arg_is_c.get(k) |b| { ic = b; }
+                        if arg_cval.get(k) |v| { cv = v; }
+                        if arg_regs.get(k) |r| { ar = r; }
+                        if ic {
+                            bc_push_local_const(var sr, var c, pm.name.as_bytes(), cv);
+                        } else {
+                            bc_push_local_reg(var sr, var c, pm.name.as_bytes(), ar);
+                        }
+                        k = k + 1;
+                    }
+                    c.active_defs.push(var sr, df);
+                    c.inline_depth = c.inline_depth + 1;
+                    bc_compile_expr_into(var sr, spec, layout, var c, dd.body_expr, dst, depth + 1);
+                    c.inline_depth = c.inline_depth - 1;
+                    let _ = c.active_defs.pop();
+                    bc_pop_locals(var sr, var c, saved_loc);
+                    c.scope_base = saved_base;
+                    c.next_reg = saved_reg;
+                    return dst;
+                }
+                c.ok = false;
+                return 0;
+            },
+            Neg => {
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Neg, dst, ra, 0, 0, 0, 0));
+                return dst;
+            },
+            Not => {
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Not, dst, ra, 0, 0, 0, 0));
+                return dst;
+            },
+            Add => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |cb| {
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    if cb == 0 { return ra; }
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::AddImm, dst, ra, 0, 0, 0, cb));
+                    return dst;
+                }
+                if bc_try_eval_const(spec, layout, c, nd.a, 0) |ca| {
+                    let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                    if ca == 0 { return rb; }
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::AddImm, dst, rb, 0, 0, 0, ca));
+                    return dst;
+                }
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Add, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            Sub => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |cb| {
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    if cb == 0 { return ra; }
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::SubImm, dst, ra, 0, 0, 0, cb));
+                    return dst;
+                }
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Sub, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            Mul => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |cb| {
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    if cb == 1 { return ra; }
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::MulImm, dst, ra, 0, 0, 0, cb));
+                    return dst;
+                }
+                if bc_try_eval_const(spec, layout, c, nd.a, 0) |ca| {
+                    let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                    if ca == 1 { return rb; }
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::MulImm, dst, rb, 0, 0, 0, ca));
+                    return dst;
+                }
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Mul, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            Div => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |cb| {
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    if cb == 1 { return ra; }
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::DivImm, dst, ra, 0, 0, 0, cb));
+                    return dst;
+                }
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Div, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            Mod => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |cb| {
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    let dst = bc_alloc_reg(var c);
+                    if bc_is_pow2_pos(cb) {
+                        let _ = bc_emit(var sr, var c, bc_inst(BcOp::BitAndImm, dst, ra, 0, 0, 0, cb - 1));
+                    } else {
+                        let _ = bc_emit(var sr, var c, bc_inst(BcOp::ModImm, dst, ra, 0, 0, 0, cb));
+                    }
+                    return dst;
+                }
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Mod, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            Eq => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |cb| {
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::CmpEqImm, dst, ra, 0, 0, 0, cb));
+                    return dst;
+                }
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::CmpEq, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            Ne => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |cb| {
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::CmpNeImm, dst, ra, 0, 0, 0, cb));
+                    return dst;
+                }
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::CmpNe, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            Lt => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |cb| {
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::CmpLtImm, dst, ra, 0, 0, 0, cb));
+                    return dst;
+                }
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::CmpLt, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            Le => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |cb| {
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::CmpLeImm, dst, ra, 0, 0, 0, cb));
+                    return dst;
+                }
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::CmpLe, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            Gt => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |cb| {
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::CmpGtImm, dst, ra, 0, 0, 0, cb));
+                    return dst;
+                }
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::CmpGt, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            Ge => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |cb| {
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    let dst = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::CmpGeImm, dst, ra, 0, 0, 0, cb));
+                    return dst;
+                }
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::CmpGe, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            And => {
+                let dst = bc_alloc_reg(var c);
+                var fail_p = array::new<i64>(var sr);
+                bc_compile_branch(var sr, spec, layout, var c, eid, var fail_p, false, depth + 1);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 1));
+                let j_end = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                bc_patch_here(var c, fail_p);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                bc_patch_aux_here(var c, j_end);
+                return dst;
+            },
+            Or => {
+                let dst = bc_alloc_reg(var c);
+                var fail_p = array::new<i64>(var sr);
+                bc_compile_branch(var sr, spec, layout, var c, eid, var fail_p, false, depth + 1);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 1));
+                let j_end = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                bc_patch_here(var c, fail_p);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                bc_patch_aux_here(var c, j_end);
+                return dst;
+            },
+            Implies => {
+                let dst = bc_alloc_reg(var c);
+                var fail_p = array::new<i64>(var sr);
+                bc_compile_branch(var sr, spec, layout, var c, eid, var fail_p, false, depth + 1);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 1));
+                let j_end = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                bc_patch_here(var c, fail_p);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                bc_patch_aux_here(var c, j_end);
+                return dst;
+            },
+            Ite => {
+                let dst = bc_alloc_reg(var c);
+                let saved_reg = c.next_reg;
+                var else_p = array::new<i64>(var sr);
+                bc_compile_branch(var sr, spec, layout, var c, nd.a, var else_p, false, depth + 1);
+                bc_compile_expr_into(var sr, spec, layout, var c, nd.b, dst, depth + 1);
+                let j_end = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                bc_patch_here(var c, else_p);
+                bc_compile_expr_into(var sr, spec, layout, var c, nd.c, dst, depth + 1);
+                bc_patch_aux_here(var c, j_end);
+                c.next_reg = saved_reg;
+                return dst;
+            },
+            LetExpr => {
+                let dst = bc_alloc_reg(var c);
+                let saved_reg = c.next_reg;
+                let saved_loc = c.locals.len();
+                if bc_try_eval_const(spec, layout, c, nd.a, 0) |cv| {
+                    bc_push_local_const(var sr, var c, nd.name.as_bytes(), cv);
+                } else {
+                    let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    bc_push_local_reg(var sr, var c, nd.name.as_bytes(), ra);
+                }
+                bc_compile_expr_into(var sr, spec, layout, var c, nd.b, dst, depth + 1);
+                bc_pop_locals(var sr, var c, saved_loc);
+                c.next_reg = saved_reg;
+                return dst;
+            },
+            Match => {
+                let dst = bc_alloc_reg(var c);
+                let saved_reg = c.next_reg;
+                let r_scrut = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                var end_p = array::new<i64>(var sr);
+                var has_wild = false;
+                var k: i64 = 0;
+                while k < nd.c {
+                    if spec.match_arms.at(nd.b + k) |arm| {
+                        if arm.is_ctor_pat {
+                            c.ok = false;
+                            return 0;
+                        }
+                        if arm.is_wildcard {
+                            has_wild = true;
+                            bc_compile_expr_into(var sr, spec, layout, var c, arm.body_expr, dst, depth + 1);
+                            break;
+                        }
+                        var next_p: i64 = -1;
+                        if bc_try_eval_const(spec, layout, c, arm.pat_expr, 0) |pv| {
+                            next_p = bc_emit(var sr, var c, bc_inst(BcOp::JmpIfNeImm, 0, r_scrut, 0, 0, 0, pv));
+                        } else {
+                            let r_pat = bc_compile_expr(var sr, spec, layout, var c, arm.pat_expr, depth + 1);
+                            next_p = bc_emit(var sr, var c, bc_inst(BcOp::JmpIfNe, 0, r_scrut, r_pat, 0, 0, 0));
+                        }
+                        bc_compile_expr_into(var sr, spec, layout, var c, arm.body_expr, dst, depth + 1);
+                        let j_end = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                        end_p.push(var sr, j_end);
+                        bc_patch_aux_here(var c, next_p);
+                    }
+                    k = k + 1;
+                }
+                if !has_wild {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                }
+                bc_patch_here(var c, end_p);
+                c.next_reg = saved_reg;
+                return dst;
+            },
+            Forall => {
+                let dst = bc_alloc_reg(var c);
+                var fail_p = array::new<i64>(var sr);
+                bc_compile_branch(var sr, spec, layout, var c, eid, var fail_p, false, depth + 1);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 1));
+                let j_end = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                bc_patch_here(var c, fail_p);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                bc_patch_aux_here(var c, j_end);
+                return dst;
+            },
+            Exists => {
+                let dst = bc_alloc_reg(var c);
+                var hit_p = array::new<i64>(var sr);
+                bc_compile_branch(var sr, spec, layout, var c, eid, var hit_p, true, depth + 1);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                let j_end = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                bc_patch_here(var c, hit_p);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 1));
+                bc_patch_aux_here(var c, j_end);
+                return dst;
+            },
+            Count => {
+                let dst = bc_alloc_reg(var c);
+                let saved_reg = c.next_reg;
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                var const_bounds = false;
+                var clo: i64 = 0;
+                var chi: i64 = 0;
+                if nd.int_val == 0 {
+                    const_bounds = true;
+                    clo = nd.a;
+                    chi = nd.b;
+                } else {
+                    if bc_try_eval_const(spec, layout, c, nd.a, 0) |la| {
+                        if bc_try_eval_const(spec, layout, c, nd.b, 0) |lb| {
+                            const_bounds = true;
+                            clo = la;
+                            chi = lb;
+                        }
+                    }
+                }
+                let hi_max: i64 = 9223372036854775807;
+                if const_bounds and clo > chi {
+                    c.next_reg = saved_reg;
+                    return dst;
+                }
+                if const_bounds and chi < hi_max and !ast::range_too_wide(clo, chi, 999999) {
+                    let ri = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, ri, 0, 0, 0, 0, clo));
+                    let loop_head = c.code.len();
+                    let saved_loc = c.locals.len();
+                    bc_push_local_reg(var sr, var c, nd.name.as_bytes(), ri);
+                    var skip_p = array::new<i64>(var sr);
+                    bc_compile_branch(var sr, spec, layout, var c, nd.c, var skip_p, false, depth + 1);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::AddImm, dst, dst, 0, 0, 0, 1));
+                    bc_patch_here(var c, skip_p);
+                    bc_pop_locals(var sr, var c, saved_loc);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoopIncLeImm, 0, ri, 0, 0, cast<i32>(loop_head), chi));
+                    c.next_reg = saved_reg;
+                    return dst;
+                }
+                let r_lo = if nd.int_val != 0 {
+                    bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1)
+                } else {
+                    let t = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, t, 0, 0, 0, 0, nd.a));
+                    t
+                };
+                let r_hi = if nd.int_val != 0 {
+                    bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1)
+                } else {
+                    let t = bc_alloc_reg(var c);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, t, 0, 0, 0, 0, nd.b));
+                    t
+                };
+                let j_empty = bc_emit(var sr, var c, bc_inst(BcOp::JmpIfGt, 0, r_lo, r_hi, 0, 0, 0));
+                let ri = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Move, ri, r_lo, 0, 0, 0, 0));
+                let loop_head = c.code.len();
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::CheckRangeLimit, 0, r_lo, ri, 0, 0, 999999));
+                let saved_loc = c.locals.len();
+                bc_push_local_reg(var sr, var c, nd.name.as_bytes(), ri);
+                var skip_p = array::new<i64>(var sr);
+                bc_compile_branch(var sr, spec, layout, var c, nd.c, var skip_p, false, depth + 1);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::AddImm, dst, dst, 0, 0, 0, 1));
+                bc_patch_here(var c, skip_p);
+                bc_pop_locals(var sr, var c, saved_loc);
+                let j_done = bc_emit(var sr, var c, bc_inst(BcOp::JmpIfEq, 0, ri, r_hi, 0, 0, 0));
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::AddImm, ri, ri, 0, 0, 0, 1));
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, cast<i32>(loop_head), 0));
+                let exit_pc = c.code.len();
+                bc_patch_aux(var c, j_empty, exit_pc);
+                bc_patch_aux(var c, j_done, exit_pc);
+                c.next_reg = saved_reg;
+                return dst;
+            },
+            ForallColl => {
+                let dst = bc_alloc_reg(var c);
+                var fail_p = array::new<i64>(var sr);
+                bc_compile_branch(var sr, spec, layout, var c, eid, var fail_p, false, depth + 1);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 1));
+                let j_end = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                bc_patch_here(var c, fail_p);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                bc_patch_aux_here(var c, j_end);
+                return dst;
+            },
+            ExistsColl => {
+                let dst = bc_alloc_reg(var c);
+                var hit_p = array::new<i64>(var sr);
+                bc_compile_branch(var sr, spec, layout, var c, eid, var hit_p, true, depth + 1);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                let j_end = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                bc_patch_here(var c, hit_p);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 1));
+                bc_patch_aux_here(var c, j_end);
+                return dst;
+            },
+            CollFold => {
+                let dst = bc_alloc_reg(var c);
+                let saved_reg = c.next_reg;
+                let r_coll = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let r_bits = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Move, r_bits, r_coll, 0, 0, 0, 0));
+                bc_compile_expr_into(var sr, spec, layout, var c, nd.b, dst, depth + 1);
+                let r_el = bc_alloc_reg(var c);
+                let loop_head = c.code.len();
+                let j_done = bc_emit(var sr, var c, bc_inst(BcOp::BitIterNext, r_el, r_bits, 0, 0, 0, 0));
+                let saved_loc = c.locals.len();
+                bc_push_local_reg(var sr, var c, nd.name.as_bytes(), dst);
+                bc_push_local_reg(var sr, var c, nd.enum_variant.as_bytes(), r_el);
+                bc_compile_expr_into(var sr, spec, layout, var c, nd.c, dst, depth + 1);
+                bc_pop_locals(var sr, var c, saved_loc);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, cast<i32>(loop_head), 0));
+                bc_patch_aux_here(var c, j_done);
+                c.next_reg = saved_reg;
+                return dst;
+            },
+            CollMap => {
+                let dst = bc_alloc_reg(var c);
+                let saved_reg = c.next_reg;
+                let r_coll = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let r_bits = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Move, r_bits, r_coll, 0, 0, 0, 0));
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                let r_el = bc_alloc_reg(var c);
+                let loop_head = c.code.len();
+                let j_done = bc_emit(var sr, var c, bc_inst(BcOp::BitIterNext, r_el, r_bits, 0, 0, 0, 0));
+                let saved_loc = c.locals.len();
+                bc_push_local_reg(var sr, var c, nd.name.as_bytes(), r_el);
+                let r_mv = bc_compile_expr(var sr, spec, layout, var c, nd.c, depth + 1);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::SetAdd, dst, dst, r_mv, 0, 0, 0));
+                bc_pop_locals(var sr, var c, saved_loc);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, cast<i32>(loop_head), 0));
+                bc_patch_aux_here(var c, j_done);
+                c.next_reg = saved_reg;
+                return dst;
+            },
+            CollFilter => {
+                let dst = bc_alloc_reg(var c);
+                let saved_reg = c.next_reg;
+                let r_coll = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let r_bits = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Move, r_bits, r_coll, 0, 0, 0, 0));
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                let r_el = bc_alloc_reg(var c);
+                let loop_head = c.code.len();
+                let j_done = bc_emit(var sr, var c, bc_inst(BcOp::BitIterNext, r_el, r_bits, 0, 0, 0, 0));
+                let saved_loc = c.locals.len();
+                bc_push_local_reg(var sr, var c, nd.name.as_bytes(), r_el);
+                var skip_p = array::new<i64>(var sr);
+                bc_compile_branch(var sr, spec, layout, var c, nd.c, var skip_p, false, depth + 1);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::SetAdd, dst, dst, r_el, 0, 0, 0));
+                bc_patch_here(var c, skip_p);
+                bc_pop_locals(var sr, var c, saved_loc);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, cast<i32>(loop_head), 0));
+                bc_patch_aux_here(var c, j_done);
+                c.next_reg = saved_reg;
+                return dst;
+            },
+            SetOf => {
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        let re = bc_compile_expr(var sr, spec, layout, var c, aid, depth + 1);
+                        let _ = bc_emit(var sr, var c, bc_inst(BcOp::SetAdd, dst, dst, re, 0, 0, 0));
+                    }
+                    k = k + 1;
+                }
+                return dst;
+            },
+            SetRange => {
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::SetRange, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            SetHas => {
+                let rs = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rk = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::SetHas, dst, rs, rk, 0, 0, 0));
+                return dst;
+            },
+            SetAdd => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |kv| {
+                    let rs = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    let dst = bc_alloc_reg(var c);
+                    if kv >= c.set_base and !ast::range_too_wide(c.set_base, kv, 63) {
+                        let bit = cast<i64>(cast<u64>(1) << cast<u64>(kv - c.set_base));
+                        let _ = bc_emit(var sr, var c, bc_inst(BcOp::BitOrImm, dst, rs, 0, 0, 0, bit));
+                    } else {
+                        let _ = bc_emit(var sr, var c, bc_inst(BcOp::Bailout, 0, 0, 0, 0, 1, 0));
+                    }
+                    return dst;
+                }
+                let rs = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rk = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::SetAdd, dst, rs, rk, 0, 0, 0));
+                return dst;
+            },
+            SetRemove => {
+                if bc_try_eval_const(spec, layout, c, nd.b, 0) |kv| {
+                    let rs = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                    if kv >= c.set_base and !ast::range_too_wide(c.set_base, kv, 63) {
+                        let dst = bc_alloc_reg(var c);
+                        let mask = cast<i64>((cast<u64>(1) << cast<u64>(kv - c.set_base)) ^ 0xffffffffffffffff);
+                        let _ = bc_emit(var sr, var c, bc_inst(BcOp::BitAndImm, dst, rs, 0, 0, 0, mask));
+                        return dst;
+                    }
+                    return rs;
+                }
+                let rs = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rk = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::SetRemove, dst, rs, rk, 0, 0, 0));
+                return dst;
+            },
+            SetSize => {
+                let rs = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::SetSize, dst, rs, 0, 0, 0, 0));
+                return dst;
+            },
+            SetSubset => {
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::SetSubset, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            SetUnion => {
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::BitOr, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            SetInter => {
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::BitAnd, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            SetDiff => {
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rb = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::BitAndNot, dst, ra, rb, 0, 0, 0));
+                return dst;
+            },
+            MapEmpty => {
+                var ms: i64 = -1;
+                if layout.expr_map_schema.get(eid) |m| { ms = m; }
+                let ra = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                if ms < 0 {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::Bailout, 0, 0, 0, 0, 1, 0));
+                } else {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::MapEmptyCheck, dst, ra, 0, 0, cast<i32>(ms), 0));
+                }
+                return dst;
+            },
+            MapPartialEmpty => {
+                var ms: i64 = -1;
+                if layout.expr_map_schema.get(eid) |m| { ms = m; }
+                let dst = bc_alloc_reg(var c);
+                var ok_p = false;
+                if ms >= 0 {
+                    if layout.map_schemas.get(ms) |s| { ok_p = s.partial; }
+                }
+                if ok_p {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                } else {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::Bailout, 0, 0, 0, 0, 1, 0));
+                }
+                return dst;
+            },
+            MapOf => {
+                var ms: i64 = -1;
+                if layout.expr_map_schema.get(eid) |m| { ms = m; }
+                let dst = bc_alloc_reg(var c);
+                var ok_p = false;
+                if ms >= 0 {
+                    if layout.map_schemas.get(ms) |s| { ok_p = s.partial; }
+                }
+                if !ok_p {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::Bailout, 0, 0, 0, 0, 1, 0));
+                    return dst;
+                }
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, dst, 0, 0, 0, 0, 0));
+                var k: i64 = 0;
+                while k < nd.b {
+                    var ke: i64 = -1;
+                    var ve: i64 = -1;
+                    if spec.expr_lists.get(nd.a + k * 2) |x| { ke = x; }
+                    if spec.expr_lists.get(nd.a + k * 2 + 1) |x| { ve = x; }
+                    let rk = bc_compile_expr(var sr, spec, layout, var c, ke, depth + 1);
+                    let rv = bc_compile_expr(var sr, spec, layout, var c, ve, depth + 1);
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::MapSet, dst, dst, rk, rv, cast<i32>(ms), 0));
+                    k = k + 1;
+                }
+                return dst;
+            },
+            MapGet => {
+                var ms: i64 = -1;
+                if layout.expr_map_schema.get(eid) |m| { ms = m; }
+                let rm = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rk = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                if ms < 0 {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::Bailout, 0, 0, 0, 0, 1, 0));
+                } else {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::MapGet, dst, rm, rk, 0, cast<i32>(ms), 0));
+                }
+                return dst;
+            },
+            MapSet => {
+                var ms: i64 = -1;
+                if layout.expr_map_schema.get(eid) |m| { ms = m; }
+                let rm = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rk = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let rv = bc_compile_expr(var sr, spec, layout, var c, nd.c, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                if ms < 0 {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::Bailout, 0, 0, 0, 0, 1, 0));
+                } else {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::MapSet, dst, rm, rk, rv, cast<i32>(ms), 0));
+                }
+                return dst;
+            },
+            MapHas => {
+                var ms: i64 = -1;
+                if layout.expr_map_schema.get(eid) |m| { ms = m; }
+                let rm = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let rk = bc_compile_expr(var sr, spec, layout, var c, nd.b, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                if ms < 0 {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::Bailout, 0, 0, 0, 0, 1, 0));
+                } else {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::MapHas, dst, rm, rk, 0, cast<i32>(ms), 0));
+                }
+                return dst;
+            },
+            MapKeys => {
+                var ms: i64 = -1;
+                if layout.expr_map_schema.get(eid) |m| { ms = m; }
+                let rm = bc_compile_expr(var sr, spec, layout, var c, nd.a, depth + 1);
+                let dst = bc_alloc_reg(var c);
+                if ms < 0 {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::Bailout, 0, 0, 0, 0, 1, 0));
+                } else {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::MapKeys, dst, rm, 0, 0, cast<i32>(ms), 0));
+                }
+                return dst;
+            },
+            _ => {
+                c.ok = false;
+                return 0;
+            },
+        }
+    }
+    c.ok = false;
+    return 0;
+}
+
+fn bc_emit_store_slot(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    slot_packs: array::Array<BcSlotPack>,
+    var c: BcCompiler in sr,
+    slot_idx: i64,
+    val_expr: i64,
+) -> void {
+    if slot_idx < 0 or slot_idx >= slot_packs.len() or slot_idx > 65535 {
+        c.ok = false;
+        return;
+    }
+    if bc_try_eval_const(spec, layout, c, val_expr, 0) |cv| {
+        if slot_packs.get(slot_idx) |sp| {
+            if try_encode_slot_const(sp, cv) |enc| {
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::StorePostEncImm, 0, cast<u16>(slot_idx), 0, 0, 0, cast<i64>(enc)));
+            } else {
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::Bailout, 0, 0, 0, 0, 1, 0));
+            }
+            return;
+        }
+    }
+    let rv = bc_compile_expr(var sr, spec, layout, var c, val_expr, 0);
+    let _ = bc_emit(var sr, var c, bc_inst(BcOp::StorePost, 0, cast<u16>(slot_idx), rv, 0, 0, 0));
+}
+
+fn bc_compile_stmt(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    slot_packs: array::Array<BcSlotPack>,
+    var c: BcCompiler in sr,
+    sid: i64,
+    var abort_patches: array::Array<i64> in sr,
+    depth: i64,
+) -> void {
+    if !c.ok or sid < 0 {
+        return;
+    }
+    if depth > 64 {
+        c.ok = false;
+        return;
+    }
+    if spec.stmts.at(sid) |st| {
+        match st.kind {
+            Require => {
+                let saved_reg = c.next_reg;
+                bc_compile_branch(var sr, spec, layout, var c, st.expr_id, var abort_patches, false, 0);
+                c.next_reg = saved_reg;
+            },
+            Assert => {
+                let saved_reg = c.next_reg;
+                bc_compile_branch(var sr, spec, layout, var c, st.expr_id, var abort_patches, false, 0);
+                c.next_reg = saved_reg;
+            },
+            LetBind => {
+                if bc_try_eval_const(spec, layout, c, st.expr_id, 0) |cv| {
+                    bc_push_local_const(var sr, var c, st.target_var.as_bytes(), cv);
+                } else {
+                    let dst = bc_alloc_reg(var c);
+                    bc_compile_expr_into(var sr, spec, layout, var c, st.expr_id, dst, 0);
+                    bc_push_local_reg(var sr, var c, st.target_var.as_bytes(), dst);
+                }
+            },
+            Assign => {
+                let saved_reg = c.next_reg;
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                if vi >= 0 {
+                    var off: i64 = 0;
+                    if c.var_offsets.get(vi) |o| { off = o; }
+                    bc_emit_store_slot(var sr, spec, layout, slot_packs, var c, off, st.expr_id);
+                } else {
+                    c.ok = false;
+                }
+                c.next_reg = saved_reg;
+            },
+            AssignIndex => {
+                let saved_reg = c.next_reg;
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                if vi < 0 {
+                    c.ok = false;
+                    c.next_reg = saved_reg;
+                    return;
+                }
+                var off: i64 = 0;
+                var alen: i64 = 0;
+                if c.var_offsets.get(vi) |o| { off = o; }
+                if c.var_lens.get(vi) |l| { alen = l; }
+                if alen <= 0 or alen > 4095 {
+                    c.ok = false;
+                    c.next_reg = saved_reg;
+                    return;
+                }
+                if bc_try_eval_const(spec, layout, c, st.index_expr, 0) |k| {
+                    if k >= 0 and k < alen {
+                        bc_emit_store_slot(var sr, spec, layout, slot_packs, var c, off + k, st.expr_id);
+                    } else {
+                        let _ = bc_compile_expr(var sr, spec, layout, var c, st.expr_id, 0);
+                        let _ = bc_emit(var sr, var c, bc_inst(BcOp::Bailout, 0, 0, 0, 0, 0, 0));
+                    }
+                    c.next_reg = saved_reg;
+                    return;
+                }
+                let r_idx = bc_compile_expr(var sr, spec, layout, var c, st.index_expr, 0);
+                let r_val = bc_compile_expr(var sr, spec, layout, var c, st.expr_id, 0);
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::StorePostIdx, 0, r_idx, r_val, cast<u16>(alen), cast<i32>(off), 0));
+                c.next_reg = saved_reg;
+            },
+            IfBranch => {
+                let saved_reg = c.next_reg;
+                let saved_loc = c.locals.len();
+                var else_p = array::new<i64>(var sr);
+                bc_compile_branch(var sr, spec, layout, var c, st.expr_id, var else_p, false, 0);
+                var k: i64 = 0;
+                while k < st.then_len {
+                    if spec.stmt_lists.get(st.then_start + k) |sub| {
+                        bc_compile_stmt(var sr, spec, layout, slot_packs, var c, sub, var abort_patches, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                bc_pop_locals(var sr, var c, saved_loc);
+                c.next_reg = saved_reg;
+                if st.else_len > 0 {
+                    let j_end = bc_emit(var sr, var c, bc_inst(BcOp::Jmp, 0, 0, 0, 0, 0, 0));
+                    bc_patch_here(var c, else_p);
+                    k = 0;
+                    while k < st.else_len {
+                        if spec.stmt_lists.get(st.else_start + k) |sub| {
+                            bc_compile_stmt(var sr, spec, layout, slot_packs, var c, sub, var abort_patches, depth + 1);
+                        }
+                        k = k + 1;
+                    }
+                    bc_pop_locals(var sr, var c, saved_loc);
+                    c.next_reg = saved_reg;
+                    bc_patch_aux_here(var c, j_end);
+                } else {
+                    bc_patch_here(var c, else_p);
+                }
+            },
+            _ => {
+                c.ok = false;
+            },
+        }
+    }
+}
+
+fn bc_compile_bool_fn(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    var c: BcCompiler in sr,
+    eid: i64,
+    var out_start: i64,
+    var out_len: i64,
+    var out_regs: i64,
+) -> void {
+    c.next_reg = 0;
+    c.max_reg = 0;
+    c.scope_base = 0;
+    c.inline_depth = 0;
+    bc_pop_locals(var sr, var c, 0);
+    out_start = c.code.len();
+    var fail_p = array::new<i64>(var sr);
+    bc_compile_branch(var sr, spec, layout, var c, eid, var fail_p, false, 0);
+    let _ = bc_emit(var sr, var c, bc_inst(BcOp::ReturnImm, 0, 0, 0, 0, 0, 1));
+    if fail_p.len() > 0 {
+        bc_patch_here(var c, fail_p);
+        let _ = bc_emit(var sr, var c, bc_inst(BcOp::ReturnImm, 0, 0, 0, 0, 0, 0));
+    }
+    out_len = c.code.len() - out_start;
+    out_regs = c.max_reg;
+}
+
+fn bc_dom_is_contiguous(dom: array::Array<i64>, var out_lo: i64, var out_hi: i64) -> bool {
+    let n = dom.len();
+    if n <= 0 {
+        return false;
+    }
+    var lo: i64 = 0;
+    if dom.get(0) |v0| { lo = v0; }
+    let hi_max: i64 = 9223372036854775807;
+    if lo > hi_max - (n - 1) {
+        return false;
+    }
+    var i: i64 = 1;
+    while i < n {
+        var vi: i64 = 0;
+        if dom.get(i) |v| { vi = v; }
+        if vi != lo + i {
+            return false;
+        }
+        i = i + 1;
+    }
+    out_lo = lo;
+    out_hi = lo + (n - 1);
+    return out_hi < hi_max;
+}
+
+fn bc_compile_action(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    slot_packs: array::Array<BcSlotPack>,
+    var c: BcCompiler in sr,
+    ai: i64,
+    act: ast::ActionDecl,
+    apd: ActionParamDomains,
+    var out_start: i64,
+    var out_len: i64,
+    var out_regs: i64,
+) -> void {
+    c.next_reg = 0;
+    c.max_reg = 0;
+    c.scope_base = 0;
+    c.inline_depth = 0;
+    bc_pop_locals(var sr, var c, 0);
+    out_start = c.code.len();
+
+    let np = act.params.len();
+    var has_empty_dom = false;
+    var pi: i64 = 0;
+    while pi < np {
+        if apd.doms.at(pi) |dom| {
+            if dom.len() == 0 {
+                has_empty_dom = true;
+            }
+        } else {
+            has_empty_dom = true;
+        }
+        pi = pi + 1;
+    }
+    if has_empty_dom {
+        let _ = bc_emit(var sr, var c, bc_inst(BcOp::Halt, 0, 0, 0, 0, 0, 0));
+        out_len = c.code.len() - out_start;
+        out_regs = c.max_reg;
+        return;
+    }
+
+    var halt_patches = array::new<i64>(var sr);
+    var stmt_cur: i64 = 0;
+    let nstmts = act.stmt_ids.len();
+
+    var empty_shadow = array::new<string::String>(var sr);
+    while stmt_cur < nstmts {
+        var can_hoist = false;
+        if act.stmt_ids.get(stmt_cur) |sid| {
+            if spec.stmts.at(sid) |st| {
+                if st.kind == ast::StmtKind::Require {
+                    let mp = bc_expr_max_param(var sr, spec, st.expr_id, act.params, var empty_shadow, 0);
+                    if mp < 0 {
+                        can_hoist = true;
+                        let saved_reg = c.next_reg;
+                        bc_compile_branch(var sr, spec, layout, var c, st.expr_id, var halt_patches, false, 0);
+                        c.next_reg = saved_reg;
+                    }
+                }
+            }
+        }
+        if !can_hoist {
+            break;
+        }
+        stmt_cur = stmt_cur + 1;
+    }
+
+    var p_idx_regs = array::with_capacity<u16>(var sr, np);
+    var p_val_regs = array::with_capacity<u16>(var sr, np);
+    var p_is_contig = array::with_capacity<bool>(var sr, np);
+    var p_lo = array::with_capacity<i64>(var sr, np);
+    var p_hi = array::with_capacity<i64>(var sr, np);
+    var p_len = array::with_capacity<i64>(var sr, np);
+    var p_loop_head = array::with_capacity<i64>(var sr, np);
+    var p_abort_lists = array::with_capacity<array::Array<i64>>(var sr, np);
+    var p_saved_locs = array::with_capacity<i64>(var sr, np);
+
+    pi = 0;
+    while pi < np {
+        var dom_len: i64 = 0;
+        var is_cont = false;
+        var dlo: i64 = 0;
+        var dhi: i64 = 0;
+        var tbl_off: i64 = 0;
+        if apd.doms.at(pi) |dom| {
+            dom_len = dom.len();
+            is_cont = bc_dom_is_contiguous(dom, var dlo, var dhi);
+            if !is_cont {
+                tbl_off = c.param_table.len();
+                var di: i64 = 0;
+                while dom.get(di) |dv| {
+                    c.param_table.push(var sr, dv);
+                    di = di + 1;
+                }
+            }
+        }
+        p_is_contig.push(var sr, is_cont);
+        p_lo.push(var sr, dlo);
+        p_hi.push(var sr, dhi);
+        p_len.push(var sr, dom_len);
+
+        let saved_loc = c.locals.len();
+        p_saved_locs.push(var sr, saved_loc);
+
+        var r_idx: u16 = 0;
+        var r_val: u16 = 0;
+        var lhead: i64 = 0;
+        if is_cont {
+            r_val = bc_alloc_reg(var c);
+            r_idx = r_val;
+            let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, r_val, 0, 0, 0, 0, dlo));
+            lhead = c.code.len();
+        } else {
+            r_idx = bc_alloc_reg(var c);
+            r_val = bc_alloc_reg(var c);
+            let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadImm, r_idx, 0, 0, 0, 0, 0));
+            lhead = c.code.len();
+            let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoadConstTable, r_val, r_idx, 0, 0, cast<i32>(tbl_off), 0));
+        }
+        p_idx_regs.push(var sr, r_idx);
+        p_val_regs.push(var sr, r_val);
+        p_loop_head.push(var sr, lhead);
+        if act.params.at(pi) |pm| {
+            bc_push_local_reg(var sr, var c, pm.name.as_bytes(), r_val);
+        }
+
+        var ab = array::new<i64>(var sr);
+        while stmt_cur < nstmts {
+            var can_hoist = false;
+            if act.stmt_ids.get(stmt_cur) |sid| {
+                if spec.stmts.at(sid) |st| {
+                    if st.kind == ast::StmtKind::Require {
+                        let mp = bc_expr_max_param(var sr, spec, st.expr_id, act.params, var empty_shadow, 0);
+                        if mp <= pi {
+                            can_hoist = true;
+                            let saved_reg = c.next_reg;
+                            bc_compile_branch(var sr, spec, layout, var c, st.expr_id, var ab, false, 0);
+                            c.next_reg = saved_reg;
+                        }
+                    }
+                }
+            }
+            if !can_hoist {
+                break;
+            }
+            stmt_cur = stmt_cur + 1;
+        }
+        p_abort_lists.push(var sr, move ab);
+        pi = pi + 1;
+    }
+
+    var body_abort = array::new<i64>(var sr);
+    let body_saved_loc = c.locals.len();
+    let body_saved_reg = c.next_reg;
+    var post_reset_emitted = false;
+    while stmt_cur < nstmts {
+        if act.stmt_ids.get(stmt_cur) |sid| {
+            if !post_reset_emitted and bc_stmt_can_write(spec, sid, 0) {
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::ResetPost, 0, 0, 0, 0, 0, 0));
+                post_reset_emitted = true;
+            }
+            bc_compile_stmt(var sr, spec, layout, slot_packs, var c, sid, var body_abort, 0);
+        }
+        stmt_cur = stmt_cur + 1;
+    }
+    if !post_reset_emitted {
+        let _ = bc_emit(var sr, var c, bc_inst(BcOp::ResetPost, 0, 0, 0, 0, 0, 0));
+    }
+
+    if np == 0 {
+        let _ = bc_emit(var sr, var c, bc_inst(BcOp::Emit, 0, 0, 0, 0, cast<i32>(ai), 0));
+    } else if np == 1 {
+        var is_c0 = false;
+        var lo0: i64 = 0;
+        var r0: u16 = 0;
+        if p_is_contig.get(0) |b| { is_c0 = b; }
+        if p_lo.get(0) |v| { lo0 = v; }
+        if p_idx_regs.get(0) |r| { r0 = r; }
+        if !is_c0 or lo0 == 0 {
+            let _ = bc_emit(var sr, var c, bc_inst(BcOp::Emit, 0, r0, 1, 0, cast<i32>(ai), 0));
+        } else {
+            let r_cmb = bc_alloc_reg(var c);
+            let _ = bc_emit(var sr, var c, bc_inst(BcOp::SubImm, r_cmb, r0, 0, 0, 0, lo0));
+            let _ = bc_emit(var sr, var c, bc_inst(BcOp::Emit, 0, r_cmb, 1, 0, cast<i32>(ai), 0));
+        }
+    } else {
+        let r_cmb = bc_alloc_reg(var c);
+        let r_tmp = bc_alloc_reg(var c);
+        var k: i64 = 0;
+        while k < np {
+            var is_ck = false;
+            var lok: i64 = 0;
+            var lnk: i64 = 1;
+            var rk: u16 = 0;
+            if p_is_contig.get(k) |b| { is_ck = b; }
+            if p_lo.get(k) |v| { lok = v; }
+            if p_len.get(k) |v| { lnk = v; }
+            if p_idx_regs.get(k) |r| { rk = r; }
+            if k == 0 {
+                if !is_ck or lok == 0 {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::Move, r_cmb, rk, 0, 0, 0, 0));
+                } else {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::SubImm, r_cmb, rk, 0, 0, 0, lok));
+                }
+            } else {
+                let _ = bc_emit(var sr, var c, bc_inst(BcOp::MulImm, r_cmb, r_cmb, 0, 0, 0, lnk));
+                if !is_ck or lok == 0 {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::Add, r_cmb, r_cmb, rk, 0, 0, 0));
+                } else {
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::SubImm, r_tmp, rk, 0, 0, 0, lok));
+                    let _ = bc_emit(var sr, var c, bc_inst(BcOp::Add, r_cmb, r_cmb, r_tmp, 0, 0, 0));
+                }
+            }
+            k = k + 1;
+        }
+        let _ = bc_emit(var sr, var c, bc_inst(BcOp::Emit, 0, r_cmb, 1, 0, cast<i32>(ai), 0));
+    }
+
+    bc_pop_locals(var sr, var c, body_saved_loc);
+    c.next_reg = body_saved_reg;
+
+    if np == 0 {
+        bc_patch_here(var c, body_abort);
+    } else {
+        var idx = np - 1;
+        while idx >= 0 {
+            let next_pc = c.code.len();
+            if idx == np - 1 {
+                bc_patch_all(var c, body_abort, next_pc);
+            }
+            if p_abort_lists.at(idx) |ab| {
+                bc_patch_all(var c, ab, next_pc);
+            }
+            var is_c = false;
+            var dhi: i64 = 0;
+            var dlen: i64 = 0;
+            var r_idx: u16 = 0;
+            var lhead: i64 = 0;
+            var sloc: i64 = 0;
+            if p_is_contig.get(idx) |b| { is_c = b; }
+            if p_hi.get(idx) |v| { dhi = v; }
+            if p_len.get(idx) |v| { dlen = v; }
+            if p_idx_regs.get(idx) |r| { r_idx = r; }
+            if p_loop_head.get(idx) |h| { lhead = h; }
+            if p_saved_locs.get(idx) |s| { sloc = s; }
+            let bound = if is_c { dhi } else { dlen - 1 };
+            let _ = bc_emit(var sr, var c, bc_inst(BcOp::LoopIncLeImm, 0, r_idx, 0, 0, cast<i32>(lhead), bound));
+            bc_pop_locals(var sr, var c, sloc);
+            idx = idx - 1;
+        }
+    }
+
+    bc_patch_here(var c, halt_patches);
+    let _ = bc_emit(var sr, var c, bc_inst(BcOp::Halt, 0, 0, 0, 0, 0, 0));
+    out_len = c.code.len() - out_start;
+    out_regs = c.max_reg;
+}
+
+fn compile_bc_program(
+    var r: mem::Region,
+    spec: ast::Spec,
+    move layout: StateLayout,
+    const_vals: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    mutant_idx: i64,
+) -> BcProgram {
+    if !layout.supported or layout.total_slots <= 0 or layout.total_slots > 4095 or layout.words > 65535 or layout.map_schemas.len() > 1000000 {
+        return bc_unsupported_program(var r, move layout);
+    }
+
+    let mask_mode = if layout.total_slots <= 64 {
+        BcMaskMode::BySlot
+    } else if spec.vars.len() <= 64 {
+        BcMaskMode::ByVar
+    } else {
+        BcMaskMode::ConservativeAll
+    };
+
+    let slot_packs = build_slot_packs(var r, layout);
+    var pack_meta = array::with_capacity<u64>(var r, slot_packs.len());
+    var pack_mask = array::with_capacity<u64>(var r, slot_packs.len());
+    var pack_clear = array::with_capacity<u64>(var r, slot_packs.len());
+    var pack_min = array::with_capacity<i64>(var r, slot_packs.len());
+    var pack_limit = array::with_capacity<u64>(var r, slot_packs.len());
+    var spi: i64 = 0;
+    while slot_packs.get(spi) |sp| {
+        let fast_z = sp.pack_kind == 0 and sp.min_val == 0 and sp.max_enc <= 65535 and sp.word_idx >= 0 and sp.word_idx < 65536;
+        let pk_enc: u64 = if fast_z { 4 } else { cast<u64>(sp.pack_kind) };
+        let hi_enc: u64 = if fast_z { (sp.max_enc & 65535) << 40 } else { 0 };
+        let pm = pk_enc
+            | ((sp.bit_offset & 63) << 8)
+            | ((sp.set_shift & 63) << 16)
+            | ((cast<u64>(sp.word_idx) & 65535) << 24)
+            | hi_enc;
+        pack_meta.push(var r, pm);
+        pack_mask.push(var r, sp.mask);
+        pack_clear.push(var r, sp.clear_mask);
+        pack_min.push(var r, sp.min_val);
+        pack_limit.push(var r, if sp.pack_kind == 0 { sp.max_enc } else { sp.disallowed_mask });
+        spi = spi + 1;
+    }
+    var actions = array::with_capacity<BcAction>(var r, spec.actions.len());
+    var conjuncts = array::new<BcConjunct>(var r);
+    var action_conjuncts = array::new<i64>(var r);
+    var prime_invs = array::new<BcPrimeInv>(var r);
+    var reaches = array::with_capacity<BcExprFn>(var r, spec.reaches.len());
+    var liveness_preds = array::new<BcLivenessPred>(var r);
+    var max_regs: i64 = 1;
+    var max_inv_regs: i64 = 1;
+    var has_prime_invs = false;
+    var compiled_ok = true;
+    var out_code = array::new<BcInst>(var r);
+    var out_code_op = array::new<u64>(var r);
+    var out_code_imm = array::new<i64>(var r);
+    var out_param_table = array::new<i64>(var r);
+
+    region sr(mem::page_backing()) {
+        var var_offsets = array::with_capacity<i64>(var sr, spec.vars.len());
+        var var_lens = array::with_capacity<i64>(var sr, spec.vars.len());
+        var off: i64 = 0;
+        var vi: i64 = 0;
+        while spec.vars.at(vi) |vd| {
+            var_offsets.push(var sr, off);
+            var_lens.push(var sr, vd.array_len);
+            off = off + ast::var_slot_count(vd);
+            vi = vi + 1;
+        }
+
+        var c = BcCompiler {
+            ok: true,
+            set_base: layout.set_base,
+            next_reg: 0,
+            max_reg: 0,
+            scope_base: 0,
+            inline_depth: 0,
+            code: array::new<BcInst>(var sr),
+            param_table: array::new<i64>(var sr),
+            var_offsets: move var_offsets,
+            var_lens: move var_lens,
+            const_vals: copy_vals(var sr, const_vals),
+            locals: array::new<BcLocal>(var sr),
+            active_defs: array::new<i64>(var sr),
+        };
+
+        var ii: i64 = 0;
+        while spec.invariants.at(ii) |inv| {
+            if inv.has_prime {
+                has_prime_invs = true;
+                var ps: i64 = 0;
+                var pl: i64 = 0;
+                var pr: i64 = 0;
+                bc_compile_bool_fn(var sr, spec, layout, var c, inv.expr_id, var ps, var pl, var pr);
+                if pr > max_inv_regs { max_inv_regs = pr; }
+                prime_invs.push(var r, BcPrimeInv {
+                    inv_idx: ii,
+                    code_start: ps,
+                    code_len: pl,
+                    num_regs: pr,
+                });
+            } else {
+                var ceids = array::new<i64>(var sr);
+                bc_collect_conjuncts(var sr, spec, inv.expr_id, var ceids, 0);
+                var empty_names = array::new<string::String>(var sr);
+                var ci: i64 = 0;
+                while ceids.get(ci) |ceid| {
+                    let rmask = bc_compute_expr_read_mask(
+                        var sr, spec, ceid, mask_mode, c.var_offsets, c.var_lens, c.const_vals, var empty_names, 0, 0,
+                    );
+                    var cs: i64 = 0;
+                    var cl: i64 = 0;
+                    var cr: i64 = 0;
+                    bc_compile_bool_fn(var sr, spec, layout, var c, ceid, var cs, var cl, var cr);
+                    if cr > max_inv_regs { max_inv_regs = cr; }
+                    conjuncts.push(var r, BcConjunct {
+                        inv_idx: ii,
+                        code_start: cs,
+                        code_len: cl,
+                        num_regs: cr,
+                        read_mask: rmask,
+                    });
+                    ci = ci + 1;
+                }
+            }
+            ii = ii + 1;
+        }
+
+        var ri: i64 = 0;
+        while spec.reaches.at(ri) |rc| {
+            var rs: i64 = 0;
+            var rl: i64 = 0;
+            var rr: i64 = 0;
+            bc_compile_bool_fn(var sr, spec, layout, var c, rc.expr_id, var rs, var rl, var rr);
+            if rr > max_inv_regs { max_inv_regs = rr; }
+            reaches.push(var r, BcExprFn {
+                prop_idx: ri,
+                code_start: rs,
+                code_len: rl,
+                num_regs: rr,
+            });
+            ri = ri + 1;
+        }
+
+        var li: i64 = 0;
+        while spec.liveness.at(li) |lv| {
+            if lv.kind != ast::LivenessKind::NoDeadlock {
+                var as: i64 = 0;
+                var al: i64 = 0;
+                var ar: i64 = 0;
+                bc_compile_bool_fn(var sr, spec, layout, var c, lv.cond_a, var as, var al, var ar);
+                if ar > max_inv_regs { max_inv_regs = ar; }
+                var bs: i64 = 0;
+                var bl: i64 = 0;
+                var br: i64 = 0;
+                if lv.kind == ast::LivenessKind::LeadsTo {
+                    bc_compile_bool_fn(var sr, spec, layout, var c, lv.cond_b, var bs, var bl, var br);
+                    if br > max_inv_regs { max_inv_regs = br; }
+                }
+                liveness_preds.push(var r, BcLivenessPred {
+                    lv_idx: li,
+                    kind: lv.kind,
+                    cond_a_start: as,
+                    cond_a_len: al,
+                    cond_a_regs: ar,
+                    cond_b_start: bs,
+                    cond_b_len: bl,
+                    cond_b_regs: br,
+                });
+            }
+            li = li + 1;
+        }
+
+        var ai: i64 = 0;
+        while spec.actions.at(ai) |act| {
+            let ov_pos = find_mutant_action_override(spec, mutant_idx, act.name.as_bytes());
+            var ac_start: i64 = 0;
+            var ac_len: i64 = 0;
+            var ac_regs: i64 = 0;
+            var wmask: u64 = 0;
+            var is_fair = act.is_fair;
+            var pcnt = act.params.len();
+
+            if ov_pos >= 0 and mutant_idx >= 0 {
+                if spec.mutants.at(mutant_idx) |mut_decl| {
+                    if mut_decl.override_actions.at(ov_pos) |oa| {
+                        is_fair = oa.is_fair;
+                        pcnt = oa.params.len();
+                        var si: i64 = 0;
+                        while oa.stmt_ids.get(si) |sid| {
+                            wmask = wmask | bc_compute_stmt_write_mask(spec, sid, mask_mode, c.var_offsets, c.var_lens, c.const_vals, 0);
+                            si = si + 1;
+                        }
+                        if action_pdoms.at(ai) |apd| {
+                            bc_compile_action(var sr, spec, layout, slot_packs, var c, ai, oa, apd, var ac_start, var ac_len, var ac_regs);
+                        } else {
+                            c.ok = false;
+                        }
+                    }
+                }
+            } else {
+                var si: i64 = 0;
+                while act.stmt_ids.get(si) |sid| {
+                    wmask = wmask | bc_compute_stmt_write_mask(spec, sid, mask_mode, c.var_offsets, c.var_lens, c.const_vals, 0);
+                    si = si + 1;
+                }
+                if action_pdoms.at(ai) |apd| {
+                    bc_compile_action(var sr, spec, layout, slot_packs, var c, ai, act, apd, var ac_start, var ac_len, var ac_regs);
+                } else {
+                    c.ok = false;
+                }
+            }
+            if ac_regs > max_regs { max_regs = ac_regs; }
+
+            let cc_start = action_conjuncts.len();
+            var cj_i: i64 = 0;
+            while conjuncts.get(cj_i) |cj| {
+                if (cj.read_mask & wmask) != 0 {
+                    action_conjuncts.push(var r, cj_i);
+                }
+                cj_i = cj_i + 1;
+            }
+            let cc_len = action_conjuncts.len() - cc_start;
+
+            actions.push(var r, BcAction {
+                action_idx: ai,
+                code_start: ac_start,
+                code_len: ac_len,
+                num_regs: ac_regs,
+                param_count: pcnt,
+                is_fair: is_fair,
+                write_mask: wmask,
+                check_conj_start: cc_start,
+                check_conj_len: cc_len,
+            });
+            ai = ai + 1;
+        }
+
+        compiled_ok = c.ok;
+        if compiled_ok {
+            var ci2: i64 = 0;
+            while c.code.get(ci2) |inst| {
+                var eimm: i64 = 0;
+                let ew = bc_encode_inst_word(inst, var eimm);
+                out_code.push(var r, inst);
+                out_code_op.push(var r, ew);
+                out_code_imm.push(var r, eimm);
+                ci2 = ci2 + 1;
+            }
+            var pi2: i64 = 0;
+            while c.param_table.get(pi2) |pv| {
+                out_param_table.push(var r, pv);
+                pi2 = pi2 + 1;
+            }
+        }
+    }
+
+    if !compiled_ok {
+        return bc_unsupported_program(var r, move layout);
+    }
+
+    let sb = layout.set_base;
+    return BcProgram {
+        supported: true,
+        layout: move layout,
+        mask_mode: mask_mode,
+        set_base: sb,
+        max_regs: max_regs,
+        max_inv_regs: max_inv_regs,
+        has_prime_invs: has_prime_invs,
+        slot_packs: move slot_packs,
+        pack_meta: move pack_meta,
+        pack_mask: move pack_mask,
+        pack_clear: move pack_clear,
+        pack_min: move pack_min,
+        pack_limit: move pack_limit,
+        code: move out_code,
+        code_op: move out_code_op,
+        code_imm: move out_code_imm,
+        param_table: move out_param_table,
+        actions: move actions,
+        conjuncts: move conjuncts,
+        action_conjuncts: move action_conjuncts,
+        prime_invs: move prime_invs,
+        reaches: move reaches,
+        liveness_preds: move liveness_preds,
+    };
+}
+
+pub fn compile_spec_bc(var r: mem::Region, spec: ast::Spec) -> BcProgram {
+    let empty_layout = unsupported_layout(var r);
+    var out = bc_unsupported_program(var r, move empty_layout);
+    region heap_r(mem::page_backing()) {
+        var heap = new_val_heap(var heap_r);
+        let const_vals = resolve_consts_for_mutant_in_heap(var heap_r, spec, -1, var heap);
+        var init_trunc = false;
+        var eval_err = heap.fault.len() > 0;
+        region tmp(mem::page_backing()) {
+            let cache = build_eval_cache(var tmp, spec);
+            let init_states = enumerate_init_states_core(var tmp, var heap_r, spec, cache, const_vals, var heap, var init_trunc, var eval_err);
+            if !eval_err and heap.fault.len() == 0 and init_states.len() > 0 {
+                let layout = analyze_state_layout(var r, spec, -1, const_vals, init_states, heap);
+                if layout.supported {
+                    var action_pdoms = array::with_capacity<ActionParamDomains>(var tmp, spec.actions.len());
+                    var ai: i64 = 0;
+                    while spec.actions.at(ai) |act| {
+                        let pd = build_action_param_domains(var heap_r, var tmp, spec, act, const_vals, var heap);
+                        action_pdoms.push(var tmp, move pd);
+                        ai = ai + 1;
+                    }
+                    if heap.fault.len() == 0 {
+                        out = compile_bc_program(var r, spec, move layout, const_vals, action_pdoms, -1);
+                    }
+                }
+            }
+        }
+    }
+    return move out;
+}

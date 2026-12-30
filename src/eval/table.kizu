@@ -233,6 +233,43 @@ pub fn table1_find_or_insert(
     return nid;
 }
 
+pub fn table1_insert_missing(
+    var tbl: PackedStateTable1,
+    key: u64,
+    h: u64,
+    pos_in: i64,
+    parent: u32,
+    step: u32,
+    max_states: i64,
+    var truncated: bool,
+) -> i64 {
+    let nid = tbl.states.len();
+    if nid >= max_states or nid >= max_state_id_u32 {
+        truncated = true;
+        return -1;
+    }
+
+    var pos = pos_in;
+    if nid >= tbl.grow_at {
+        table1_grow(var tbl);
+        let m = tbl.mask;
+        pos = cast<i64>(h & m);
+        let bslice = tbl.buckets.as_slice();
+        while bslice[pos] != empty_u32 {
+            pos = cast<i64>((cast<u64>(pos) + 1) & m);
+        }
+    }
+
+    alloc_push_u64(var tbl.states, key);
+    alloc_push_u32(var tbl.parent_id, parent);
+    alloc_push_u32(var tbl.parent_step, step);
+    {
+        let bmut = tbl.buckets.as_mut_slice();
+        bmut[pos] = cast<u32>(nid);
+    }
+    return nid;
+}
+
 pub struct SlotW {
     pub hash32: u32,
     pub id: u32,

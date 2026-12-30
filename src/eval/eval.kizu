@@ -174,7 +174,9 @@ pub struct ExploreReport {
 pub struct ExploreDiag {
     pub report: ExploreReport,
     pub used_packed: bool,
+    pub used_bc: bool,
     pub fell_back: bool,
+    pub bc_fell_back: bool,
     pub layout_words: i64,
 }
 
@@ -6370,12 +6372,40 @@ fn run_bfs_core_diag(
     stop_on_fail_invs: array::Array<string::String>,
 ) -> ExploreDiag {
     if !opts.force_generic {
+        var bc_fell_back = false;
+        if !opts.disable_bc {
+            let bc_out = run_bfs_bc(var r, spec, mutant_idx, opts, stop_on_fail_invs);
+            if !bc_out.fell_back {
+                return ExploreDiag {
+                    report: move bc_out.report,
+                    used_packed: true,
+                    used_bc: true,
+                    fell_back: false,
+                    bc_fell_back: false,
+                    layout_words: bc_out.layout_words,
+                };
+            }
+            bc_fell_back = bc_out.bc_compiled;
+            if bc_out.bail_to_generic {
+                let rep = run_bfs_generic(var r, spec, mutant_idx, opts, stop_on_fail_invs);
+                return ExploreDiag {
+                    report: move rep,
+                    used_packed: false,
+                    used_bc: false,
+                    fell_back: bc_out.layout_supported,
+                    bc_fell_back: bc_fell_back,
+                    layout_words: 0,
+                };
+            }
+        }
         let out = run_bfs_packed(var r, spec, mutant_idx, opts, stop_on_fail_invs);
         if !out.fell_back {
             return ExploreDiag {
                 report: move out.report,
                 used_packed: true,
+                used_bc: false,
                 fell_back: false,
+                bc_fell_back: bc_fell_back,
                 layout_words: out.layout_words,
             };
         }
@@ -6383,7 +6413,9 @@ fn run_bfs_core_diag(
         return ExploreDiag {
             report: move rep,
             used_packed: false,
+            used_bc: false,
             fell_back: out.layout_supported,
+            bc_fell_back: bc_fell_back,
             layout_words: 0,
         };
     }
@@ -6391,7 +6423,9 @@ fn run_bfs_core_diag(
     return ExploreDiag {
         report: move rep,
         used_packed: false,
+        used_bc: false,
         fell_back: false,
+        bc_fell_back: false,
         layout_words: 0,
     };
 }
@@ -6412,6 +6446,7 @@ fn run_single_mutant_core(
     spec: ast::Spec,
     mi: i64,
     force_generic: bool,
+    disable_bc: bool,
     var out_eval_err: bool,
     var out_eval_err_msg: string::String in r,
 ) -> MutantResult in r {
@@ -6453,6 +6488,7 @@ fn run_single_mutant_core(
                 max_graph_nodes: 0,
                 max_graph_edges: 0,
                 force_generic: force_generic,
+                disable_bc: disable_bc,
             };
             let mrep = run_bfs_core(var mut_r, spec, mi, mopts, stop_invs);
             states_explored = mrep.distinct_states;
@@ -6585,7 +6621,7 @@ pub fn explore_base(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
 pub fn explore_single_mutant(var r: mem::Region, spec: ast::Spec, mutant_idx: i64) -> MutantResult {
     var dummy_err = false;
     var dummy_msg = string::new(var r);
-    return run_single_mutant_core(var r, spec, mutant_idx, false, var dummy_err, var dummy_msg);
+    return run_single_mutant_core(var r, spec, mutant_idx, false, false, var dummy_err, var dummy_msg);
 }
 
 pub fn explore_with_options(var r: mem::Region, spec: ast::Spec, opts: ExploreOptions) -> ExploreReport {
@@ -6593,11 +6629,15 @@ pub fn explore_with_options(var r: mem::Region, spec: ast::Spec, opts: ExploreOp
     var report = run_bfs_core(var r, spec, -1, opts, empty_stops);
     var mi: i64 = 0;
     while mi < spec.mutants.len() {
-        let mres = run_single_mutant_core(var r, spec, mi, opts.force_generic, var report.eval_error, var report.eval_error_msg);
+        let mres = run_single_mutant_core(var r, spec, mi, opts.force_generic, opts.disable_bc, var report.eval_error, var report.eval_error_msg);
         report.mutant_results.push(var r, move mres);
         mi = mi + 1;
     }
     return move report;
+}
+
+pub fn explore_packed_v1(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
+    return explore_with_options(var r, spec, packed_v1_explore_options());
 }
 
 pub fn explore_generic(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
@@ -6606,6 +6646,7 @@ pub fn explore_generic(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
         max_graph_nodes: 0,
         max_graph_edges: 0,
         force_generic: true,
+        disable_bc: true,
     };
     return explore_with_options(var r, spec, opts);
 }

@@ -11,6 +11,7 @@ pub struct ExploreOptions {
     pub max_graph_nodes: i64,
     pub max_graph_edges: i64,
     pub force_generic: bool,
+    pub disable_bc: bool,
 }
 
 pub fn default_explore_options() -> ExploreOptions {
@@ -19,6 +20,7 @@ pub fn default_explore_options() -> ExploreOptions {
         max_graph_nodes: 0,
         max_graph_edges: 0,
         force_generic: false,
+        disable_bc: false,
     };
 }
 
@@ -28,6 +30,17 @@ pub fn graph_explore_options() -> ExploreOptions {
         max_graph_nodes: 400,
         max_graph_edges: 4000,
         force_generic: false,
+        disable_bc: false,
+    };
+}
+
+pub fn packed_v1_explore_options() -> ExploreOptions {
+    return ExploreOptions {
+        record_graph: false,
+        max_graph_nodes: 0,
+        max_graph_edges: 0,
+        force_generic: false,
+        disable_bc: true,
     };
 }
 
