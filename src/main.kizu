@@ -1650,7 +1650,7 @@ fn main() -> io::Error!process::ExitStatus {
             let exp_opts = if emit_mermaid or html_path.len() > 0 {
                 eval::graph_explore_options()
             } else {
-                eval::default_explore_options()
+                eval::explore_options_with_jobs(jobs)
             };
             eval::explore_with_options(var r, parsed.spec, exp_opts)
         } else {

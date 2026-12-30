@@ -14,6 +14,8 @@ pub struct ExploreOptions {
     pub disable_bc: bool,
     pub disable_jit: bool,
     pub jit_threshold: i64,
+    pub jobs: i64,
+    pub par_threshold: i64,
 }
 
 pub fn default_explore_options() -> ExploreOptions {
@@ -25,6 +27,50 @@ pub fn default_explore_options() -> ExploreOptions {
         disable_bc: false,
         disable_jit: false,
         jit_threshold: 64,
+        jobs: 1,
+        par_threshold: 512,
+    };
+}
+
+pub fn explore_options_with_jobs(jobs: i64) -> ExploreOptions {
+    return ExploreOptions {
+        record_graph: false,
+        max_graph_nodes: 0,
+        max_graph_edges: 0,
+        force_generic: false,
+        disable_bc: false,
+        disable_jit: false,
+        jit_threshold: 64,
+        jobs: jobs,
+        par_threshold: 512,
+    };
+}
+
+pub fn parallel_explore_options(jobs: i64, par_threshold: i64) -> ExploreOptions {
+    return ExploreOptions {
+        record_graph: false,
+        max_graph_nodes: 0,
+        max_graph_edges: 0,
+        force_generic: false,
+        disable_bc: false,
+        disable_jit: false,
+        jit_threshold: 64,
+        jobs: jobs,
+        par_threshold: par_threshold,
+    };
+}
+
+pub fn parallel_bc_explore_options(jobs: i64, par_threshold: i64) -> ExploreOptions {
+    return ExploreOptions {
+        record_graph: false,
+        max_graph_nodes: 0,
+        max_graph_edges: 0,
+        force_generic: false,
+        disable_bc: false,
+        disable_jit: true,
+        jit_threshold: 64,
+        jobs: jobs,
+        par_threshold: par_threshold,
     };
 }
 
@@ -37,6 +83,8 @@ pub fn graph_explore_options() -> ExploreOptions {
         disable_bc: false,
         disable_jit: false,
         jit_threshold: 64,
+        jobs: 1,
+        par_threshold: 512,
     };
 }
 
@@ -49,6 +97,8 @@ pub fn packed_v1_explore_options() -> ExploreOptions {
         disable_bc: true,
         disable_jit: true,
         jit_threshold: 64,
+        jobs: 1,
+        par_threshold: 512,
     };
 }
 
@@ -61,6 +111,8 @@ pub fn bc_v2_explore_options() -> ExploreOptions {
         disable_bc: false,
         disable_jit: true,
         jit_threshold: 64,
+        jobs: 1,
+        par_threshold: 512,
     };
 }
 
@@ -73,6 +125,8 @@ pub fn jit_force_explore_options() -> ExploreOptions {
         disable_bc: false,
         disable_jit: false,
         jit_threshold: 0,
+        jobs: 1,
+        par_threshold: 512,
     };
 }
 

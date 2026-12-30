@@ -176,6 +176,8 @@ pub struct ExploreDiag {
     pub used_packed: bool,
     pub used_bc: bool,
     pub used_jit: bool,
+    pub used_parallel: bool,
+    pub parallel_workers: i64,
     pub fell_back: bool,
     pub bc_fell_back: bool,
     pub jit_fell_back: bool,
@@ -6384,6 +6386,8 @@ fn run_bfs_core_diag(
                     used_packed: true,
                     used_bc: true,
                     used_jit: bc_out.used_jit,
+                    used_parallel: bc_out.used_parallel,
+                    parallel_workers: bc_out.parallel_workers,
                     fell_back: false,
                     bc_fell_back: false,
                     jit_fell_back: false,
@@ -6400,6 +6404,8 @@ fn run_bfs_core_diag(
                     disable_bc: false,
                     disable_jit: true,
                     jit_threshold: opts.jit_threshold,
+                    jobs: 1,
+                    par_threshold: opts.par_threshold,
                 };
                 let retry_out = run_bfs_bc(var r, spec, mutant_idx, no_jit_opts, stop_on_fail_invs);
                 if !retry_out.fell_back {
@@ -6408,6 +6414,8 @@ fn run_bfs_core_diag(
                         used_packed: true,
                         used_bc: true,
                         used_jit: false,
+                        used_parallel: false,
+                        parallel_workers: 0,
                         fell_back: false,
                         bc_fell_back: false,
                         jit_fell_back: true,
@@ -6422,6 +6430,8 @@ fn run_bfs_core_diag(
                         used_packed: false,
                         used_bc: false,
                         used_jit: false,
+                        used_parallel: false,
+                        parallel_workers: 0,
                         fell_back: retry_out.layout_supported,
                         bc_fell_back: bc_fell_back,
                         jit_fell_back: true,
@@ -6437,6 +6447,8 @@ fn run_bfs_core_diag(
                         used_packed: false,
                         used_bc: false,
                         used_jit: false,
+                        used_parallel: false,
+                        parallel_workers: 0,
                         fell_back: bc_out.layout_supported,
                         bc_fell_back: bc_fell_back,
                         jit_fell_back: false,
@@ -6452,6 +6464,8 @@ fn run_bfs_core_diag(
                 used_packed: true,
                 used_bc: false,
                 used_jit: false,
+                used_parallel: false,
+                parallel_workers: 0,
                 fell_back: false,
                 bc_fell_back: bc_fell_back,
                 jit_fell_back: jit_fell_back,
@@ -6464,6 +6478,8 @@ fn run_bfs_core_diag(
             used_packed: false,
             used_bc: false,
             used_jit: false,
+            used_parallel: false,
+            parallel_workers: 0,
             fell_back: out.layout_supported,
             bc_fell_back: bc_fell_back,
             jit_fell_back: jit_fell_back,
@@ -6476,6 +6492,8 @@ fn run_bfs_core_diag(
         used_packed: false,
         used_bc: false,
         used_jit: false,
+        used_parallel: false,
+        parallel_workers: 0,
         fell_back: false,
         bc_fell_back: false,
         jit_fell_back: false,
@@ -6502,6 +6520,8 @@ fn run_single_mutant_core(
     disable_bc: bool,
     disable_jit: bool,
     jit_threshold: i64,
+    jobs: i64,
+    par_threshold: i64,
     var out_eval_err: bool,
     var out_eval_err_msg: string::String in r,
 ) -> MutantResult in r {
@@ -6546,6 +6566,8 @@ fn run_single_mutant_core(
                 disable_bc: disable_bc,
                 disable_jit: disable_jit,
                 jit_threshold: jit_threshold,
+                jobs: jobs,
+                par_threshold: par_threshold,
             };
             let mrep = run_bfs_core(var mut_r, spec, mi, mopts, stop_invs);
             states_explored = mrep.distinct_states;
@@ -6678,7 +6700,7 @@ pub fn explore_base(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
 pub fn explore_single_mutant(var r: mem::Region, spec: ast::Spec, mutant_idx: i64) -> MutantResult {
     var dummy_err = false;
     var dummy_msg = string::new(var r);
-    return run_single_mutant_core(var r, spec, mutant_idx, false, false, false, 64, var dummy_err, var dummy_msg);
+    return run_single_mutant_core(var r, spec, mutant_idx, false, false, false, 64, 1, 512, var dummy_err, var dummy_msg);
 }
 
 pub fn explore_with_options(var r: mem::Region, spec: ast::Spec, opts: ExploreOptions) -> ExploreReport {
@@ -6686,7 +6708,7 @@ pub fn explore_with_options(var r: mem::Region, spec: ast::Spec, opts: ExploreOp
     var report = run_bfs_core(var r, spec, -1, opts, empty_stops);
     var mi: i64 = 0;
     while mi < spec.mutants.len() {
-        let mres = run_single_mutant_core(var r, spec, mi, opts.force_generic, opts.disable_bc, opts.disable_jit, opts.jit_threshold, var report.eval_error, var report.eval_error_msg);
+        let mres = run_single_mutant_core(var r, spec, mi, opts.force_generic, opts.disable_bc, opts.disable_jit, opts.jit_threshold, opts.jobs, opts.par_threshold, var report.eval_error, var report.eval_error_msg);
         report.mutant_results.push(var r, move mres);
         mi = mi + 1;
     }
@@ -6714,6 +6736,8 @@ pub fn explore_generic(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
         disable_bc: true,
         disable_jit: true,
         jit_threshold: 64,
+        jobs: 1,
+        par_threshold: 512,
     };
     return explore_with_options(var r, spec, opts);
 }

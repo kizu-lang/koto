@@ -1050,6 +1050,8 @@ fn run_bc_bfs_fast_1w(
     var bail_kind: i64,
     var used_jit: bool,
     var jit_fell_back: bool,
+    var used_parallel: bool,
+    var parallel_workers: i64,
     var jit_distinct_states: i64,
     var jit_deadlock_id: i64,
     var jit_deadlock_trace: array::Array<TraceStep> in out_r,
@@ -1066,16 +1068,67 @@ fn run_bc_bfs_fast_1w(
     let num_acts = prog.actions.len();
     let nslots = prog.layout.total_slots;
     let max_states = spec.explore_max_states;
+    let eff_jobs = par_effective_jobs(opts.jobs);
+    let par_thresh = if opts.par_threshold >= 0 { opts.par_threshold } else { 512 };
+    let min_frontier: i64 = if par_thresh >= 64 { 16 } else { 1 };
 
     var qhead: i64 = 0;
+    var level_end = tables.tbl1.states.len();
     var jit_tried = false;
+    var par_tried = false;
 
     while bail_kind == 0 {
         let total_now = tables.tbl1.states.len();
         if qhead >= total_now {
             break;
         }
-        if !opts.disable_jit and !jit_tried and total_now >= opts.jit_threshold and jit_arm64_supported() {
+        let at_level_boundary = qhead == 0 or qhead == level_end;
+        if qhead == level_end {
+            level_end = total_now;
+        }
+        if eff_jobs > 1 and !par_tried and !truncated and at_level_boundary and total_now >= par_thresh and (total_now - qhead) >= min_frontier {
+            par_tried = true;
+            if !opts.disable_jit and jit_arm64_supported() {
+                var par_ok = false;
+                var jit_compiled = false;
+                run_par_jit_bfs_1w(
+                    var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                    need_deadlock, eff_jobs, tables, qhead, var inv_passed, var reach_done,
+                    var active_invs, var active_reaches, var total_edges, var bail_kind,
+                    var par_ok, var jit_compiled, var jit_distinct_states, var jit_deadlock_id, var jit_deadlock_trace,
+                    var heap, var inv_results, var reach_results,
+                );
+                if jit_compiled {
+                    if bail_kind != 0 {
+                        jit_fell_back = true;
+                    } else if par_ok {
+                        used_jit = true;
+                        used_parallel = true;
+                        parallel_workers = eff_jobs;
+                    }
+                    return;
+                }
+            } else {
+                var par_ok = false;
+                run_par_bc_bfs_1w(
+                    var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                    need_deadlock, eff_jobs, tables, qhead, var inv_passed, var reach_done,
+                    var active_invs, var active_reaches, var total_edges, var bail_kind,
+                    var par_ok, var jit_distinct_states, var jit_deadlock_id, var jit_deadlock_trace,
+                    var heap, var inv_results, var reach_results,
+                );
+                if bail_kind != 0 {
+                    return;
+                }
+                if par_ok {
+                    used_parallel = true;
+                    parallel_workers = eff_jobs;
+                    return;
+                }
+            }
+        }
+        let allow_seq_jit = eff_jobs <= 1 or par_tried or truncated or (par_thresh >= 64 and total_now >= par_thresh * 4);
+        if allow_seq_jit and !opts.disable_jit and !jit_tried and total_now >= opts.jit_threshold and jit_arm64_supported() {
             jit_tried = true;
             var jit_compiled = false;
             run_jit_bfs_1w(
@@ -2133,6 +2186,8 @@ struct BcBfsOutcome {
     bc_compiled: bool,
     used_jit: bool,
     jit_fell_back: bool,
+    used_parallel: bool,
+    parallel_workers: i64,
     fell_back: bool,
     bail_to_generic: bool,
     layout_words: i64,
@@ -2152,6 +2207,8 @@ fn empty_bc_outcome(
         bc_compiled: bc_compiled,
         used_jit: false,
         jit_fell_back: jit_fell_back,
+        used_parallel: false,
+        parallel_workers: 0,
         fell_back: fell_back,
         bail_to_generic: bail_to_generic,
         layout_words: 0,
@@ -2186,6 +2243,8 @@ fn run_bfs_bc(
     var bc_compiled = false;
     var used_jit = false;
     var jit_fell_back = false;
+    var used_parallel = false;
+    var parallel_workers: i64 = 0;
     var out_layout_words: i64 = 0;
 
     var heap = new_val_heap(var r);
@@ -2472,7 +2531,7 @@ fn run_bfs_bc(
                                 need_deadlock, var tables, var pre_m, var post_m, var regs_m, var iregs_m,
                                 var ipass_m, var rdone_m, var active_invs, var active_reaches,
                                 var total_edges, var truncated, var bail_kind,
-                                var used_jit, var jit_fell_back, var jit_distinct_states, var jit_deadlock_id, var jit_deadlock_trace,
+                                var used_jit, var jit_fell_back, var used_parallel, var parallel_workers, var jit_distinct_states, var jit_deadlock_id, var jit_deadlock_trace,
                                 var heap, var inv_results, var reach_results,
                             );
                         } else {
@@ -2491,7 +2550,7 @@ fn run_bfs_bc(
                         fell_back = true;
                         bail_to_generic = bail_kind == 2;
                     } else {
-                        distinct_states = if used_jit {
+                        distinct_states = if used_jit or used_parallel {
                             jit_distinct_states
                         } else if is_1w {
                             tables.tbl1.states.len()
@@ -2517,7 +2576,7 @@ fn run_bfs_bc(
                             var li: i64 = 0;
                             while spec.liveness.at(li) |lv| {
                                 var dead_u: i64 = -1;
-                                if used_jit {
+                                if used_jit or used_parallel {
                                     dead_u = jit_deadlock_id;
                                 } else {
                                     var u: i64 = 0;
@@ -2530,7 +2589,7 @@ fn run_bfs_bc(
                                     }
                                 }
                                 if dead_u >= 0 {
-                                    let tr = if used_jit {
+                                    let tr = if used_jit or used_parallel {
                                         clone_trace_steps(var r, jit_deadlock_trace)
                                     } else {
                                         bc_build_trace(var r, spec, prog.layout, const_vals, mutant_idx, action_ov_idx, action_pdoms, tables.tbl1, tables.tblw, var heap, dead_u)
@@ -2635,6 +2694,8 @@ fn run_bfs_bc(
         bc_compiled: bc_compiled,
         used_jit: used_jit,
         jit_fell_back: jit_fell_back,
+        used_parallel: used_parallel,
+        parallel_workers: parallel_workers,
         fell_back: false,
         bail_to_generic: false,
         layout_words: out_layout_words,

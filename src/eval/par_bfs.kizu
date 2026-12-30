@@ -1,0 +1,3253 @@
+import koto::ast;
+import std::array;
+import std::io;
+import std::math;
+import std::mem;
+import std::string;
+import std::thread;
+
+const par_hash_mul1: u64 = 13787848793156543929;
+const par_hash_mul2: u64 = 10723151780598845931;
+const par_max_local_id: i64 = 1073741820;
+const par_init_cand_cap: i64 = 4096;
+const par_init_out_cap: i64 = 4096;
+const par_max_out_cap: i64 = 16777216;
+
+fn par_effective_jobs(jobs: i64) -> i64 {
+    if jobs < 1 {
+        return 1;
+    }
+    if jobs > 4 {
+        return 4;
+    }
+    return jobs;
+}
+
+fn par_shard_count_for_jobs(eff_jobs: i64) -> i64 {
+    if eff_jobs <= 2 {
+        return 2;
+    }
+    return 4;
+}
+
+fn par_shard_bits_for_count(shard_count: i64) -> u64 {
+    if shard_count <= 2 {
+        return 1;
+    }
+    return 2;
+}
+
+fn par_hash_key(key: u64, use_key32: bool) -> u64 {
+    if use_key32 {
+        return key * par_hash_mul1;
+    }
+    let z = (key ^ (key >> 30)) * par_hash_mul1;
+    return (z ^ (z >> 27)) * par_hash_mul2;
+}
+
+fn par_shard_of_hash(h: u64, shard_shift: u64) -> i64 {
+    return cast<i64>(h >> shard_shift);
+}
+
+fn par_bucket_pos(h: u64, shard_bits: u64, ht_shift: u64) -> u64 {
+    return (h << shard_bits) >> ht_shift;
+}
+
+fn par_encode_gid(shard_id: i64, local_id: i64) -> u32 {
+    return (cast<u32>(local_id) << 2) | cast<u32>(shard_id);
+}
+
+fn par_gid_shard(gid: u32) -> i64 {
+    return cast<i64>(gid & 3);
+}
+
+fn par_gid_local(gid: u32) -> i64 {
+    return cast<i64>(gid >> 2);
+}
+
+fn par_jit_ht_shift_eff(ht_shift: u64, cand_16: bool) -> u64 {
+    if cand_16 {
+        return ht_shift - 32;
+    }
+    return ht_shift;
+}
+
+fn par_read_u64(base: usize, idx: i64) -> u64 {
+    let p = unsafe ptr_from_int<ptr<const u64>>(base + cast<usize>(idx) * 8);
+    return unsafe p.*;
+}
+
+fn par_write_u64(base: usize, idx: i64, val: u64) -> void {
+    let p = unsafe ptr_from_int<ptr<u64>>(base + cast<usize>(idx) * 8);
+    unsafe p.* = val;
+}
+
+fn par_read_u32(base: usize, idx: i64) -> u32 {
+    let p = unsafe ptr_from_int<ptr<const u32>>(base + cast<usize>(idx) * 4);
+    return unsafe p.*;
+}
+
+fn par_write_u32(base: usize, idx: i64, val: u32) -> void {
+    let p = unsafe ptr_from_int<ptr<u32>>(base + cast<usize>(idx) * 4);
+    unsafe p.* = val;
+}
+
+fn par_jit_ht_insert_rehash(
+    ht_addr: usize,
+    mask: u64,
+    shard_bits: u64,
+    ht_shift: u64,
+    use_key32: bool,
+    key: u64,
+) -> void {
+    let h = par_hash_key(key, use_key32);
+    var pos = par_bucket_pos(h, shard_bits, ht_shift);
+    if use_key32 {
+        let k32 = cast<u32>(key);
+        while true {
+            let slot = unsafe ptr_from_int<ptr<u32>>(ht_addr + cast<usize>(pos) * 4);
+            if unsafe slot.* == empty_u32 {
+                unsafe slot.* = k32;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    } else {
+        while true {
+            let slot = unsafe ptr_from_int<ptr<u64>>(ht_addr + cast<usize>(pos) * 8);
+            if unsafe slot.* == 0xffffffffffffffff {
+                unsafe slot.* = key;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
+struct ParJitShard {
+    shard_id: i64,
+    shard_count: i64,
+    key_mode: i64,
+    cand_16: bool,
+    cand_stride: i64,
+    shard_bits: u64,
+    ht_addr: usize,
+    ht_cap: i64,
+    ht_mask: u64,
+    ht_shift: u64,
+    ht_grow_at: i64,
+    states_addr: usize,
+    parent_id_addr: usize,
+    parent_step_addr: usize,
+    buf_cap: i64,
+    qhead: i64,
+    wave_end: i64,
+    state_count: i64,
+    total_edges: i64,
+    max_states_cap: i64,
+    has_sentinel: bool,
+    truncated: bool,
+    bail_kind: i64,
+    self_cand_addr: usize,
+    self_cand_cap: i64,
+    out_addr: [4]usize,
+    out_cap: [4]i64,
+    out_len: [4]i64,
+    inv_active_mask: u64,
+    reach_active_mask: u64,
+    first_deadlock_lid: i64,
+    inv_fail_lid: [64]i64,
+    inv_fail_word: [64]u64,
+    reach_hit_lid: [64]i64,
+    reach_hit_word: [64]u64,
+}
+
+struct ParJitWorkerScratch {
+    inv_slots: array::Array<i64>,
+    inv_regs: array::Array<i64>,
+}
+
+struct ParJitSharedCtx {
+    code_addr: usize,
+    param_table_addr: usize,
+    step_mode: i64,
+    shard_count: i64,
+    nslots: i64,
+    set_base: i64,
+    num_invs: i64,
+    num_reaches: i64,
+    in_addr: [16]usize,
+    in_len: [16]i64,
+    code_op: []u64,
+    code_imm: []i64,
+    pack_meta: []u64,
+    pack_mask: []u64,
+    pack_min: []i64,
+    actions: []BcAction,
+    conjuncts: []BcConjunct,
+    action_conjuncts: []i64,
+    reaches: []BcExprFn,
+    schemas: []MapSchema,
+}
+
+fn par_jit_shard_empty(
+    shard_id: i64,
+    shard_count: i64,
+    key_mode: i64,
+    cand_16: bool,
+    cand_stride: i64,
+    shard_bits: u64,
+) -> ParJitShard {
+    var inv_lids = [64]i64{};
+    var rc_lids = [64]i64{};
+    var i: i64 = 0;
+    while i < 64 {
+        inv_lids[i] = -1;
+        rc_lids[i] = -1;
+        i = i + 1;
+    }
+    return ParJitShard {
+        shard_id: shard_id,
+        shard_count: shard_count,
+        key_mode: key_mode,
+        cand_16: cand_16,
+        cand_stride: cand_stride,
+        shard_bits: shard_bits,
+        ht_addr: 0,
+        ht_cap: 0,
+        ht_mask: 0,
+        ht_shift: 0,
+        ht_grow_at: 0,
+        states_addr: 0,
+        parent_id_addr: 0,
+        parent_step_addr: 0,
+        buf_cap: 0,
+        qhead: 0,
+        wave_end: 0,
+        state_count: 0,
+        total_edges: 0,
+        max_states_cap: 0,
+        has_sentinel: false,
+        truncated: false,
+        bail_kind: 0,
+        self_cand_addr: 0,
+        self_cand_cap: 0,
+        out_addr: [4]usize{},
+        out_cap: [4]i64{},
+        out_len: [4]i64{},
+        inv_active_mask: 0,
+        reach_active_mask: 0,
+        first_deadlock_lid: -1,
+        inv_fail_lid: inv_lids,
+        inv_fail_word: [64]u64{},
+        reach_hit_lid: rc_lids,
+        reach_hit_word: [64]u64{},
+    };
+}
+
+fn par_jit_shard_free_bufs(var sh: ParJitShard) -> void {
+    jit_os_free(sh.ht_addr);
+    jit_os_free(sh.states_addr);
+    jit_os_free(sh.parent_id_addr);
+    jit_os_free(sh.parent_step_addr);
+    jit_os_free(sh.self_cand_addr);
+    var k: i64 = 0;
+    while k < 4 {
+        jit_os_free(sh.out_addr[k]);
+        sh.out_addr[k] = 0;
+        sh.out_cap[k] = 0;
+        sh.out_len[k] = 0;
+        k = k + 1;
+    }
+    sh.ht_addr = 0;
+    sh.states_addr = 0;
+    sh.parent_id_addr = 0;
+    sh.parent_step_addr = 0;
+    sh.self_cand_addr = 0;
+}
+
+fn par_jit_shards_deinit(var shards: array::Array<ParJitShard>) -> void {
+    var i: i64 = 0;
+    while i < shards.len() {
+        if shards.at_mut(i) |var sh| {
+            par_jit_shard_free_bufs(var sh);
+        }
+        i = i + 1;
+    }
+}
+
+fn par_jit_scratch_deinit(alloc: Allocator, var states: array::Array<ParJitWorkerScratch>) -> void {
+    while states.len() > 0 {
+        let st = states.pop_or_panic();
+        st.inv_slots.deinit(alloc);
+        st.inv_regs.deinit(alloc);
+    }
+}
+
+fn par_jit_shard_grow_limit(sh: ParJitShard) -> i64 {
+    return if sh.ht_grow_at < sh.buf_cap { sh.ht_grow_at } else { sh.buf_cap };
+}
+
+fn par_jit_shard_alloc_init(var sh: ParJitShard, init_count: i64) -> bool {
+    var hcap: i64 = 1024;
+    while (hcap * 5) / 8 <= init_count + 64 and hcap < 1073741824 {
+        hcap = hcap * 2;
+    }
+    let grow_at = (hcap * 5) / 8;
+    var bcap = grow_at;
+    if bcap < init_count + 64 {
+        bcap = init_count + 64;
+    }
+    let use_key32 = sh.key_mode == 0;
+    let elem_sz: usize = if use_key32 { 4 } else { 8 };
+    let ht_bytes = cast<usize>(hcap) * elem_sz;
+    let ht_addr = jit_os_malloc(ht_bytes);
+    if ht_addr == 0 {
+        return false;
+    }
+    jit_os_memset(ht_addr, 255, ht_bytes);
+
+    let st_addr = jit_os_malloc(cast<usize>(bcap) * 8);
+    let pid_addr = jit_os_malloc(cast<usize>(bcap) * 4);
+    let pst_addr = jit_os_malloc(cast<usize>(bcap) * 4);
+    let cand_addr = jit_os_malloc(cast<usize>(par_init_cand_cap) * cast<usize>(sh.cand_stride));
+    if st_addr == 0 or pid_addr == 0 or pst_addr == 0 or cand_addr == 0 {
+        jit_os_free(ht_addr);
+        jit_os_free(st_addr);
+        jit_os_free(pid_addr);
+        jit_os_free(pst_addr);
+        jit_os_free(cand_addr);
+        return false;
+    }
+
+    sh.ht_addr = ht_addr;
+    sh.ht_cap = hcap;
+    sh.ht_mask = cast<u64>(hcap - 1);
+    sh.ht_shift = cast<u64>(math::leading_zeros<u64>(sh.ht_mask));
+    sh.ht_grow_at = grow_at;
+    sh.states_addr = st_addr;
+    sh.parent_id_addr = pid_addr;
+    sh.parent_step_addr = pst_addr;
+    sh.buf_cap = bcap;
+    sh.self_cand_addr = cand_addr;
+    sh.self_cand_cap = par_init_cand_cap;
+
+    var k: i64 = 0;
+    while k < sh.shard_count {
+        if k != sh.shard_id {
+            let oa = jit_os_malloc(cast<usize>(par_init_out_cap) * cast<usize>(sh.cand_stride));
+            if oa == 0 {
+                par_jit_shard_free_bufs(var sh);
+                return false;
+            }
+            sh.out_addr[k] = oa;
+            sh.out_cap[k] = par_init_out_cap;
+            sh.out_len[k] = 0;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn par_jit_shard_grow(var sh: ParJitShard) -> bool {
+    let new_cap = sh.ht_cap * 2;
+    if new_cap <= sh.ht_cap or new_cap > 1073741824 {
+        return false;
+    }
+    let use_key32 = sh.key_mode == 0;
+    let elem_sz: usize = if use_key32 { 4 } else { 8 };
+    let ht_bytes = cast<usize>(new_cap) * elem_sz;
+    let new_ht = jit_os_malloc(ht_bytes);
+    if new_ht == 0 {
+        return false;
+    }
+    jit_os_memset(new_ht, 255, ht_bytes);
+    let new_mask = cast<u64>(new_cap - 1);
+    let new_shift = cast<u64>(math::leading_zeros<u64>(new_mask));
+    let n = sh.state_count;
+    var i: i64 = 0;
+    while i < n {
+        let key = par_read_u64(sh.states_addr, i);
+        if sh.key_mode == 2 and key == 0xffffffffffffffff {
+            sh.has_sentinel = true;
+        } else {
+            par_jit_ht_insert_rehash(new_ht, new_mask, sh.shard_bits, new_shift, use_key32, key);
+        }
+        i = i + 1;
+    }
+    jit_os_free(sh.ht_addr);
+    sh.ht_addr = new_ht;
+    sh.ht_cap = new_cap;
+    sh.ht_mask = new_mask;
+    sh.ht_shift = new_shift;
+    sh.ht_grow_at = (new_cap * 5) / 8;
+
+    var target_bcap = sh.ht_grow_at;
+    if target_bcap <= sh.state_count {
+        target_bcap = sh.state_count + 1;
+    }
+    if target_bcap > sh.buf_cap {
+        let new_st = jit_os_realloc(sh.states_addr, cast<usize>(target_bcap) * 8);
+        if new_st == 0 {
+            return false;
+        }
+        sh.states_addr = new_st;
+        let new_pid = jit_os_realloc(sh.parent_id_addr, cast<usize>(target_bcap) * 4);
+        if new_pid == 0 {
+            return false;
+        }
+        sh.parent_id_addr = new_pid;
+        let new_pst = jit_os_realloc(sh.parent_step_addr, cast<usize>(target_bcap) * 4);
+        if new_pst == 0 {
+            return false;
+        }
+        sh.parent_step_addr = new_pst;
+        sh.buf_cap = target_bcap;
+    }
+    return true;
+}
+
+fn par_jit_shard_grow_self_cand(var sh: ParJitShard) -> bool {
+    let new_cap = sh.self_cand_cap * 2;
+    if new_cap <= sh.self_cand_cap or new_cap > 4194304 {
+        return false;
+    }
+    let new_cand = jit_os_realloc(sh.self_cand_addr, cast<usize>(new_cap) * cast<usize>(sh.cand_stride));
+    if new_cand == 0 {
+        return false;
+    }
+    sh.self_cand_addr = new_cand;
+    sh.self_cand_cap = new_cap;
+    return true;
+}
+
+fn par_jit_shard_grow_out(var sh: ParJitShard, ts: i64) -> bool {
+    if ts < 0 or ts >= sh.shard_count or ts == sh.shard_id {
+        return false;
+    }
+    let old_cap = sh.out_cap[ts];
+    let new_cap = old_cap * 2;
+    if new_cap <= old_cap or new_cap > par_max_out_cap {
+        return false;
+    }
+    let new_ptr = jit_os_realloc(sh.out_addr[ts], cast<usize>(new_cap) * cast<usize>(sh.cand_stride));
+    if new_ptr == 0 {
+        return false;
+    }
+    sh.out_addr[ts] = new_ptr;
+    sh.out_cap[ts] = new_cap;
+    return true;
+}
+
+fn par_jit_init_shards_from_table1(
+    alloc: Allocator,
+    tables: PackedTables,
+    qhead_in: i64,
+    need_deadlock: bool,
+    shard_count: i64,
+    key_mode: i64,
+    cand_16: bool,
+    cand_stride: i64,
+    var shards: array::Array<ParJitShard>,
+    var warmup_dl_gid: u32,
+) -> bool {
+    let shard_bits = par_shard_bits_for_count(shard_count);
+    let shard_shift = 64 - shard_bits;
+    let use_key32 = key_mode == 0;
+    let n = tables.tbl1.states.len();
+    let sslice = tables.tbl1.states.as_slice();
+    let pslice = tables.tbl1.parent_id.as_slice();
+    let kslice = tables.tbl1.parent_step.as_slice();
+
+    var counts = [4]i64{};
+    var i: i64 = 0;
+    while i < n {
+        let h = par_hash_key(sslice[i], use_key32);
+        let s = par_shard_of_hash(h, shard_shift);
+        counts[s] = counts[s] + 1;
+        i = i + 1;
+    }
+
+    var s: i64 = 0;
+    while s < shard_count {
+        var sh = par_jit_shard_empty(s, shard_count, key_mode, cand_16, cand_stride, shard_bits);
+        if !par_jit_shard_alloc_init(var sh, counts[s]) {
+            par_jit_shards_deinit(var shards);
+            return false;
+        }
+        if shards.push_alloc(alloc, sh) {
+        } else |_| {
+            par_jit_shard_free_bufs(var sh);
+            par_jit_shards_deinit(var shards);
+            return false;
+        }
+        s = s + 1;
+    }
+
+    var id_map = array::new_alloc<u32>(alloc);
+    defer id_map.deinit(alloc);
+    if id_map.reserve_alloc(alloc, n) {} else |_| {
+        par_jit_shards_deinit(var shards);
+        return false;
+    }
+    i = 0;
+    while i < n {
+        if id_map.push_alloc(alloc, empty_u32) {} else |_| {
+            par_jit_shards_deinit(var shards);
+            return false;
+        }
+        i = i + 1;
+    }
+
+    let id_mut = id_map.as_mut_slice();
+    let sh_mut = shards.as_mut_slice();
+
+    i = 0;
+    while i < qhead_in {
+        let key = sslice[i];
+        let h = par_hash_key(key, use_key32);
+        let sid = par_shard_of_hash(h, shard_shift);
+        let lid = sh_mut[sid].state_count;
+        sh_mut[sid].state_count = lid + 1;
+        par_write_u64(sh_mut[sid].states_addr, lid, key);
+        if key_mode == 2 and key == 0xffffffffffffffff {
+            sh_mut[sid].has_sentinel = true;
+        } else {
+            par_jit_ht_insert_rehash(sh_mut[sid].ht_addr, sh_mut[sid].ht_mask, shard_bits, sh_mut[sid].ht_shift, use_key32, key);
+        }
+        id_mut[i] = par_encode_gid(sid, lid);
+        i = i + 1;
+    }
+
+    s = 0;
+    while s < shard_count {
+        sh_mut[s].qhead = sh_mut[s].state_count;
+        s = s + 1;
+    }
+
+    i = qhead_in;
+    while i < n {
+        let key = sslice[i];
+        let h = par_hash_key(key, use_key32);
+        let sid = par_shard_of_hash(h, shard_shift);
+        let lid = sh_mut[sid].state_count;
+        sh_mut[sid].state_count = lid + 1;
+        par_write_u64(sh_mut[sid].states_addr, lid, key);
+        if key_mode == 2 and key == 0xffffffffffffffff {
+            sh_mut[sid].has_sentinel = true;
+        } else {
+            par_jit_ht_insert_rehash(sh_mut[sid].ht_addr, sh_mut[sid].ht_mask, shard_bits, sh_mut[sid].ht_shift, use_key32, key);
+        }
+        id_mut[i] = par_encode_gid(sid, lid);
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < n {
+        let gid = id_mut[i];
+        let sid = par_gid_shard(gid);
+        let lid = par_gid_local(gid);
+        let old_pid = pslice[i];
+        let new_pid = if old_pid == empty_u32 { empty_u32 } else { id_mut[cast<i64>(old_pid)] };
+        par_write_u32(sh_mut[sid].parent_id_addr, lid, new_pid);
+        par_write_u32(sh_mut[sid].parent_step_addr, lid, kslice[i]);
+        i = i + 1;
+    }
+
+    warmup_dl_gid = empty_u32;
+    if need_deadlock {
+        var u: i64 = 0;
+        while u < qhead_in {
+            if !bitflags_get(tables.enabled_bits, u) {
+                warmup_dl_gid = id_mut[u];
+                break;
+            }
+            u = u + 1;
+        }
+    }
+    return true;
+}
+
+fn par_worker_check_action_conjuncts(
+    ctx: ParJitSharedCtx,
+    var scratch: ParJitWorkerScratch,
+    var sh: ParJitShard,
+    ev_word: u64,
+    sid: i64,
+    ai: i64,
+) -> void {
+    let slots = scratch.inv_slots.as_mut_slice();
+    let regs = scratch.inv_regs.as_mut_slice();
+    bc_unpack_1w(ctx.pack_meta, ctx.pack_mask, ctx.pack_min, ctx.nslots, ev_word, var slots);
+    let act = ctx.actions[ai];
+    var pos = act.check_conj_start;
+    let end = act.check_conj_start + act.check_conj_len;
+    var bk: i64 = 0;
+    while pos < end and bk == 0 {
+        let cj = ctx.conjuncts[ctx.action_conjuncts[pos]];
+        let bit = cast<u64>(1) << cast<u64>(cj.inv_idx);
+        if (sh.inv_active_mask & bit) != 0 {
+            let holds = bc_eval_bool(ctx.code_op, ctx.code_imm, ctx.schemas, ctx.set_base, slots, slots, var regs, cj.code_start, var bk);
+            if bk != 0 {
+                sh.bail_kind = bk;
+                return;
+            }
+            if !holds {
+                sh.inv_active_mask = sh.inv_active_mask & (bit ^ 0xffffffffffffffff);
+                if sh.inv_fail_lid[cj.inv_idx] < 0 {
+                    sh.inv_fail_lid[cj.inv_idx] = sid;
+                    sh.inv_fail_word[cj.inv_idx] = ev_word;
+                }
+            }
+        }
+        pos = pos + 1;
+    }
+    if sh.reach_active_mask != 0 {
+        var ri: i64 = 0;
+        while ri < ctx.num_reaches and bk == 0 {
+            let rc = ctx.reaches[ri];
+            let bit = cast<u64>(1) << cast<u64>(rc.prop_idx);
+            if (sh.reach_active_mask & bit) != 0 {
+                let hit = bc_eval_bool(ctx.code_op, ctx.code_imm, ctx.schemas, ctx.set_base, slots, slots, var regs, rc.code_start, var bk);
+                if bk != 0 {
+                    sh.bail_kind = bk;
+                    return;
+                }
+                if hit {
+                    sh.reach_active_mask = sh.reach_active_mask & (bit ^ 0xffffffffffffffff);
+                    if sh.reach_hit_lid[rc.prop_idx] < 0 {
+                        sh.reach_hit_lid[rc.prop_idx] = sid;
+                        sh.reach_hit_word[rc.prop_idx] = ev_word;
+                    }
+                }
+            }
+            ri = ri + 1;
+        }
+    }
+}
+
+fn par_worker_check_reaches(
+    ctx: ParJitSharedCtx,
+    var scratch: ParJitWorkerScratch,
+    var sh: ParJitShard,
+    ev_word: u64,
+    sid: i64,
+) -> void {
+    let slots = scratch.inv_slots.as_mut_slice();
+    let regs = scratch.inv_regs.as_mut_slice();
+    bc_unpack_1w(ctx.pack_meta, ctx.pack_mask, ctx.pack_min, ctx.nslots, ev_word, var slots);
+    var bk: i64 = 0;
+    var ri: i64 = 0;
+    while ri < ctx.num_reaches and bk == 0 {
+        let rc = ctx.reaches[ri];
+        let bit = cast<u64>(1) << cast<u64>(rc.prop_idx);
+        if (sh.reach_active_mask & bit) != 0 {
+            let hit = bc_eval_bool(ctx.code_op, ctx.code_imm, ctx.schemas, ctx.set_base, slots, slots, var regs, rc.code_start, var bk);
+            if bk != 0 {
+                sh.bail_kind = bk;
+                return;
+            }
+            if hit {
+                sh.reach_active_mask = sh.reach_active_mask & (bit ^ 0xffffffffffffffff);
+                if sh.reach_hit_lid[rc.prop_idx] < 0 {
+                    sh.reach_hit_lid[rc.prop_idx] = sid;
+                    sh.reach_hit_word[rc.prop_idx] = ev_word;
+                }
+            }
+        }
+        ri = ri + 1;
+    }
+}
+
+fn par_jit_run_kernel_loop(
+    ctx: ParJitSharedCtx,
+    var scratch: ParJitWorkerScratch,
+    var sh: ParJitShard,
+    mode: i64,
+    cand_addr: usize,
+    cand_cap: i64,
+    cand_len_in: i64,
+) -> void {
+    var jctx = [48]u64{};
+    jctx[jit_ctx_ht_ptr] = cast<u64>(sh.ht_addr);
+    jctx[jit_ctx_ht_mask] = sh.ht_mask;
+    jctx[jit_ctx_states_ptr] = cast<u64>(sh.states_addr);
+    jctx[jit_ctx_parent_id_ptr] = cast<u64>(sh.parent_id_addr);
+    jctx[jit_ctx_parent_step_ptr] = cast<u64>(sh.parent_step_addr);
+    jctx[jit_ctx_cand_ptr] = cast<u64>(cand_addr);
+    jctx[jit_ctx_cand_cap] = cast<u64>(cand_cap);
+    jctx[jit_ctx_param_table_ptr] = cast<u64>(ctx.param_table_addr);
+    jctx[jit_ctx_qhead] = cast<u64>(sh.qhead);
+    jctx[jit_ctx_state_count] = cast<u64>(sh.state_count);
+    jctx[jit_ctx_total_edges] = cast<u64>(sh.total_edges);
+    jctx[jit_ctx_grow_limit] = cast<u64>(par_jit_shard_grow_limit(sh));
+    jctx[jit_ctx_max_states] = cast<u64>(sh.max_states_cap);
+    jctx[jit_ctx_cand_pos] = 0;
+    jctx[jit_ctx_cand_len] = cast<u64>(cand_len_in);
+    jctx[jit_ctx_inv_active_mask] = sh.inv_active_mask;
+    jctx[jit_ctx_reach_active_mask] = sh.reach_active_mask;
+    jctx[jit_ctx_first_deadlock_id] = cast<u64>(sh.first_deadlock_lid);
+    jctx[jit_ctx_truncated] = if sh.truncated { 1 } else { 0 };
+    jctx[jit_ctx_has_sentinel] = if sh.has_sentinel { 1 } else { 0 };
+    jctx[jit_ctx_ht_shift] = par_jit_ht_shift_eff(sh.ht_shift, sh.cand_16);
+    jctx[jit_ctx_par_mode] = cast<u64>(mode);
+    jctx[jit_ctx_par_wave_end] = cast<u64>(sh.wave_end);
+    jctx[jit_ctx_par_my_shard] = cast<u64>(sh.shard_id);
+    var k: i64 = 0;
+    while k < 4 {
+        jctx[jit_ctx_par_out_ptr_0 + k] = cast<u64>(sh.out_addr[k]);
+        jctx[jit_ctx_par_out_len_0 + k] = cast<u64>(sh.out_len[k]);
+        jctx[jit_ctx_par_out_cap_0 + k] = cast<u64>(sh.out_cap[k]);
+        k = k + 1;
+    }
+
+    while true {
+        var rc: i64 = 0;
+        {
+            let jview = jctx.as_mut_slice();
+            rc = jit_os_invoke(ctx.code_addr, mut_ptr_of(jview));
+        }
+        sh.state_count = cast<i64>(jctx[jit_ctx_state_count]);
+        sh.has_sentinel = jctx[jit_ctx_has_sentinel] != 0;
+        if rc == jit_rc_done {
+            break;
+        }
+        if rc == jit_rc_need_grow {
+            if !par_jit_shard_grow(var sh) {
+                sh.bail_kind = 1;
+                return;
+            }
+            jctx[jit_ctx_ht_ptr] = cast<u64>(sh.ht_addr);
+            jctx[jit_ctx_ht_mask] = sh.ht_mask;
+            jctx[jit_ctx_ht_shift] = par_jit_ht_shift_eff(sh.ht_shift, sh.cand_16);
+            jctx[jit_ctx_states_ptr] = cast<u64>(sh.states_addr);
+            jctx[jit_ctx_parent_id_ptr] = cast<u64>(sh.parent_id_addr);
+            jctx[jit_ctx_parent_step_ptr] = cast<u64>(sh.parent_step_addr);
+            jctx[jit_ctx_grow_limit] = cast<u64>(par_jit_shard_grow_limit(sh));
+            continue;
+        }
+        if rc == jit_rc_need_cand_grow {
+            if !par_jit_shard_grow_self_cand(var sh) {
+                sh.bail_kind = 1;
+                return;
+            }
+            jctx[jit_ctx_cand_ptr] = cast<u64>(sh.self_cand_addr);
+            jctx[jit_ctx_cand_cap] = cast<u64>(sh.self_cand_cap);
+            continue;
+        }
+        if rc == jit_rc_need_out_grow {
+            let ts = cast<i64>(jctx[jit_ctx_event_action_idx]);
+            if !par_jit_shard_grow_out(var sh, ts) {
+                sh.bail_kind = 1;
+                return;
+            }
+            jctx[jit_ctx_par_out_ptr_0 + ts] = cast<u64>(sh.out_addr[ts]);
+            jctx[jit_ctx_par_out_cap_0 + ts] = cast<u64>(sh.out_cap[ts]);
+            continue;
+        }
+        if rc == jit_rc_inv_fail {
+            let sid = cast<i64>(jctx[jit_ctx_event_state_id]);
+            let ai = cast<i64>(jctx[jit_ctx_event_action_idx]);
+            let ev_word = jctx[jit_ctx_event_word];
+            par_worker_check_action_conjuncts(ctx, var scratch, var sh, ev_word, sid, ai);
+            if sh.bail_kind != 0 {
+                return;
+            }
+            jctx[jit_ctx_inv_active_mask] = sh.inv_active_mask;
+            jctx[jit_ctx_reach_active_mask] = sh.reach_active_mask;
+            continue;
+        }
+        if rc == jit_rc_reach {
+            let sid = cast<i64>(jctx[jit_ctx_event_state_id]);
+            let ev_word = jctx[jit_ctx_event_word];
+            par_worker_check_reaches(ctx, var scratch, var sh, ev_word, sid);
+            if sh.bail_kind != 0 {
+                return;
+            }
+            jctx[jit_ctx_reach_active_mask] = sh.reach_active_mask;
+            continue;
+        }
+        if rc == jit_rc_truncated {
+            sh.truncated = true;
+            return;
+        }
+        let bk = cast<i64>(jctx[jit_ctx_bail_kind]);
+        sh.bail_kind = if bk == 2 { 2 } else { 1 };
+        return;
+    }
+
+    sh.qhead = cast<i64>(jctx[jit_ctx_qhead]);
+    sh.state_count = cast<i64>(jctx[jit_ctx_state_count]);
+    sh.total_edges = cast<i64>(jctx[jit_ctx_total_edges]);
+    sh.has_sentinel = jctx[jit_ctx_has_sentinel] != 0;
+    sh.first_deadlock_lid = cast<i64>(jctx[jit_ctx_first_deadlock_id]);
+    if mode == 0 {
+        k = 0;
+        while k < 4 {
+            sh.out_len[k] = cast<i64>(jctx[jit_ctx_par_out_len_0 + k]);
+            k = k + 1;
+        }
+    }
+}
+
+fn par_jit_run_shard_step(
+    ctx: ParJitSharedCtx,
+    var scratch: ParJitWorkerScratch,
+    var sh: ParJitShard,
+) -> void {
+    if ctx.step_mode == 0 {
+        if sh.qhead < sh.wave_end {
+            let sc_addr = sh.self_cand_addr;
+            let sc_cap = sh.self_cand_cap;
+            par_jit_run_kernel_loop(ctx, var scratch, var sh, 0, sc_addr, sc_cap, 0);
+        }
+        return;
+    }
+    let s = sh.shard_id;
+    var w: i64 = 0;
+    while w < ctx.shard_count and sh.bail_kind == 0 and !sh.truncated {
+        if w != s {
+            let in_l = ctx.in_len[w * 4 + s];
+            if in_l > 0 {
+                let in_a = ctx.in_addr[w * 4 + s];
+                par_jit_run_kernel_loop(ctx, var scratch, var sh, 1, in_a, in_l, in_l);
+            }
+        }
+        w = w + 1;
+    }
+}
+
+fn par_jit_wave_worker(
+    ctx: ParJitSharedCtx,
+    var scratch: ParJitWorkerScratch,
+    var part: []ParJitShard,
+    _chunk_idx: i64,
+) -> thread::Error!void {
+    let n = mem::count<ParJitShard>(part);
+    var idx: i64 = 0;
+    while idx < n {
+        var sh = part[idx];
+        par_jit_run_shard_step(ctx, var scratch, var sh);
+        part[idx] = sh;
+        idx = idx + 1;
+    }
+    return;
+}
+
+fn par_jit_build_trace(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    shards: []ParJitShard,
+    var heap: ValHeap in out_r,
+    target_gid: u32,
+) -> array::Array<TraceStep> in out_r {
+    var trace = array::new<TraceStep>(var out_r);
+    region tr_r(mem::page_backing()) {
+        var rev = array::new<u32>(var tr_r);
+        var need_env = false;
+        var cur = target_gid;
+        while cur != empty_u32 {
+            rev.push(var tr_r, cur);
+            let s = par_gid_shard(cur);
+            let lid = par_gid_local(cur);
+            let pid = par_read_u32(shards[s].parent_id_addr, lid);
+            if pid != empty_u32 {
+                let code = par_read_u32(shards[s].parent_step_addr, lid);
+                if code == step_reexec_u32 {
+                    need_env = true;
+                }
+            }
+            cur = pid;
+        }
+        let nslots = prog.layout.total_slots;
+        let pack_meta = prog.pack_meta.as_slice();
+        let pack_mask = prog.pack_mask.as_slice();
+        let pack_min = prog.pack_min.as_slice();
+        var prev_buf = array::with_capacity<i64>(var tr_r, nslots);
+        var cur_buf = array::with_capacity<i64>(var tr_r, nslots);
+        var si: i64 = 0;
+        while si < nslots {
+            prev_buf.push(var tr_r, 0);
+            cur_buf.push(var tr_r, 0);
+            si = si + 1;
+        }
+        var idx = rev.len() - 1;
+        if need_env {
+            let env = build_packed_env(var tr_r, spec, prog.layout, const_vals, mutant_idx);
+            while idx >= 0 {
+                if rev.get(idx) |gid| {
+                    let s = par_gid_shard(gid);
+                    let lid = par_gid_local(gid);
+                    let c_mut = cur_buf.as_mut_slice();
+                    bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, par_read_u64(shards[s].states_addr, lid), var c_mut);
+                    let mat_vals = materialize_packed_state_to_heap(var out_r, var tr_r, prog.layout, c_mut, var heap);
+                    let pid = par_read_u32(shards[s].parent_id_addr, lid);
+                    var lbl = string::new(var out_r);
+                    if pid == empty_u32 {
+                        lbl.append_bytes(var out_r, "init");
+                    } else {
+                        let code = par_read_u32(shards[s].parent_step_addr, lid);
+                        if code != step_reexec_u32 {
+                            lbl = format_step_label_from_code(var out_r, var tr_r, spec, mutant_idx, action_ov_idx, action_pdoms, heap, code);
+                        } else {
+                            let ps = par_gid_shard(pid);
+                            let plid = par_gid_local(pid);
+                            let p_mut = prev_buf.as_mut_slice();
+                            bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, par_read_u64(shards[ps].states_addr, plid), var p_mut);
+                            lbl = reexec_find_step_label_packed(var out_r, var tr_r, spec, prog.layout, env, mutant_idx, action_ov_idx, action_pdoms, heap, p_mut, c_mut);
+                        }
+                    }
+                    let ts = TraceStep { action_label: move lbl, vals: move mat_vals };
+                    trace.push(var out_r, move ts);
+                }
+                idx = idx - 1;
+            }
+        } else {
+            while idx >= 0 {
+                if rev.get(idx) |gid| {
+                    let s = par_gid_shard(gid);
+                    let lid = par_gid_local(gid);
+                    let c_mut = cur_buf.as_mut_slice();
+                    bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, par_read_u64(shards[s].states_addr, lid), var c_mut);
+                    let mat_vals = materialize_packed_state_to_heap(var out_r, var tr_r, prog.layout, c_mut, var heap);
+                    let pid = par_read_u32(shards[s].parent_id_addr, lid);
+                    var lbl = string::new(var out_r);
+                    if pid == empty_u32 {
+                        lbl.append_bytes(var out_r, "init");
+                    } else {
+                        let code = par_read_u32(shards[s].parent_step_addr, lid);
+                        lbl = format_step_label_from_code(var out_r, var tr_r, spec, mutant_idx, action_ov_idx, action_pdoms, heap, code);
+                    }
+                    let ts = TraceStep { action_label: move lbl, vals: move mat_vals };
+                    trace.push(var out_r, move ts);
+                }
+                idx = idx - 1;
+            }
+        }
+    }
+    return move trace;
+}
+
+fn par_jit_execute_waves_pool(
+    eff_jobs: i64,
+    shard_count: i64,
+    code_addr: usize,
+    param_table_addr: usize,
+    prog: BcProgram,
+    num_invs: i64,
+    need_deadlock: bool,
+    max_states_eff: i64,
+    var shards: array::Array<ParJitShard>,
+    var global_inv_mask: u64,
+    var global_reach_mask: u64,
+    var inv_fail_gid: []u32,
+    var reach_hit_gid: []u32,
+    var global_dl_gid: u32,
+    var out_bail_kind: i64,
+    var out_par_truncated: bool,
+) -> thread::Error!void {
+    let alloc = mem::page_allocator();
+    let tcount = thread::ThreadCount::try_from(eff_jobs) orelse thread::ThreadCount::MIN;
+    var pool = try thread::init(io::blocking(), alloc, tcount);
+    defer pool.deinit(alloc);
+
+    var worker_states = array::new_alloc<ParJitWorkerScratch>(alloc);
+    defer worker_states.deinit(alloc);
+    defer par_jit_scratch_deinit(alloc, var worker_states);
+
+    let nslots = prog.layout.total_slots;
+    let nregs = prog.max_inv_regs + 1;
+    var tid: i64 = 0;
+    while tid < pool.threads() {
+        var isl = array::new_alloc<i64>(alloc);
+        var irg = array::new_alloc<i64>(alloc);
+        var ok_alloc = true;
+        var si: i64 = 0;
+        while si < nslots {
+            if isl.push_alloc(alloc, 0) {} else |_| { ok_alloc = false; break; }
+            si = si + 1;
+        }
+        var ri: i64 = 0;
+        while ok_alloc and ri < nregs {
+            if irg.push_alloc(alloc, 0) {} else |_| { ok_alloc = false; break; }
+            ri = ri + 1;
+        }
+        if !ok_alloc {
+            isl.deinit(alloc);
+            irg.deinit(alloc);
+            return thread::Error::OutOfMemory;
+        }
+        if worker_states.push_alloc(alloc, ParJitWorkerScratch { inv_slots: move isl, inv_regs: move irg }) {
+        } else |_| {
+            return thread::Error::OutOfMemory;
+        }
+        tid = tid + 1;
+    }
+
+    let num_reaches = prog.reaches.len();
+    let chunk_one = thread::PositiveCount::try_from(1) orelse thread::PositiveCount::MIN;
+    let code_op_v = prog.code_op.as_slice();
+    let code_imm_v = prog.code_imm.as_slice();
+    let pack_meta_v = prog.pack_meta.as_slice();
+    let pack_mask_v = prog.pack_mask.as_slice();
+    let pack_min_v = prog.pack_min.as_slice();
+    let actions_v = prog.actions.as_slice();
+    let conjuncts_v = prog.conjuncts.as_slice();
+    let action_conjuncts_v = prog.action_conjuncts.as_slice();
+    let reaches_v = prog.reaches.as_slice();
+    let schemas_v = prog.layout.map_schemas.as_slice();
+    var ran_pool_wave = false;
+    var ran_pool_step2 = false;
+
+    while true {
+        var cur_total: i64 = 0;
+        var wave_frontier: i64 = 0;
+        {
+            let sh_mut = shards.as_mut_slice();
+            var s: i64 = 0;
+            while s < shard_count {
+                cur_total = cur_total + sh_mut[s].state_count;
+                wave_frontier = wave_frontier + (sh_mut[s].state_count - sh_mut[s].qhead);
+                s = s + 1;
+            }
+        }
+        if wave_frontier == 0 {
+            break;
+        }
+        let rem_budget = if max_states_eff > cur_total { max_states_eff - cur_total } else { 0 };
+        {
+            let sh_mut = shards.as_mut_slice();
+            var s: i64 = 0;
+            while s < shard_count {
+                sh_mut[s].wave_end = sh_mut[s].state_count;
+                var sc_cap = sh_mut[s].state_count + rem_budget;
+                if sc_cap > par_max_local_id {
+                    sc_cap = par_max_local_id;
+                }
+                sh_mut[s].max_states_cap = sc_cap;
+                sh_mut[s].inv_active_mask = global_inv_mask;
+                sh_mut[s].reach_active_mask = global_reach_mask;
+                sh_mut[s].first_deadlock_lid = if need_deadlock and global_dl_gid == empty_u32 { -1 } else { 0 };
+                sh_mut[s].truncated = false;
+                sh_mut[s].bail_kind = 0;
+                sh_mut[s].out_len = [4]i64{};
+                var ii: i64 = 0;
+                while ii < num_invs {
+                    sh_mut[s].inv_fail_lid[ii] = -1;
+                    ii = ii + 1;
+                }
+                var ri: i64 = 0;
+                while ri < num_reaches {
+                    sh_mut[s].reach_hit_lid[ri] = -1;
+                    ri = ri + 1;
+                }
+                s = s + 1;
+            }
+        }
+
+        let ctx1 = ParJitSharedCtx {
+            code_addr: code_addr,
+            param_table_addr: param_table_addr,
+            step_mode: 0,
+            shard_count: shard_count,
+            nslots: nslots,
+            set_base: prog.set_base,
+            num_invs: num_invs,
+            num_reaches: num_reaches,
+            in_addr: [16]usize{},
+            in_len: [16]i64{},
+            code_op: code_op_v,
+            code_imm: code_imm_v,
+            pack_meta: pack_meta_v,
+            pack_mask: pack_mask_v,
+            pack_min: pack_min_v,
+            actions: actions_v,
+            conjuncts: conjuncts_v,
+            action_conjuncts: action_conjuncts_v,
+            reaches: reaches_v,
+            schemas: schemas_v,
+        };
+
+        if wave_frontier >= 32 or !ran_pool_wave {
+            ran_pool_wave = true;
+            let sh_slice = shards.as_mut_slice();
+            try thread::each_with_shared<ParJitShard, ParJitSharedCtx, ParJitWorkerScratch, thread::Error>(
+                var pool,
+                var sh_slice,
+                chunk_one,
+                ctx1,
+                var worker_states,
+                par_jit_wave_worker,
+            );
+        } else {
+            if worker_states.at_mut(0) |var w0| {
+                var s: i64 = 0;
+                while s < shard_count {
+                    if shards.at_mut(s) |var sh| {
+                        par_jit_run_shard_step(ctx1, var w0, var sh);
+                    }
+                    s = s + 1;
+                }
+            }
+        }
+
+        var step1_bail: i64 = 0;
+        var step1_trunc = false;
+        var in_addr = [16]usize{};
+        var in_len = [16]i64{};
+        var total_remote: i64 = 0;
+        {
+            let sh_view = shards.as_slice();
+            var w: i64 = 0;
+            while w < shard_count {
+                if sh_view[w].bail_kind != 0 {
+                    if sh_view[w].bail_kind == 2 or step1_bail == 0 {
+                        step1_bail = sh_view[w].bail_kind;
+                    }
+                }
+                if sh_view[w].truncated {
+                    step1_trunc = true;
+                }
+                var s: i64 = 0;
+                while s < shard_count {
+                    if w != s {
+                        in_addr[w * 4 + s] = sh_view[w].out_addr[s];
+                        in_len[w * 4 + s] = sh_view[w].out_len[s];
+                        total_remote = total_remote + sh_view[w].out_len[s];
+                    }
+                    s = s + 1;
+                }
+                w = w + 1;
+            }
+        }
+        if step1_bail != 0 {
+            out_bail_kind = step1_bail;
+            return;
+        }
+        if step1_trunc {
+            out_par_truncated = true;
+            return;
+        }
+
+        if total_remote > 0 {
+            let ctx2 = ParJitSharedCtx {
+                code_addr: code_addr,
+                param_table_addr: param_table_addr,
+                step_mode: 1,
+                shard_count: shard_count,
+                nslots: nslots,
+                set_base: prog.set_base,
+                num_invs: num_invs,
+                num_reaches: num_reaches,
+                in_addr: in_addr,
+                in_len: in_len,
+                code_op: code_op_v,
+                code_imm: code_imm_v,
+                pack_meta: pack_meta_v,
+                pack_mask: pack_mask_v,
+                pack_min: pack_min_v,
+                actions: actions_v,
+                conjuncts: conjuncts_v,
+                action_conjuncts: action_conjuncts_v,
+                reaches: reaches_v,
+                schemas: schemas_v,
+            };
+            if total_remote >= 64 or !ran_pool_step2 {
+                ran_pool_step2 = true;
+                let sh_slice = shards.as_mut_slice();
+                try thread::each_with_shared<ParJitShard, ParJitSharedCtx, ParJitWorkerScratch, thread::Error>(
+                    var pool,
+                    var sh_slice,
+                    chunk_one,
+                    ctx2,
+                    var worker_states,
+                    par_jit_wave_worker,
+                );
+            } else {
+                if worker_states.at_mut(0) |var w0| {
+                    var s: i64 = 0;
+                    while s < shard_count {
+                        if shards.at_mut(s) |var sh| {
+                            par_jit_run_shard_step(ctx2, var w0, var sh);
+                        }
+                        s = s + 1;
+                    }
+                }
+            }
+        }
+
+        var wave_bail: i64 = 0;
+        var wave_trunc = false;
+        var new_total: i64 = 0;
+        {
+            let sh_view = shards.as_slice();
+            var s: i64 = 0;
+            while s < shard_count {
+                if sh_view[s].bail_kind != 0 {
+                    if sh_view[s].bail_kind == 2 or wave_bail == 0 {
+                        wave_bail = sh_view[s].bail_kind;
+                    }
+                }
+                if sh_view[s].truncated {
+                    wave_trunc = true;
+                }
+                new_total = new_total + sh_view[s].state_count;
+                s = s + 1;
+            }
+            if wave_bail != 0 {
+                out_bail_kind = wave_bail;
+                return;
+            }
+            if wave_trunc or new_total > max_states_eff {
+                out_par_truncated = true;
+                return;
+            }
+
+            if global_inv_mask != 0 {
+                var ii: i64 = 0;
+                while ii < num_invs {
+                    let bit = cast<u64>(1) << cast<u64>(ii);
+                    if (global_inv_mask & bit) != 0 {
+                        var best_s: i64 = -1;
+                        var best_lid: i64 = -1;
+                        var best_w: u64 = 0;
+                        s = 0;
+                        while s < shard_count {
+                            let lid = sh_view[s].inv_fail_lid[ii];
+                            if lid >= 0 {
+                                let wv = sh_view[s].inv_fail_word[ii];
+                                if best_s < 0 or wv < best_w {
+                                    best_s = s;
+                                    best_lid = lid;
+                                    best_w = wv;
+                                }
+                            }
+                            s = s + 1;
+                        }
+                        if best_s >= 0 {
+                            inv_fail_gid[ii] = par_encode_gid(best_s, best_lid);
+                            global_inv_mask = global_inv_mask & (bit ^ 0xffffffffffffffff);
+                        }
+                    }
+                    ii = ii + 1;
+                }
+            }
+
+            if global_reach_mask != 0 {
+                var ri: i64 = 0;
+                while ri < num_reaches {
+                    let bit = cast<u64>(1) << cast<u64>(ri);
+                    if (global_reach_mask & bit) != 0 {
+                        var best_s: i64 = -1;
+                        var best_lid: i64 = -1;
+                        var best_w: u64 = 0;
+                        s = 0;
+                        while s < shard_count {
+                            let lid = sh_view[s].reach_hit_lid[ri];
+                            if lid >= 0 {
+                                let wv = sh_view[s].reach_hit_word[ri];
+                                if best_s < 0 or wv < best_w {
+                                    best_s = s;
+                                    best_lid = lid;
+                                    best_w = wv;
+                                }
+                            }
+                            s = s + 1;
+                        }
+                        if best_s >= 0 {
+                            reach_hit_gid[ri] = par_encode_gid(best_s, best_lid);
+                            global_reach_mask = global_reach_mask & (bit ^ 0xffffffffffffffff);
+                        }
+                    }
+                    ri = ri + 1;
+                }
+            }
+
+            if need_deadlock and global_dl_gid == empty_u32 {
+                var best_s: i64 = -1;
+                var best_lid: i64 = -1;
+                var best_w: u64 = 0;
+                s = 0;
+                while s < shard_count {
+                    let lid = sh_view[s].first_deadlock_lid;
+                    if lid >= 0 {
+                        let wv = par_read_u64(sh_view[s].states_addr, lid);
+                        if best_s < 0 or wv < best_w {
+                            best_s = s;
+                            best_lid = lid;
+                            best_w = wv;
+                        }
+                    }
+                    s = s + 1;
+                }
+                if best_s >= 0 {
+                    global_dl_gid = par_encode_gid(best_s, best_lid);
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn run_par_jit_bfs_1w(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    need_deadlock: bool,
+    eff_jobs: i64,
+    tables: PackedTables,
+    qhead_in: i64,
+    var inv_passed: []bool,
+    var reach_done: []bool,
+    var active_invs: i64,
+    var active_reaches: i64,
+    var total_edges: i64,
+    var bail_kind: i64,
+    var par_completed: bool,
+    var jit_compiled: bool,
+    var jit_distinct_states: i64,
+    var jit_deadlock_id: i64,
+    var jit_deadlock_trace: array::Array<TraceStep> in out_r,
+    var heap: ValHeap in out_r,
+    var inv_results: array::Array<InvExploreResult> in out_r,
+    var reach_results: array::Array<ReachResult> in out_r,
+) -> void {
+    par_completed = false;
+    jit_compiled = false;
+    if !jit_arm64_supported() or eff_jobs < 2 {
+        return;
+    }
+    let num_invs = spec.invariants.len();
+    let num_reaches = prog.reaches.len();
+    if num_invs > 64 or num_reaches > 64 {
+        return;
+    }
+    let shard_count = par_shard_count_for_jobs(eff_jobs);
+    let shard_bits = par_shard_bits_for_count(shard_count);
+    let key_mode = jit_compute_key_mode(prog.layout);
+    let compact_step = jit_check_compact_steps(prog, action_pdoms);
+    let cand_16 = key_mode == 0 and compact_step;
+    let cand_stride: i64 = if cand_16 { 16 } else { 32 };
+
+    var jc = JitCode { addr: 0, map_len: 0, insn_count: 0 };
+    region compile_r(mem::page_backing()) {
+        jc = compile_par_jit_arm64(var compile_r, prog, num_invs, need_deadlock, key_mode, compact_step, cand_16, shard_bits);
+    }
+    if jc.addr == 0 {
+        return;
+    }
+    defer jit_code_deinit(var jc);
+
+    let alloc = mem::page_allocator();
+    var shards = array::new_alloc<ParJitShard>(alloc);
+    defer shards.deinit(alloc);
+    defer par_jit_shards_deinit(var shards);
+
+    var warmup_dl_gid = empty_u32;
+    let init_ok = par_jit_init_shards_from_table1(
+        alloc, tables, qhead_in, need_deadlock,
+        shard_count, key_mode, cand_16, cand_stride, var shards, var warmup_dl_gid,
+    );
+    if !init_ok {
+        return;
+    }
+
+    var ptable_addr: usize = 0;
+    if prog.param_table.len() > 0 {
+        let pview = prog.param_table.as_slice();
+        ptable_addr = unsafe int_from_ptr<usize>(ptr_of(pview));
+    }
+
+    let max_states_eff = if spec.explore_max_states < max_state_id_u32 {
+        spec.explore_max_states
+    } else {
+        max_state_id_u32
+    };
+
+    var global_inv_mask = jit_build_inv_mask(spec, inv_passed);
+    var global_reach_mask = jit_build_reach_mask(spec, reach_done);
+    var inv_fail_gid = [64]u32{};
+    var reach_hit_gid = [64]u32{};
+    var k: i64 = 0;
+    while k < 64 {
+        inv_fail_gid[k] = empty_u32;
+        reach_hit_gid[k] = empty_u32;
+        k = k + 1;
+    }
+    var global_dl_gid = warmup_dl_gid;
+    var wave_bail: i64 = 0;
+    var par_truncated = false;
+    var pool_ok = false;
+    {
+        let inv_gid_view = inv_fail_gid.as_mut_slice();
+        let rc_gid_view = reach_hit_gid.as_mut_slice();
+        if par_jit_execute_waves_pool(
+            eff_jobs, shard_count, jc.addr, ptable_addr, prog, num_invs, need_deadlock,
+            max_states_eff, var shards, var global_inv_mask, var global_reach_mask,
+            var inv_gid_view, var rc_gid_view, var global_dl_gid, var wave_bail, var par_truncated,
+        ) {
+            pool_ok = true;
+        } else |_| {
+            pool_ok = false;
+        }
+    }
+
+    if !pool_ok {
+        return;
+    }
+    if wave_bail != 0 {
+        jit_compiled = true;
+        bail_kind = wave_bail;
+        return;
+    }
+    if par_truncated {
+        return;
+    }
+
+    jit_compiled = true;
+    par_completed = true;
+
+    let sh_view = shards.as_slice();
+    var ii: i64 = 0;
+    while ii < num_invs {
+        if inv_passed[ii] and inv_fail_gid[ii] != empty_u32 {
+            inv_passed[ii] = false;
+            active_invs = active_invs - 1;
+            let tr = par_jit_build_trace(
+                var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                sh_view, var heap, inv_fail_gid[ii],
+            );
+            if inv_results.at_mut(ii) |var ir| {
+                ir.passed = false;
+                ir.trace = move tr;
+            }
+        }
+        ii = ii + 1;
+    }
+
+    var ri: i64 = 0;
+    while ri < num_reaches {
+        if !reach_done[ri] and reach_hit_gid[ri] != empty_u32 {
+            reach_done[ri] = true;
+            active_reaches = active_reaches - 1;
+            let tr = par_jit_build_trace(
+                var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                sh_view, var heap, reach_hit_gid[ri],
+            );
+            let depth_val = tr.len() - 1;
+            if reach_results.at_mut(ri) |var rr| {
+                rr.reached = true;
+                rr.depth = depth_val;
+                rr.trace = move tr;
+            }
+        }
+        ri = ri + 1;
+    }
+
+    var sum_states: i64 = 0;
+    var sum_edges: i64 = 0;
+    var s: i64 = 0;
+    while s < shard_count {
+        sum_states = sum_states + sh_view[s].state_count;
+        sum_edges = sum_edges + sh_view[s].total_edges;
+        s = s + 1;
+    }
+    jit_distinct_states = sum_states;
+    total_edges = total_edges + sum_edges;
+    if need_deadlock and global_dl_gid != empty_u32 {
+        jit_deadlock_id = 0;
+        jit_deadlock_trace = par_jit_build_trace(
+            var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+            sh_view, var heap, global_dl_gid,
+        );
+    } else {
+        jit_deadlock_id = -1;
+    }
+}
+
+struct ParBcShard {
+    shard_id: i64,
+    shard_count: i64,
+    key_mode: i64,
+    shard_bits: u64,
+    ht32: array::Array<u32>,
+    ht64: array::Array<u64>,
+    ht_cap: i64,
+    ht_mask: u64,
+    ht_shift: u64,
+    ht_grow_at: i64,
+    states: array::Array<u64>,
+    parent_id: array::Array<u32>,
+    parent_step: array::Array<u32>,
+    qhead: i64,
+    wave_end: i64,
+    total_edges: i64,
+    max_states_cap: i64,
+    has_sentinel: bool,
+    truncated: bool,
+    bail_kind: i64,
+    out0: array::Array<u64>,
+    out1: array::Array<u64>,
+    out2: array::Array<u64>,
+    out3: array::Array<u64>,
+    inv_active_mask: u64,
+    reach_active_mask: u64,
+    first_deadlock_lid: i64,
+    inv_fail_lid: [64]i64,
+    inv_fail_word: [64]u64,
+    reach_hit_lid: [64]i64,
+    reach_hit_word: [64]u64,
+}
+
+struct ParBcWorkerScratch {
+    pre: array::Array<i64>,
+    inv_slots: array::Array<i64>,
+    regs: array::Array<i64>,
+    inv_regs: array::Array<i64>,
+}
+
+struct ParBcSharedCtx {
+    step_mode: i64,
+    shard_count: i64,
+    shard_bits: u64,
+    shard_shift: u64,
+    key_mode: i64,
+    nslots: i64,
+    set_base: i64,
+    num_invs: i64,
+    num_reaches: i64,
+    need_deadlock: bool,
+    shard_base_addr: usize,
+    shard_stride_bytes: usize,
+    in_addr: [16]usize,
+    in_triples: [16]i64,
+    code_op: []u64,
+    code_imm: []i64,
+    pack_meta: []u64,
+    pack_mask: []u64,
+    pack_clear: []u64,
+    pack_min: []i64,
+    pack_limit: []u64,
+    param_table: []i64,
+    actions: []BcAction,
+    conjuncts: []BcConjunct,
+    action_conjuncts: []i64,
+    reaches: []BcExprFn,
+    schemas: []MapSchema,
+}
+
+fn par_bc_shards_deinit(alloc: Allocator, var shards: array::Array<ParBcShard>) -> void {
+    while shards.len() > 0 {
+        let sh = shards.pop_or_panic();
+        sh.ht32.deinit(alloc);
+        sh.ht64.deinit(alloc);
+        sh.states.deinit(alloc);
+        sh.parent_id.deinit(alloc);
+        sh.parent_step.deinit(alloc);
+        sh.out0.deinit(alloc);
+        sh.out1.deinit(alloc);
+        sh.out2.deinit(alloc);
+        sh.out3.deinit(alloc);
+    }
+}
+
+fn par_bc_scratch_deinit(alloc: Allocator, var states: array::Array<ParBcWorkerScratch>) -> void {
+    while states.len() > 0 {
+        let st = states.pop_or_panic();
+        st.pre.deinit(alloc);
+        st.inv_slots.deinit(alloc);
+        st.regs.deinit(alloc);
+        st.inv_regs.deinit(alloc);
+    }
+}
+
+fn par_bc_ht_insert_rehash(var sh: ParBcShard, key: u64) -> void {
+    let use_key32 = sh.key_mode == 0;
+    let h = par_hash_key(key, use_key32);
+    var pos = par_bucket_pos(h, sh.shard_bits, sh.ht_shift);
+    let mask = sh.ht_mask;
+    if use_key32 {
+        let k32 = cast<u32>(key);
+        let hmut = sh.ht32.as_mut_slice();
+        while hmut[cast<i64>(pos)] != empty_u32 {
+            pos = (pos + 1) & mask;
+        }
+        hmut[cast<i64>(pos)] = k32;
+    } else {
+        let hmut = sh.ht64.as_mut_slice();
+        while hmut[cast<i64>(pos)] != 0xffffffffffffffff {
+            pos = (pos + 1) & mask;
+        }
+        hmut[cast<i64>(pos)] = key;
+    }
+}
+
+fn par_bc_shard_grow(alloc: Allocator, var sh: ParBcShard) -> bool {
+    let new_cap = sh.ht_cap * 2;
+    if new_cap <= sh.ht_cap or new_cap > 1073741824 {
+        return false;
+    }
+    let use_key32 = sh.key_mode == 0;
+    if use_key32 {
+        sh.ht32.clear(alloc);
+        if sh.ht32.reserve_alloc(alloc, new_cap) {} else |_| { return false; }
+        var i: i64 = 0;
+        while i < new_cap {
+            if sh.ht32.push_alloc(alloc, empty_u32) {} else |_| { return false; }
+            i = i + 1;
+        }
+    } else {
+        sh.ht64.clear(alloc);
+        if sh.ht64.reserve_alloc(alloc, new_cap) {} else |_| { return false; }
+        var i: i64 = 0;
+        while i < new_cap {
+            if sh.ht64.push_alloc(alloc, 0xffffffffffffffff) {} else |_| { return false; }
+            i = i + 1;
+        }
+    }
+    sh.ht_cap = new_cap;
+    sh.ht_mask = cast<u64>(new_cap - 1);
+    sh.ht_shift = cast<u64>(math::leading_zeros<u64>(sh.ht_mask));
+    sh.ht_grow_at = (new_cap * 5) / 8;
+    let n = sh.states.len();
+    var i: i64 = 0;
+    while i < n {
+        let key = sh.states.get_or_panic(i);
+        if sh.key_mode == 2 and key == 0xffffffffffffffff {
+            sh.has_sentinel = true;
+        } else {
+            par_bc_ht_insert_rehash(var sh, key);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn par_bc_push_out(alloc: Allocator, var sh: ParBcShard, target_s: i64, w0: u64, w1: u64, w2: u64) -> bool {
+    if target_s == 0 {
+        if sh.out0.push_alloc(alloc, w0) {} else |_| { return false; }
+        if sh.out0.push_alloc(alloc, w1) {} else |_| { return false; }
+        if sh.out0.push_alloc(alloc, w2) {} else |_| { return false; }
+        return true;
+    }
+    if target_s == 1 {
+        if sh.out1.push_alloc(alloc, w0) {} else |_| { return false; }
+        if sh.out1.push_alloc(alloc, w1) {} else |_| { return false; }
+        if sh.out1.push_alloc(alloc, w2) {} else |_| { return false; }
+        return true;
+    }
+    if target_s == 2 {
+        if sh.out2.push_alloc(alloc, w0) {} else |_| { return false; }
+        if sh.out2.push_alloc(alloc, w1) {} else |_| { return false; }
+        if sh.out2.push_alloc(alloc, w2) {} else |_| { return false; }
+        return true;
+    }
+    if sh.out3.push_alloc(alloc, w0) {} else |_| { return false; }
+    if sh.out3.push_alloc(alloc, w1) {} else |_| { return false; }
+    if sh.out3.push_alloc(alloc, w2) {} else |_| { return false; }
+    return true;
+}
+
+fn par_bc_clear_outs(alloc: Allocator, var sh: ParBcShard) -> void {
+    sh.out0.clear(alloc);
+    sh.out1.clear(alloc);
+    sh.out2.clear(alloc);
+    sh.out3.clear(alloc);
+}
+
+fn par_bc_out_info(sh: ParBcShard, s: i64, var out_addr: usize, var out_triples: i64) -> void {
+    if s == 0 {
+        out_triples = sh.out0.len() / 3;
+        if out_triples > 0 {
+            let v = sh.out0.as_slice();
+            out_addr = unsafe int_from_ptr<usize>(ptr_of(v));
+        } else {
+            out_addr = 0;
+        }
+        return;
+    }
+    if s == 1 {
+        out_triples = sh.out1.len() / 3;
+        if out_triples > 0 {
+            let v = sh.out1.as_slice();
+            out_addr = unsafe int_from_ptr<usize>(ptr_of(v));
+        } else {
+            out_addr = 0;
+        }
+        return;
+    }
+    if s == 2 {
+        out_triples = sh.out2.len() / 3;
+        if out_triples > 0 {
+            let v = sh.out2.as_slice();
+            out_addr = unsafe int_from_ptr<usize>(ptr_of(v));
+        } else {
+            out_addr = 0;
+        }
+        return;
+    }
+    out_triples = sh.out3.len() / 3;
+    if out_triples > 0 {
+        let v = sh.out3.as_slice();
+        out_addr = unsafe int_from_ptr<usize>(ptr_of(v));
+    } else {
+        out_addr = 0;
+    }
+}
+
+fn par_bc_insert_and_check(
+    alloc: Allocator,
+    ctx: ParBcSharedCtx,
+    var scratch: ParBcWorkerScratch,
+    var sh: ParBcShard,
+    key: u64,
+    h: u64,
+    parent_gid: u32,
+    step_code: u32,
+    ai: i64,
+) -> void {
+    let use_key32 = ctx.key_mode == 0;
+    var is_dup = false;
+    var pos: u64 = 0;
+    if ctx.key_mode == 2 and key == 0xffffffffffffffff {
+        if sh.has_sentinel {
+            is_dup = true;
+        }
+    } else {
+        pos = par_bucket_pos(h, ctx.shard_bits, sh.ht_shift);
+        let mask = sh.ht_mask;
+        if use_key32 {
+            let k32 = cast<u32>(key);
+            let hslice = sh.ht32.as_slice();
+            while true {
+                let v = hslice[cast<i64>(pos)];
+                if v == k32 {
+                    is_dup = true;
+                    break;
+                }
+                if v == empty_u32 {
+                    break;
+                }
+                pos = (pos + 1) & mask;
+            }
+        } else {
+            let hslice = sh.ht64.as_slice();
+            while true {
+                let v = hslice[cast<i64>(pos)];
+                if v == key {
+                    is_dup = true;
+                    break;
+                }
+                if v == 0xffffffffffffffff {
+                    break;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+    }
+    if is_dup {
+        sh.total_edges = sh.total_edges + 1;
+        return;
+    }
+
+    let nid = sh.states.len();
+    if nid >= sh.max_states_cap {
+        sh.truncated = true;
+        return;
+    }
+    if nid >= sh.ht_grow_at {
+        if !par_bc_shard_grow(alloc, var sh) {
+            sh.bail_kind = 1;
+            return;
+        }
+        if !(ctx.key_mode == 2 and key == 0xffffffffffffffff) {
+            pos = par_bucket_pos(h, ctx.shard_bits, sh.ht_shift);
+            let mask = sh.ht_mask;
+            if use_key32 {
+                let hslice = sh.ht32.as_slice();
+                while hslice[cast<i64>(pos)] != empty_u32 {
+                    pos = (pos + 1) & mask;
+                }
+            } else {
+                let hslice = sh.ht64.as_slice();
+                while hslice[cast<i64>(pos)] != 0xffffffffffffffff {
+                    pos = (pos + 1) & mask;
+                }
+            }
+        }
+    }
+
+    if ctx.key_mode == 2 and key == 0xffffffffffffffff {
+        sh.has_sentinel = true;
+    } else if use_key32 {
+        let hmut = sh.ht32.as_mut_slice();
+        hmut[cast<i64>(pos)] = cast<u32>(key);
+    } else {
+        let hmut = sh.ht64.as_mut_slice();
+        hmut[cast<i64>(pos)] = key;
+    }
+    if sh.states.push_alloc(alloc, key) {} else |_| { sh.bail_kind = 1; return; }
+    if sh.parent_id.push_alloc(alloc, parent_gid) {} else |_| { sh.bail_kind = 1; return; }
+    if sh.parent_step.push_alloc(alloc, step_code) {} else |_| { sh.bail_kind = 1; return; }
+    sh.total_edges = sh.total_edges + 1;
+
+    let act = ctx.actions[ai];
+    let need_inv = sh.inv_active_mask != 0 and act.check_conj_len > 0;
+    let need_rc = sh.reach_active_mask != 0;
+    if need_inv or need_rc {
+        let slots = scratch.inv_slots.as_mut_slice();
+        let regs = scratch.inv_regs.as_mut_slice();
+        bc_unpack_1w(ctx.pack_meta, ctx.pack_mask, ctx.pack_min, ctx.nslots, key, var slots);
+        var bk: i64 = 0;
+        if need_inv {
+            var p = act.check_conj_start;
+            let end = act.check_conj_start + act.check_conj_len;
+            while p < end and bk == 0 {
+                let cj = ctx.conjuncts[ctx.action_conjuncts[p]];
+                let bit = cast<u64>(1) << cast<u64>(cj.inv_idx);
+                if (sh.inv_active_mask & bit) != 0 {
+                    let holds = bc_eval_bool(ctx.code_op, ctx.code_imm, ctx.schemas, ctx.set_base, slots, slots, var regs, cj.code_start, var bk);
+                    if bk != 0 {
+                        sh.bail_kind = bk;
+                        return;
+                    }
+                    if !holds {
+                        sh.inv_active_mask = sh.inv_active_mask & (bit ^ 0xffffffffffffffff);
+                        if sh.inv_fail_lid[cj.inv_idx] < 0 {
+                            sh.inv_fail_lid[cj.inv_idx] = nid;
+                            sh.inv_fail_word[cj.inv_idx] = key;
+                        }
+                    }
+                }
+                p = p + 1;
+            }
+        }
+        if need_rc and bk == 0 {
+            var ri: i64 = 0;
+            while ri < ctx.num_reaches and bk == 0 {
+                let rc = ctx.reaches[ri];
+                let bit = cast<u64>(1) << cast<u64>(rc.prop_idx);
+                if (sh.reach_active_mask & bit) != 0 {
+                    let hit = bc_eval_bool(ctx.code_op, ctx.code_imm, ctx.schemas, ctx.set_base, slots, slots, var regs, rc.code_start, var bk);
+                    if bk != 0 {
+                        sh.bail_kind = bk;
+                        return;
+                    }
+                    if hit {
+                        sh.reach_active_mask = sh.reach_active_mask & (bit ^ 0xffffffffffffffff);
+                        if sh.reach_hit_lid[rc.prop_idx] < 0 {
+                            sh.reach_hit_lid[rc.prop_idx] = nid;
+                            sh.reach_hit_word[rc.prop_idx] = key;
+                        }
+                    }
+                }
+                ri = ri + 1;
+            }
+        }
+    }
+}
+
+fn par_bc_expand_state(
+    alloc: Allocator,
+    ctx: ParBcSharedCtx,
+    var scratch: ParBcWorkerScratch,
+    var sh: ParBcShard,
+    cur_lid: i64,
+    cur_word: u64,
+) -> void {
+    let num_acts = mem::count<BcAction>(ctx.actions);
+    if num_acts == 0 {
+        if ctx.need_deadlock and sh.first_deadlock_lid < 0 {
+            sh.first_deadlock_lid = cur_lid;
+        }
+        return;
+    }
+    let hi_max: i64 = 9223372036854775807;
+    let lo_min = -hi_max - 1;
+    let use_key32 = ctx.key_mode == 0;
+    let parent_gid = par_encode_gid(sh.shard_id, cur_lid);
+
+    {
+        let pre_mut = scratch.pre.as_mut_slice();
+        bc_unpack_1w(ctx.pack_meta, ctx.pack_mask, ctx.pack_min, ctx.nslots, cur_word, var pre_mut);
+    }
+
+    var l_ai: i64 = 0;
+    var l_pc = ctx.actions[0].code_start;
+    var l_post = cur_word;
+    var l_has_step = false;
+
+    while true {
+        let cur_pc = l_pc;
+        let w = ctx.code_op[cur_pc];
+        l_pc = cur_pc + 1;
+        let op = w & 255;
+        if op == 1 {
+            l_ai = l_ai + 1;
+            if l_ai >= num_acts {
+                break;
+            }
+            l_pc = ctx.actions[l_ai].code_start;
+            continue;
+        }
+        if op == 18 {
+            l_has_step = true;
+            let b = cast<i64>((w >> 32) & 4095);
+            let combo = if b != 0 { scratch.regs.get_or_panic(cast<i64>((w >> 20) & 4095)) } else { 0 };
+            let step_code = encode_step_code(l_ai, combo);
+            let h = par_hash_key(l_post, use_key32);
+            let target_s = par_shard_of_hash(h, ctx.shard_shift);
+            if target_s == sh.shard_id {
+                par_bc_insert_and_check(alloc, ctx, var scratch, var sh, l_post, h, parent_gid, step_code, l_ai);
+                if sh.bail_kind != 0 or sh.truncated {
+                    return;
+                }
+            } else {
+                let packed_ps = cast<u64>(parent_gid) | (cast<u64>(step_code) << 32);
+                if !par_bc_push_out(alloc, var sh, target_s, l_post, packed_ps, cast<u64>(l_ai)) {
+                    sh.bail_kind = 1;
+                    return;
+                }
+            }
+            continue;
+        }
+        let pre = scratch.pre.as_slice();
+        let regs = scratch.regs.as_mut_slice();
+        match op {
+            0 => {},
+            2 => {
+                sh.bail_kind = if (w >> 44) != 0 { 2 } else { 1 };
+                return;
+            },
+            5 => { regs[cast<i64>((w >> 8) & 4095)] = ctx.code_imm[cur_pc]; },
+            6 => { regs[cast<i64>((w >> 8) & 4095)] = regs[cast<i64>((w >> 20) & 4095)]; },
+            7 => { regs[cast<i64>((w >> 8) & 4095)] = ctx.param_table[cast<i64>(w >> 44) + regs[cast<i64>((w >> 20) & 4095)]]; },
+            8 => { regs[cast<i64>((w >> 8) & 4095)] = pre[cast<i64>(w >> 44)]; },
+            9 => {
+                let idx = regs[cast<i64>((w >> 20) & 4095)];
+                if idx < 0 or idx >= cast<i64>((w >> 32) & 4095) { sh.bail_kind = 1; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = pre[cast<i64>(w >> 44) + idx];
+            },
+            12 => {
+                let base = cast<i64>(w >> 44);
+                let cnt = cast<i64>((w >> 32) & 4095);
+                var acc: i64 = 0;
+                var k: i64 = 0;
+                while k < cnt {
+                    let v = pre[base + k];
+                    if (v > 0 and acc > hi_max - v) or (v < 0 and acc < lo_min - v) { sh.bail_kind = 1; return; }
+                    acc = acc + v;
+                    k = k + 1;
+                }
+                regs[cast<i64>((w >> 8) & 4095)] = acc;
+            },
+            14 => { l_post = cur_word; },
+            15 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                let pm = ctx.pack_meta[a];
+                let pk = pm & 7;
+                let boff = (pm >> 8) & 63;
+                let val = regs[cast<i64>((w >> 32) & 4095)];
+                var enc: u64 = 0;
+                if pk == 4 {
+                    let u = cast<u64>(val);
+                    if u > ((pm >> 40) & 65535) { sh.bail_kind = 2; return; }
+                    enc = u << boff;
+                } else if pk == 0 {
+                    let mv = ctx.pack_min[a];
+                    if val < mv { sh.bail_kind = 2; return; }
+                    let d = cast<u64>(val) - cast<u64>(mv);
+                    if d > ctx.pack_limit[a] { sh.bail_kind = 2; return; }
+                    enc = d << boff;
+                } else if pk == 1 {
+                    enc = cast<u64>(val);
+                } else if pk == 2 {
+                    let raw = cast<u64>(val);
+                    if (raw & ctx.pack_limit[a]) != 0 { sh.bail_kind = 2; return; }
+                    let ssh = (pm >> 16) & 63;
+                    enc = ((raw >> ssh) & ctx.pack_mask[a]) << boff;
+                } else {
+                    let raw = cast<u64>(val);
+                    if (raw & ctx.pack_limit[a]) != 0 { sh.bail_kind = 2; return; }
+                    enc = raw << boff;
+                }
+                l_post = (l_post & ctx.pack_clear[a]) | enc;
+            },
+            16 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                l_post = (l_post & ctx.pack_clear[a]) | cast<u64>(ctx.code_imm[cur_pc]);
+            },
+            17 => {
+                let idx = regs[cast<i64>((w >> 20) & 4095)];
+                if idx < 0 or idx >= ctx.code_imm[cur_pc] { sh.bail_kind = 1; return; }
+                let s = cast<i64>(w >> 44) + idx;
+                let pm = ctx.pack_meta[s];
+                let pk = pm & 7;
+                let boff = (pm >> 8) & 63;
+                let val = regs[cast<i64>((w >> 32) & 4095)];
+                var enc: u64 = 0;
+                if pk == 4 {
+                    let u = cast<u64>(val);
+                    if u > ((pm >> 40) & 65535) { sh.bail_kind = 2; return; }
+                    enc = u << boff;
+                } else if pk == 0 {
+                    let mv = ctx.pack_min[s];
+                    if val < mv { sh.bail_kind = 2; return; }
+                    let d = cast<u64>(val) - cast<u64>(mv);
+                    if d > ctx.pack_limit[s] { sh.bail_kind = 2; return; }
+                    enc = d << boff;
+                } else if pk == 1 {
+                    enc = cast<u64>(val);
+                } else if pk == 2 {
+                    let raw = cast<u64>(val);
+                    if (raw & ctx.pack_limit[s]) != 0 { sh.bail_kind = 2; return; }
+                    let ssh = (pm >> 16) & 63;
+                    enc = ((raw >> ssh) & ctx.pack_mask[s]) << boff;
+                } else {
+                    let raw = cast<u64>(val);
+                    if (raw & ctx.pack_limit[s]) != 0 { sh.bail_kind = 2; return; }
+                    enc = raw << boff;
+                }
+                l_post = (l_post & ctx.pack_clear[s]) | enc;
+            },
+            19 => {
+                let v = regs[cast<i64>((w >> 20) & 4095)];
+                if v == lo_min { sh.bail_kind = 1; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = -v;
+            },
+            20 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if (vb > 0 and va > hi_max - vb) or (vb < 0 and va < lo_min - vb) { sh.bail_kind = 1; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = va + vb;
+            },
+            21 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = ctx.code_imm[cur_pc];
+                if (vb > 0 and va > hi_max - vb) or (vb < 0 and va < lo_min - vb) { sh.bail_kind = 1; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = va + vb;
+            },
+            22 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if (vb < 0 and va > hi_max + vb) or (vb > 0 and va < lo_min + vb) { sh.bail_kind = 1; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = va - vb;
+            },
+            23 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = ctx.code_imm[cur_pc];
+                if (vb < 0 and va > hi_max + vb) or (vb > 0 and va < lo_min + vb) { sh.bail_kind = 1; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = va - vb;
+            },
+            24 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if va >= -3037000499 and va <= 3037000499 and vb >= -3037000499 and vb <= 3037000499 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va * vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mul(va, vb, var ok);
+                    if !ok { sh.bail_kind = 1; return; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            25 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = ctx.code_imm[cur_pc];
+                if va >= -3037000499 and va <= 3037000499 and vb >= -3037000499 and vb <= 3037000499 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va * vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mul(va, vb, var ok);
+                    if !ok { sh.bail_kind = 1; return; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            26 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if vb == 0 or (va == lo_min and vb == -1) { sh.bail_kind = 1; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = va / vb;
+            },
+            27 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = ctx.code_imm[cur_pc];
+                if vb == 0 or (va == lo_min and vb == -1) { sh.bail_kind = 1; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = va / vb;
+            },
+            28 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = regs[cast<i64>((w >> 32) & 4095)];
+                if va >= 0 and vb > 0 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va % vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mod(va, vb, var ok);
+                    if !ok { sh.bail_kind = 1; return; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            29 => {
+                let va = regs[cast<i64>((w >> 20) & 4095)];
+                let vb = ctx.code_imm[cur_pc];
+                if va >= 0 and vb > 0 {
+                    regs[cast<i64>((w >> 8) & 4095)] = va % vb;
+                } else {
+                    var ok = true;
+                    let v = bc_checked_mod(va, vb, var ok);
+                    if !ok { sh.bail_kind = 1; return; }
+                    regs[cast<i64>((w >> 8) & 4095)] = v;
+                }
+            },
+            30 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] == 0 { 1 } else { 0 }; },
+            31 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(regs[cast<i64>((w >> 32) & 4095)])); },
+            32 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(ctx.code_imm[cur_pc])); },
+            33 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) | cast<u64>(regs[cast<i64>((w >> 32) & 4095)])); },
+            34 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) | cast<u64>(ctx.code_imm[cur_pc])); },
+            35 => { regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & (cast<u64>(regs[cast<i64>((w >> 32) & 4095)]) ^ 0xffffffffffffffff)); },
+            36 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] == regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            37 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] != regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            38 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] < regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            39 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] <= regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            40 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] > regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            41 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] >= regs[cast<i64>((w >> 32) & 4095)] { 1 } else { 0 }; },
+            42 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] == ctx.code_imm[cur_pc] { 1 } else { 0 }; },
+            43 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] != ctx.code_imm[cur_pc] { 1 } else { 0 }; },
+            44 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] < ctx.code_imm[cur_pc] { 1 } else { 0 }; },
+            45 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] <= ctx.code_imm[cur_pc] { 1 } else { 0 }; },
+            46 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] > ctx.code_imm[cur_pc] { 1 } else { 0 }; },
+            47 => { regs[cast<i64>((w >> 8) & 4095)] = if regs[cast<i64>((w >> 20) & 4095)] >= ctx.code_imm[cur_pc] { 1 } else { 0 }; },
+            48 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_has(ctx.set_base, regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            49 => {
+                var ov = false;
+                let res = packed_set_add(ctx.set_base, regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)], var ov);
+                if ov { sh.bail_kind = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            50 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_remove(ctx.set_base, regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            51 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_size(regs[cast<i64>((w >> 20) & 4095)]); },
+            52 => { regs[cast<i64>((w >> 8) & 4095)] = packed_set_subset(regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            53 => {
+                let lo = regs[cast<i64>((w >> 20) & 4095)];
+                let hi = regs[cast<i64>((w >> 32) & 4095)];
+                if ast::range_too_wide(lo, hi, 4095) { sh.bail_kind = 1; return; }
+                var ov = false;
+                let res = packed_set_range(ctx.set_base, lo, hi, var ov);
+                if ov { sh.bail_kind = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            54 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                let bits = cast<u64>(regs[a]);
+                if bits == 0 {
+                    l_pc = cast<i64>(w >> 44);
+                } else {
+                    let tz = cast<i64>(math::trailing_zeros<u64>(bits));
+                    regs[a] = cast<i64>(bits & (bits - 1));
+                    regs[cast<i64>((w >> 8) & 4095)] = ctx.set_base + tz;
+                }
+            },
+            55 => { regs[cast<i64>((w >> 8) & 4095)] = packed_map_get(ctx.schemas[cast<i64>(w >> 44)], regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            56 => {
+                var ov = false;
+                let res = packed_map_set(ctx.schemas[cast<i64>(w >> 44)], regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)], regs[ctx.code_imm[cur_pc]], var ov);
+                if ov { sh.bail_kind = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            57 => { regs[cast<i64>((w >> 8) & 4095)] = packed_map_has(ctx.schemas[cast<i64>(w >> 44)], regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)]); },
+            58 => {
+                var ov = false;
+                let res = packed_map_keys(ctx.schemas[cast<i64>(w >> 44)], ctx.set_base, regs[cast<i64>((w >> 20) & 4095)], var ov);
+                if ov { sh.bail_kind = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = res;
+            },
+            59 => {
+                let sc = ctx.schemas[cast<i64>(w >> 44)];
+                if sc.partial or regs[cast<i64>((w >> 20) & 4095)] != sc.default_val { sh.bail_kind = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = cast<i64>(sc.empty_packed);
+            },
+            60 => { l_pc = cast<i64>(w >> 44); },
+            61 => { if regs[cast<i64>((w >> 20) & 4095)] == 0 { l_pc = cast<i64>(w >> 44); } },
+            62 => { if regs[cast<i64>((w >> 20) & 4095)] != 0 { l_pc = cast<i64>(w >> 44); } },
+            63 => { if regs[cast<i64>((w >> 20) & 4095)] == regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            64 => { if regs[cast<i64>((w >> 20) & 4095)] != regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            65 => { if regs[cast<i64>((w >> 20) & 4095)] < regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            66 => { if regs[cast<i64>((w >> 20) & 4095)] <= regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            67 => { if regs[cast<i64>((w >> 20) & 4095)] > regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            68 => { if regs[cast<i64>((w >> 20) & 4095)] >= regs[cast<i64>((w >> 32) & 4095)] { l_pc = cast<i64>(w >> 44); } },
+            69 => { if regs[cast<i64>((w >> 20) & 4095)] == ctx.code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            70 => { if regs[cast<i64>((w >> 20) & 4095)] != ctx.code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            71 => { if regs[cast<i64>((w >> 20) & 4095)] < ctx.code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            72 => { if regs[cast<i64>((w >> 20) & 4095)] <= ctx.code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            73 => { if regs[cast<i64>((w >> 20) & 4095)] > ctx.code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            74 => { if regs[cast<i64>((w >> 20) & 4095)] >= ctx.code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); } },
+            75 => { if (cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(ctx.code_imm[cur_pc])) != 0 { l_pc = cast<i64>(w >> 44); } },
+            76 => { if (cast<u64>(regs[cast<i64>((w >> 20) & 4095)]) & cast<u64>(ctx.code_imm[cur_pc])) == 0 { l_pc = cast<i64>(w >> 44); } },
+            77 => {
+                let a = cast<i64>((w >> 20) & 4095);
+                let nv = regs[a] + 1;
+                regs[a] = nv;
+                if nv <= ctx.code_imm[cur_pc] { l_pc = cast<i64>(w >> 44); }
+            },
+            78 => {
+                if ast::range_too_wide(regs[cast<i64>((w >> 20) & 4095)], regs[cast<i64>((w >> 32) & 4095)], ctx.code_imm[cur_pc]) {
+                    sh.bail_kind = 1;
+                    return;
+                }
+            },
+            _ => {
+                sh.bail_kind = 1;
+                return;
+            },
+        }
+    }
+
+    if ctx.need_deadlock and !l_has_step and sh.first_deadlock_lid < 0 {
+        sh.first_deadlock_lid = cur_lid;
+    }
+}
+
+fn par_bc_run_shard_step(
+    ctx: ParBcSharedCtx,
+    var scratch: ParBcWorkerScratch,
+    var sh: ParBcShard,
+) -> void {
+    let alloc = mem::page_allocator();
+    if ctx.step_mode == 0 {
+        while sh.qhead < sh.wave_end and sh.bail_kind == 0 and !sh.truncated {
+            let cur_lid = sh.qhead;
+            sh.qhead = cur_lid + 1;
+            let cur_word = sh.states.get_or_panic(cur_lid);
+            par_bc_expand_state(alloc, ctx, var scratch, var sh, cur_lid, cur_word);
+        }
+        return;
+    }
+    let s = sh.shard_id;
+    let use_key32 = ctx.key_mode == 0;
+    var w: i64 = 0;
+    while w < ctx.shard_count and sh.bail_kind == 0 and !sh.truncated {
+        if w != s {
+            let nt = ctx.in_triples[w * 4 + s];
+            if nt > 0 {
+                let base = ctx.in_addr[w * 4 + s];
+                var ti: i64 = 0;
+                while ti < nt and sh.bail_kind == 0 and !sh.truncated {
+                    let key = par_read_u64(base, ti * 3);
+                    let ps = par_read_u64(base, ti * 3 + 1);
+                    let ai = cast<i64>(par_read_u64(base, ti * 3 + 2));
+                    let parent_gid = cast<u32>(ps & 0xffffffff);
+                    let step_code = cast<u32>(ps >> 32);
+                    let h = par_hash_key(key, use_key32);
+                    par_bc_insert_and_check(alloc, ctx, var scratch, var sh, key, h, parent_gid, step_code, ai);
+                    ti = ti + 1;
+                }
+            }
+        }
+        w = w + 1;
+    }
+}
+
+fn par_bc_wave_worker(
+    ctx: ParBcSharedCtx,
+    var scratch: ParBcWorkerScratch,
+    var part: []i64,
+    _chunk_idx: i64,
+) -> thread::Error!void {
+    let n = mem::count<i64>(part);
+    var idx: i64 = 0;
+    while idx < n {
+        let sid = part[idx];
+        let slot = unsafe ptr_from_int<ptr<ParBcShard>>(ctx.shard_base_addr + cast<usize>(sid) * ctx.shard_stride_bytes);
+        var sh = unsafe ptr_read(slot);
+        par_bc_run_shard_step(ctx, var scratch, var sh);
+        unsafe ptr_write(slot, move sh);
+        idx = idx + 1;
+    }
+    return;
+}
+
+fn par_bc_restore_shards(
+    alloc: Allocator,
+    base_addr: usize,
+    stride_bytes: usize,
+    shard_count: i64,
+    var shards: array::Array<ParBcShard>,
+) -> void {
+    var s: i64 = 0;
+    while s < shard_count {
+        let slot = unsafe ptr_from_int<ptr<ParBcShard>>(base_addr + cast<usize>(s) * stride_bytes);
+        let sh = unsafe ptr_read(slot);
+        if shards.push_alloc(alloc, move sh) {
+        } else |_| {
+            oom_trap();
+        }
+        s = s + 1;
+    }
+}
+
+fn par_bc_build_trace(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    shards: array::Array<ParBcShard>,
+    var heap: ValHeap in out_r,
+    target_gid: u32,
+) -> array::Array<TraceStep> in out_r {
+    var trace = array::new<TraceStep>(var out_r);
+    region tr_r(mem::page_backing()) {
+        var rev = array::new<u32>(var tr_r);
+        var need_env = false;
+        var cur = target_gid;
+        while cur != empty_u32 {
+            rev.push(var tr_r, cur);
+            let s = par_gid_shard(cur);
+            let lid = par_gid_local(cur);
+            var pid = empty_u32;
+            if shards.at(s) |sh| {
+                pid = sh.parent_id.get_or_panic(lid);
+                if pid != empty_u32 {
+                    let code = sh.parent_step.get_or_panic(lid);
+                    if code == step_reexec_u32 {
+                        need_env = true;
+                    }
+                }
+            }
+            cur = pid;
+        }
+        let nslots = prog.layout.total_slots;
+        let pack_meta = prog.pack_meta.as_slice();
+        let pack_mask = prog.pack_mask.as_slice();
+        let pack_min = prog.pack_min.as_slice();
+        var prev_buf = array::with_capacity<i64>(var tr_r, nslots);
+        var cur_buf = array::with_capacity<i64>(var tr_r, nslots);
+        var si: i64 = 0;
+        while si < nslots {
+            prev_buf.push(var tr_r, 0);
+            cur_buf.push(var tr_r, 0);
+            si = si + 1;
+        }
+        var idx = rev.len() - 1;
+        if need_env {
+            let env = build_packed_env(var tr_r, spec, prog.layout, const_vals, mutant_idx);
+            while idx >= 0 {
+                if rev.get(idx) |gid| {
+                    let s = par_gid_shard(gid);
+                    let lid = par_gid_local(gid);
+                    var st_word: u64 = 0;
+                    var pid = empty_u32;
+                    var code: u32 = 0;
+                    if shards.at(s) |sh| {
+                        st_word = sh.states.get_or_panic(lid);
+                        pid = sh.parent_id.get_or_panic(lid);
+                        code = sh.parent_step.get_or_panic(lid);
+                    }
+                    let c_mut = cur_buf.as_mut_slice();
+                    bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, st_word, var c_mut);
+                    let mat_vals = materialize_packed_state_to_heap(var out_r, var tr_r, prog.layout, c_mut, var heap);
+                    var lbl = string::new(var out_r);
+                    if pid == empty_u32 {
+                        lbl.append_bytes(var out_r, "init");
+                    } else if code != step_reexec_u32 {
+                        lbl = format_step_label_from_code(var out_r, var tr_r, spec, mutant_idx, action_ov_idx, action_pdoms, heap, code);
+                    } else {
+                        let ps = par_gid_shard(pid);
+                        let plid = par_gid_local(pid);
+                        var p_word: u64 = 0;
+                        if shards.at(ps) |psh| {
+                            p_word = psh.states.get_or_panic(plid);
+                        }
+                        let p_mut = prev_buf.as_mut_slice();
+                        bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, p_word, var p_mut);
+                        lbl = reexec_find_step_label_packed(var out_r, var tr_r, spec, prog.layout, env, mutant_idx, action_ov_idx, action_pdoms, heap, p_mut, c_mut);
+                    }
+                    let ts = TraceStep { action_label: move lbl, vals: move mat_vals };
+                    trace.push(var out_r, move ts);
+                }
+                idx = idx - 1;
+            }
+        } else {
+            while idx >= 0 {
+                if rev.get(idx) |gid| {
+                    let s = par_gid_shard(gid);
+                    let lid = par_gid_local(gid);
+                    var st_word: u64 = 0;
+                    var pid = empty_u32;
+                    var code: u32 = 0;
+                    if shards.at(s) |sh| {
+                        st_word = sh.states.get_or_panic(lid);
+                        pid = sh.parent_id.get_or_panic(lid);
+                        code = sh.parent_step.get_or_panic(lid);
+                    }
+                    let c_mut = cur_buf.as_mut_slice();
+                    bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, st_word, var c_mut);
+                    let mat_vals = materialize_packed_state_to_heap(var out_r, var tr_r, prog.layout, c_mut, var heap);
+                    var lbl = string::new(var out_r);
+                    if pid == empty_u32 {
+                        lbl.append_bytes(var out_r, "init");
+                    } else {
+                        lbl = format_step_label_from_code(var out_r, var tr_r, spec, mutant_idx, action_ov_idx, action_pdoms, heap, code);
+                    }
+                    let ts = TraceStep { action_label: move lbl, vals: move mat_vals };
+                    trace.push(var out_r, move ts);
+                }
+                idx = idx - 1;
+            }
+        }
+    }
+    return move trace;
+}
+
+fn par_bc_init_shards_from_table1(
+    alloc: Allocator,
+    tables: PackedTables,
+    qhead_in: i64,
+    need_deadlock: bool,
+    shard_count: i64,
+    key_mode: i64,
+    var shards: array::Array<ParBcShard>,
+    var warmup_dl_gid: u32,
+) -> bool {
+    let shard_bits = par_shard_bits_for_count(shard_count);
+    let shard_shift = 64 - shard_bits;
+    let use_key32 = key_mode == 0;
+    let n = tables.tbl1.states.len();
+    let sslice = tables.tbl1.states.as_slice();
+    let pslice = tables.tbl1.parent_id.as_slice();
+    let kslice = tables.tbl1.parent_step.as_slice();
+
+    var counts = [4]i64{};
+    var i: i64 = 0;
+    while i < n {
+        let h = par_hash_key(sslice[i], use_key32);
+        let s = par_shard_of_hash(h, shard_shift);
+        counts[s] = counts[s] + 1;
+        i = i + 1;
+    }
+
+    var s: i64 = 0;
+    while s < shard_count {
+        var hcap: i64 = 1024;
+        while (hcap * 5) / 8 <= counts[s] + 64 and hcap < 1073741824 {
+            hcap = hcap * 2;
+        }
+        var ht32 = array::new_alloc<u32>(alloc);
+        var ht64 = array::new_alloc<u64>(alloc);
+        var ok_ht = true;
+        if use_key32 {
+            if ht32.reserve_alloc(alloc, hcap) {} else |_| { ok_ht = false; }
+            var hi: i64 = 0;
+            while ok_ht and hi < hcap {
+                if ht32.push_alloc(alloc, empty_u32) {} else |_| { ok_ht = false; }
+                hi = hi + 1;
+            }
+        } else {
+            if ht64.reserve_alloc(alloc, hcap) {} else |_| { ok_ht = false; }
+            var hi: i64 = 0;
+            while ok_ht and hi < hcap {
+                if ht64.push_alloc(alloc, 0xffffffffffffffff) {} else |_| { ok_ht = false; }
+                hi = hi + 1;
+            }
+        }
+        if !ok_ht {
+            ht32.deinit(alloc);
+            ht64.deinit(alloc);
+            par_bc_shards_deinit(alloc, var shards);
+            return false;
+        }
+        var inv_lids = [64]i64{};
+        var rc_lids = [64]i64{};
+        var li: i64 = 0;
+        while li < 64 {
+            inv_lids[li] = -1;
+            rc_lids[li] = -1;
+            li = li + 1;
+        }
+        let hmask = cast<u64>(hcap - 1);
+        let hshift = cast<u64>(math::leading_zeros<u64>(hmask));
+        let sh = ParBcShard {
+            shard_id: s,
+            shard_count: shard_count,
+            key_mode: key_mode,
+            shard_bits: shard_bits,
+            ht32: move ht32,
+            ht64: move ht64,
+            ht_cap: hcap,
+            ht_mask: hmask,
+            ht_shift: hshift,
+            ht_grow_at: (hcap * 5) / 8,
+            states: array::new_alloc<u64>(alloc),
+            parent_id: array::new_alloc<u32>(alloc),
+            parent_step: array::new_alloc<u32>(alloc),
+            qhead: 0,
+            wave_end: 0,
+            total_edges: 0,
+            max_states_cap: 0,
+            has_sentinel: false,
+            truncated: false,
+            bail_kind: 0,
+            out0: array::new_alloc<u64>(alloc),
+            out1: array::new_alloc<u64>(alloc),
+            out2: array::new_alloc<u64>(alloc),
+            out3: array::new_alloc<u64>(alloc),
+            inv_active_mask: 0,
+            reach_active_mask: 0,
+            first_deadlock_lid: -1,
+            inv_fail_lid: inv_lids,
+            inv_fail_word: [64]u64{},
+            reach_hit_lid: rc_lids,
+            reach_hit_word: [64]u64{},
+        };
+        if shards.push_alloc(alloc, move sh) {
+        } else |_| {
+            par_bc_shards_deinit(alloc, var shards);
+            return false;
+        }
+        s = s + 1;
+    }
+
+    var id_map = array::new_alloc<u32>(alloc);
+    defer id_map.deinit(alloc);
+    if id_map.reserve_alloc(alloc, n) {} else |_| {
+        par_bc_shards_deinit(alloc, var shards);
+        return false;
+    }
+    i = 0;
+    while i < n {
+        if id_map.push_alloc(alloc, empty_u32) {} else |_| {
+            par_bc_shards_deinit(alloc, var shards);
+            return false;
+        }
+        i = i + 1;
+    }
+    let id_mut = id_map.as_mut_slice();
+    i = 0;
+    while i < qhead_in {
+        let key = sslice[i];
+        let h = par_hash_key(key, use_key32);
+        let sid = par_shard_of_hash(h, shard_shift);
+        var lid: i64 = 0;
+        var push_ok = true;
+        if shards.at_mut(sid) |var sh| {
+            lid = sh.states.len();
+            if sh.states.push_alloc(alloc, key) {} else |_| { push_ok = false; }
+            if push_ok { if sh.parent_id.push_alloc(alloc, empty_u32) {} else |_| { push_ok = false; } }
+            if push_ok { if sh.parent_step.push_alloc(alloc, empty_u32) {} else |_| { push_ok = false; } }
+            if push_ok {
+                if key_mode == 2 and key == 0xffffffffffffffff {
+                    sh.has_sentinel = true;
+                } else {
+                    par_bc_ht_insert_rehash(var sh, key);
+                }
+            }
+        }
+        if !push_ok {
+            par_bc_shards_deinit(alloc, var shards);
+            return false;
+        }
+        id_mut[i] = par_encode_gid(sid, lid);
+        i = i + 1;
+    }
+
+    s = 0;
+    while s < shard_count {
+        if shards.at_mut(s) |var sh| {
+            sh.qhead = sh.states.len();
+        }
+        s = s + 1;
+    }
+
+    i = qhead_in;
+    while i < n {
+        let key = sslice[i];
+        let h = par_hash_key(key, use_key32);
+        let sid = par_shard_of_hash(h, shard_shift);
+        var lid: i64 = 0;
+        var push_ok = true;
+        if shards.at_mut(sid) |var sh| {
+            lid = sh.states.len();
+            if sh.states.push_alloc(alloc, key) {} else |_| { push_ok = false; }
+            if push_ok { if sh.parent_id.push_alloc(alloc, empty_u32) {} else |_| { push_ok = false; } }
+            if push_ok { if sh.parent_step.push_alloc(alloc, empty_u32) {} else |_| { push_ok = false; } }
+            if push_ok {
+                if key_mode == 2 and key == 0xffffffffffffffff {
+                    sh.has_sentinel = true;
+                } else {
+                    par_bc_ht_insert_rehash(var sh, key);
+                }
+            }
+        }
+        if !push_ok {
+            par_bc_shards_deinit(alloc, var shards);
+            return false;
+        }
+        id_mut[i] = par_encode_gid(sid, lid);
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < n {
+        let gid = id_mut[i];
+        let sid = par_gid_shard(gid);
+        let lid = par_gid_local(gid);
+        let old_pid = pslice[i];
+        let new_pid = if old_pid == empty_u32 { empty_u32 } else { id_mut[cast<i64>(old_pid)] };
+        if shards.at_mut(sid) |var sh| {
+            if sh.parent_id.at_mut(lid) |var slot| { slot = new_pid; }
+            if sh.parent_step.at_mut(lid) |var slot| { slot = kslice[i]; }
+        }
+        i = i + 1;
+    }
+
+    warmup_dl_gid = empty_u32;
+    if need_deadlock {
+        var u: i64 = 0;
+        while u < qhead_in {
+            if !bitflags_get(tables.enabled_bits, u) {
+                warmup_dl_gid = id_mut[u];
+                break;
+            }
+            u = u + 1;
+        }
+    }
+    return true;
+}
+
+fn par_bc_execute_waves_pool(
+    eff_jobs: i64,
+    shard_count: i64,
+    key_mode: i64,
+    prog: BcProgram,
+    num_invs: i64,
+    need_deadlock: bool,
+    max_states_eff: i64,
+    var shards: array::Array<ParBcShard>,
+    var global_inv_mask: u64,
+    var global_reach_mask: u64,
+    var inv_fail_gid: []u32,
+    var reach_hit_gid: []u32,
+    var global_dl_gid: u32,
+    var out_bail_kind: i64,
+    var out_par_truncated: bool,
+) -> thread::Error!void {
+    let alloc = mem::page_allocator();
+    let tcount = thread::ThreadCount::try_from(eff_jobs) orelse thread::ThreadCount::MIN;
+    let shard_size = mem::size_of<ParBcShard>();
+    let stride_u64 = (cast<i64>(shard_size) + 7) / 8;
+    let stride_bytes = cast<usize>(stride_u64) * 8;
+    var slab = array::new_alloc<u64>(alloc);
+    defer slab.deinit(alloc);
+    if slab.reserve_alloc(alloc, stride_u64 * shard_count) {} else |_| {
+        return thread::Error::OutOfMemory;
+    }
+    var zi: i64 = 0;
+    while zi < stride_u64 * shard_count {
+        if slab.push_alloc(alloc, 0) {} else |_| {
+            return thread::Error::OutOfMemory;
+        }
+        zi = zi + 1;
+    }
+    var slab_addr: usize = 0;
+    {
+        let sm = slab.as_mut_slice();
+        slab_addr = unsafe int_from_ptr<usize>(mut_ptr_of(sm));
+    }
+    var pop_s = shard_count - 1;
+    while pop_s >= 0 {
+        let sh = shards.pop_or_panic();
+        let slot = unsafe ptr_from_int<ptr<ParBcShard>>(slab_addr + cast<usize>(pop_s) * stride_bytes);
+        unsafe ptr_write(slot, move sh);
+        pop_s = pop_s - 1;
+    }
+    defer par_bc_restore_shards(alloc, slab_addr, stride_bytes, shard_count, var shards);
+
+    var pool = try thread::init(io::blocking(), alloc, tcount);
+    defer pool.deinit(alloc);
+
+    var worker_states = array::new_alloc<ParBcWorkerScratch>(alloc);
+    defer worker_states.deinit(alloc);
+    defer par_bc_scratch_deinit(alloc, var worker_states);
+
+    let nslots = prog.layout.total_slots;
+    let nregs = prog.max_regs + 1;
+    let niregs = prog.max_inv_regs + 1;
+    var tid: i64 = 0;
+    while tid < pool.threads() {
+        var pre_a = array::new_alloc<i64>(alloc);
+        var isl_a = array::new_alloc<i64>(alloc);
+        var reg_a = array::new_alloc<i64>(alloc);
+        var irg_a = array::new_alloc<i64>(alloc);
+        var ok_a = true;
+        var si: i64 = 0;
+        while si < nslots {
+            if pre_a.push_alloc(alloc, 0) {} else |_| { ok_a = false; break; }
+            if isl_a.push_alloc(alloc, 0) {} else |_| { ok_a = false; break; }
+            si = si + 1;
+        }
+        var ri: i64 = 0;
+        while ok_a and ri < nregs {
+            if reg_a.push_alloc(alloc, 0) {} else |_| { ok_a = false; break; }
+            ri = ri + 1;
+        }
+        ri = 0;
+        while ok_a and ri < niregs {
+            if irg_a.push_alloc(alloc, 0) {} else |_| { ok_a = false; break; }
+            ri = ri + 1;
+        }
+        if !ok_a {
+            pre_a.deinit(alloc);
+            isl_a.deinit(alloc);
+            reg_a.deinit(alloc);
+            irg_a.deinit(alloc);
+            return thread::Error::OutOfMemory;
+        }
+        if worker_states.push_alloc(alloc, ParBcWorkerScratch {
+            pre: move pre_a,
+            inv_slots: move isl_a,
+            regs: move reg_a,
+            inv_regs: move irg_a,
+        }) {
+        } else |_| {
+            return thread::Error::OutOfMemory;
+        }
+        tid = tid + 1;
+    }
+
+    let shard_bits = par_shard_bits_for_count(shard_count);
+    let shard_shift = 64 - shard_bits;
+    let num_reaches = prog.reaches.len();
+    let chunk_one = thread::PositiveCount::try_from(1) orelse thread::PositiveCount::MIN;
+    let code_op_v = prog.code_op.as_slice();
+    let code_imm_v = prog.code_imm.as_slice();
+    let pack_meta_v = prog.pack_meta.as_slice();
+    let pack_mask_v = prog.pack_mask.as_slice();
+    let pack_clear_v = prog.pack_clear.as_slice();
+    let pack_min_v = prog.pack_min.as_slice();
+    let pack_limit_v = prog.pack_limit.as_slice();
+    let param_table_v = prog.param_table.as_slice();
+    let actions_v = prog.actions.as_slice();
+    let conjuncts_v = prog.conjuncts.as_slice();
+    let action_conjuncts_v = prog.action_conjuncts.as_slice();
+    let reaches_v = prog.reaches.as_slice();
+    let schemas_v = prog.layout.map_schemas.as_slice();
+    var ran_pool_wave = false;
+    var ran_pool_step2 = false;
+    var task_ids = array::new_alloc<i64>(alloc);
+    defer task_ids.deinit(alloc);
+    var ti_init: i64 = 0;
+    while ti_init < shard_count {
+        if task_ids.push_alloc(alloc, ti_init) {} else |_| {
+            return thread::Error::OutOfMemory;
+        }
+        ti_init = ti_init + 1;
+    }
+
+    while true {
+        var cur_total: i64 = 0;
+        var wave_frontier: i64 = 0;
+        {
+            var s: i64 = 0;
+            while s < shard_count {
+                let slot = unsafe ptr_from_int<ptr<ParBcShard>>(slab_addr + cast<usize>(s) * stride_bytes);
+                var sh = unsafe ptr_read(slot);
+                let sc = sh.states.len();
+                cur_total = cur_total + sc;
+                wave_frontier = wave_frontier + (sc - sh.qhead);
+                unsafe ptr_write(slot, move sh);
+                s = s + 1;
+            }
+        }
+        if wave_frontier == 0 {
+            break;
+        }
+        let rem_budget = if max_states_eff > cur_total { max_states_eff - cur_total } else { 0 };
+        {
+            var s: i64 = 0;
+            while s < shard_count {
+                let slot = unsafe ptr_from_int<ptr<ParBcShard>>(slab_addr + cast<usize>(s) * stride_bytes);
+                var sh = unsafe ptr_read(slot);
+                let sc = sh.states.len();
+                sh.wave_end = sc;
+                var sc_cap = sc + rem_budget;
+                if sc_cap > par_max_local_id {
+                    sc_cap = par_max_local_id;
+                }
+                sh.max_states_cap = sc_cap;
+                sh.inv_active_mask = global_inv_mask;
+                sh.reach_active_mask = global_reach_mask;
+                sh.first_deadlock_lid = if need_deadlock and global_dl_gid == empty_u32 { -1 } else { 0 };
+                sh.truncated = false;
+                sh.bail_kind = 0;
+                par_bc_clear_outs(alloc, var sh);
+                var ii: i64 = 0;
+                while ii < num_invs {
+                    sh.inv_fail_lid[ii] = -1;
+                    ii = ii + 1;
+                }
+                var ri: i64 = 0;
+                while ri < num_reaches {
+                    sh.reach_hit_lid[ri] = -1;
+                    ri = ri + 1;
+                }
+                unsafe ptr_write(slot, move sh);
+                s = s + 1;
+            }
+        }
+
+        let ctx1 = ParBcSharedCtx {
+            step_mode: 0,
+            shard_count: shard_count,
+            shard_bits: shard_bits,
+            shard_shift: shard_shift,
+            key_mode: key_mode,
+            nslots: nslots,
+            set_base: prog.set_base,
+            num_invs: num_invs,
+            num_reaches: num_reaches,
+            need_deadlock: need_deadlock,
+            shard_base_addr: slab_addr,
+            shard_stride_bytes: stride_bytes,
+            in_addr: [16]usize{},
+            in_triples: [16]i64{},
+            code_op: code_op_v,
+            code_imm: code_imm_v,
+            pack_meta: pack_meta_v,
+            pack_mask: pack_mask_v,
+            pack_clear: pack_clear_v,
+            pack_min: pack_min_v,
+            pack_limit: pack_limit_v,
+            param_table: param_table_v,
+            actions: actions_v,
+            conjuncts: conjuncts_v,
+            action_conjuncts: action_conjuncts_v,
+            reaches: reaches_v,
+            schemas: schemas_v,
+        };
+
+        if wave_frontier >= 32 or !ran_pool_wave {
+            ran_pool_wave = true;
+            let tsub = task_ids.as_mut_slice();
+            try thread::each_with_shared<i64, ParBcSharedCtx, ParBcWorkerScratch, thread::Error>(
+                var pool,
+                var tsub,
+                chunk_one,
+                ctx1,
+                var worker_states,
+                par_bc_wave_worker,
+            );
+        } else {
+            if worker_states.at_mut(0) |var w0| {
+                var s: i64 = 0;
+                while s < shard_count {
+                    let slot = unsafe ptr_from_int<ptr<ParBcShard>>(slab_addr + cast<usize>(s) * stride_bytes);
+                    var sh = unsafe ptr_read(slot);
+                    par_bc_run_shard_step(ctx1, var w0, var sh);
+                    unsafe ptr_write(slot, move sh);
+                    s = s + 1;
+                }
+            }
+        }
+
+        var step1_bail: i64 = 0;
+        var step1_trunc = false;
+        var in_addr = [16]usize{};
+        var in_triples = [16]i64{};
+        var total_remote: i64 = 0;
+        {
+            var w: i64 = 0;
+            while w < shard_count {
+                let slot = unsafe ptr_from_int<ptr<ParBcShard>>(slab_addr + cast<usize>(w) * stride_bytes);
+                let sh = unsafe ptr_read(slot);
+                if sh.bail_kind != 0 {
+                    if sh.bail_kind == 2 or step1_bail == 0 {
+                        step1_bail = sh.bail_kind;
+                    }
+                }
+                if sh.truncated {
+                    step1_trunc = true;
+                }
+                var s: i64 = 0;
+                while s < shard_count {
+                    if w != s {
+                        var oa: usize = 0;
+                        var nt: i64 = 0;
+                        par_bc_out_info(sh, s, var oa, var nt);
+                        in_addr[w * 4 + s] = oa;
+                        in_triples[w * 4 + s] = nt;
+                        total_remote = total_remote + nt;
+                    }
+                    s = s + 1;
+                }
+                unsafe ptr_write(slot, move sh);
+                w = w + 1;
+            }
+        }
+        if step1_bail != 0 {
+            out_bail_kind = step1_bail;
+            return;
+        }
+        if step1_trunc {
+            out_par_truncated = true;
+            return;
+        }
+
+        if total_remote > 0 {
+            let ctx2 = ParBcSharedCtx {
+                step_mode: 1,
+                shard_count: shard_count,
+                shard_bits: shard_bits,
+                shard_shift: shard_shift,
+                key_mode: key_mode,
+                nslots: nslots,
+                set_base: prog.set_base,
+                num_invs: num_invs,
+                num_reaches: num_reaches,
+                need_deadlock: need_deadlock,
+                shard_base_addr: slab_addr,
+                shard_stride_bytes: stride_bytes,
+                in_addr: in_addr,
+                in_triples: in_triples,
+                code_op: code_op_v,
+                code_imm: code_imm_v,
+                pack_meta: pack_meta_v,
+                pack_mask: pack_mask_v,
+                pack_clear: pack_clear_v,
+                pack_min: pack_min_v,
+                pack_limit: pack_limit_v,
+                param_table: param_table_v,
+                actions: actions_v,
+                conjuncts: conjuncts_v,
+                action_conjuncts: action_conjuncts_v,
+                reaches: reaches_v,
+                schemas: schemas_v,
+            };
+            if total_remote >= 64 or !ran_pool_step2 {
+                ran_pool_step2 = true;
+                let tsub = task_ids.as_mut_slice();
+                try thread::each_with_shared<i64, ParBcSharedCtx, ParBcWorkerScratch, thread::Error>(
+                    var pool,
+                    var tsub,
+                    chunk_one,
+                    ctx2,
+                    var worker_states,
+                    par_bc_wave_worker,
+                );
+            } else {
+                if worker_states.at_mut(0) |var w0| {
+                    var s: i64 = 0;
+                    while s < shard_count {
+                        let slot = unsafe ptr_from_int<ptr<ParBcShard>>(slab_addr + cast<usize>(s) * stride_bytes);
+                        var sh = unsafe ptr_read(slot);
+                        par_bc_run_shard_step(ctx2, var w0, var sh);
+                        unsafe ptr_write(slot, move sh);
+                        s = s + 1;
+                    }
+                }
+            }
+        }
+
+        var wave_bail: i64 = 0;
+        var wave_trunc = false;
+        var new_total: i64 = 0;
+        var inv_lids_snap = [256]i64{};
+        var inv_words_snap = [256]u64{};
+        var rc_lids_snap = [256]i64{};
+        var rc_words_snap = [256]u64{};
+        var dl_lids_snap = [4]i64{};
+        var dl_words_snap = [4]u64{};
+        {
+            var s: i64 = 0;
+            while s < shard_count {
+                let slot = unsafe ptr_from_int<ptr<ParBcShard>>(slab_addr + cast<usize>(s) * stride_bytes);
+                let sh = unsafe ptr_read(slot);
+                if sh.bail_kind != 0 {
+                    if sh.bail_kind == 2 or wave_bail == 0 {
+                        wave_bail = sh.bail_kind;
+                    }
+                }
+                if sh.truncated {
+                    wave_trunc = true;
+                }
+                new_total = new_total + sh.states.len();
+                var ii: i64 = 0;
+                while ii < num_invs {
+                    inv_lids_snap[s * 64 + ii] = sh.inv_fail_lid[ii];
+                    inv_words_snap[s * 64 + ii] = sh.inv_fail_word[ii];
+                    ii = ii + 1;
+                }
+                var ri: i64 = 0;
+                while ri < num_reaches {
+                    rc_lids_snap[s * 64 + ri] = sh.reach_hit_lid[ri];
+                    rc_words_snap[s * 64 + ri] = sh.reach_hit_word[ri];
+                    ri = ri + 1;
+                }
+                dl_lids_snap[s] = sh.first_deadlock_lid;
+                if sh.first_deadlock_lid >= 0 {
+                    dl_words_snap[s] = sh.states.get_or_panic(sh.first_deadlock_lid);
+                }
+                unsafe ptr_write(slot, move sh);
+                s = s + 1;
+            }
+            if wave_bail != 0 {
+                out_bail_kind = wave_bail;
+                return;
+            }
+            if wave_trunc or new_total > max_states_eff {
+                out_par_truncated = true;
+                return;
+            }
+
+            if global_inv_mask != 0 {
+                var ii: i64 = 0;
+                while ii < num_invs {
+                    let bit = cast<u64>(1) << cast<u64>(ii);
+                    if (global_inv_mask & bit) != 0 {
+                        var best_s: i64 = -1;
+                        var best_lid: i64 = -1;
+                        var best_w: u64 = 0;
+                        s = 0;
+                        while s < shard_count {
+                            let lid = inv_lids_snap[s * 64 + ii];
+                            if lid >= 0 {
+                                let wv = inv_words_snap[s * 64 + ii];
+                                if best_s < 0 or wv < best_w {
+                                    best_s = s;
+                                    best_lid = lid;
+                                    best_w = wv;
+                                }
+                            }
+                            s = s + 1;
+                        }
+                        if best_s >= 0 {
+                            inv_fail_gid[ii] = par_encode_gid(best_s, best_lid);
+                            global_inv_mask = global_inv_mask & (bit ^ 0xffffffffffffffff);
+                        }
+                    }
+                    ii = ii + 1;
+                }
+            }
+
+            if global_reach_mask != 0 {
+                var ri: i64 = 0;
+                while ri < num_reaches {
+                    let bit = cast<u64>(1) << cast<u64>(ri);
+                    if (global_reach_mask & bit) != 0 {
+                        var best_s: i64 = -1;
+                        var best_lid: i64 = -1;
+                        var best_w: u64 = 0;
+                        s = 0;
+                        while s < shard_count {
+                            let lid = rc_lids_snap[s * 64 + ri];
+                            if lid >= 0 {
+                                let wv = rc_words_snap[s * 64 + ri];
+                                if best_s < 0 or wv < best_w {
+                                    best_s = s;
+                                    best_lid = lid;
+                                    best_w = wv;
+                                }
+                            }
+                            s = s + 1;
+                        }
+                        if best_s >= 0 {
+                            reach_hit_gid[ri] = par_encode_gid(best_s, best_lid);
+                            global_reach_mask = global_reach_mask & (bit ^ 0xffffffffffffffff);
+                        }
+                    }
+                    ri = ri + 1;
+                }
+            }
+
+            if need_deadlock and global_dl_gid == empty_u32 {
+                var best_s: i64 = -1;
+                var best_lid: i64 = -1;
+                var best_w: u64 = 0;
+                s = 0;
+                while s < shard_count {
+                    let lid = dl_lids_snap[s];
+                    if lid >= 0 {
+                        let wv = dl_words_snap[s];
+                        if best_s < 0 or wv < best_w {
+                            best_s = s;
+                            best_lid = lid;
+                            best_w = wv;
+                        }
+                    }
+                    s = s + 1;
+                }
+                if best_s >= 0 {
+                    global_dl_gid = par_encode_gid(best_s, best_lid);
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn run_par_bc_bfs_1w(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    need_deadlock: bool,
+    eff_jobs: i64,
+    tables: PackedTables,
+    qhead_in: i64,
+    var inv_passed: []bool,
+    var reach_done: []bool,
+    var active_invs: i64,
+    var active_reaches: i64,
+    var total_edges: i64,
+    var bail_kind: i64,
+    var par_completed: bool,
+    var par_distinct_states: i64,
+    var par_deadlock_id: i64,
+    var par_deadlock_trace: array::Array<TraceStep> in out_r,
+    var heap: ValHeap in out_r,
+    var inv_results: array::Array<InvExploreResult> in out_r,
+    var reach_results: array::Array<ReachResult> in out_r,
+) -> void {
+    par_completed = false;
+    if eff_jobs < 2 {
+        return;
+    }
+    let num_invs = spec.invariants.len();
+    let num_reaches = prog.reaches.len();
+    if num_invs > 64 or num_reaches > 64 {
+        return;
+    }
+    let shard_count = par_shard_count_for_jobs(eff_jobs);
+    let key_mode = jit_compute_key_mode(prog.layout);
+
+    let alloc = mem::page_allocator();
+    var shards = array::new_alloc<ParBcShard>(alloc);
+    defer shards.deinit(alloc);
+    defer par_bc_shards_deinit(alloc, var shards);
+
+    var warmup_dl_gid = empty_u32;
+    let init_ok = par_bc_init_shards_from_table1(
+        alloc, tables, qhead_in, need_deadlock,
+        shard_count, key_mode, var shards, var warmup_dl_gid,
+    );
+    if !init_ok {
+        return;
+    }
+
+    let max_states_eff = if spec.explore_max_states < max_state_id_u32 {
+        spec.explore_max_states
+    } else {
+        max_state_id_u32
+    };
+
+    var global_inv_mask = jit_build_inv_mask(spec, inv_passed);
+    var global_reach_mask = jit_build_reach_mask(spec, reach_done);
+    var inv_fail_gid = [64]u32{};
+    var reach_hit_gid = [64]u32{};
+    var k: i64 = 0;
+    while k < 64 {
+        inv_fail_gid[k] = empty_u32;
+        reach_hit_gid[k] = empty_u32;
+        k = k + 1;
+    }
+    var global_dl_gid = warmup_dl_gid;
+    var wave_bail: i64 = 0;
+    var par_truncated = false;
+    var pool_ok = false;
+    {
+        let inv_gid_view = inv_fail_gid.as_mut_slice();
+        let rc_gid_view = reach_hit_gid.as_mut_slice();
+        if par_bc_execute_waves_pool(
+            eff_jobs, shard_count, key_mode, prog, num_invs, need_deadlock,
+            max_states_eff, var shards, var global_inv_mask, var global_reach_mask,
+            var inv_gid_view, var rc_gid_view, var global_dl_gid, var wave_bail, var par_truncated,
+        ) {
+            pool_ok = true;
+        } else |_| {
+            pool_ok = false;
+        }
+    }
+
+    if !pool_ok {
+        return;
+    }
+    if wave_bail != 0 {
+        bail_kind = wave_bail;
+        return;
+    }
+    if par_truncated {
+        return;
+    }
+
+    par_completed = true;
+    var ii: i64 = 0;
+    while ii < num_invs {
+        if inv_passed[ii] and inv_fail_gid[ii] != empty_u32 {
+            inv_passed[ii] = false;
+            active_invs = active_invs - 1;
+            let tr = par_bc_build_trace(
+                var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                shards, var heap, inv_fail_gid[ii],
+            );
+            if inv_results.at_mut(ii) |var ir| {
+                ir.passed = false;
+                ir.trace = move tr;
+            }
+        }
+        ii = ii + 1;
+    }
+
+    var ri: i64 = 0;
+    while ri < num_reaches {
+        if !reach_done[ri] and reach_hit_gid[ri] != empty_u32 {
+            reach_done[ri] = true;
+            active_reaches = active_reaches - 1;
+            let tr = par_bc_build_trace(
+                var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                shards, var heap, reach_hit_gid[ri],
+            );
+            let depth_val = tr.len() - 1;
+            if reach_results.at_mut(ri) |var rr| {
+                rr.reached = true;
+                rr.depth = depth_val;
+                rr.trace = move tr;
+            }
+        }
+        ri = ri + 1;
+    }
+
+    var sum_states: i64 = 0;
+    var sum_edges: i64 = 0;
+    var s: i64 = 0;
+    while s < shard_count {
+        if shards.at(s) |sh| {
+            sum_states = sum_states + sh.states.len();
+            sum_edges = sum_edges + sh.total_edges;
+        }
+        s = s + 1;
+    }
+    par_distinct_states = sum_states;
+    total_edges = total_edges + sum_edges;
+    if need_deadlock and global_dl_gid != empty_u32 {
+        par_deadlock_id = 0;
+        par_deadlock_trace = par_bc_build_trace(
+            var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+            shards, var heap, global_dl_gid,
+        );
+    } else {
+        par_deadlock_id = -1;
+    }
+}
