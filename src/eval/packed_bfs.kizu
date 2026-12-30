@@ -1,0 +1,3288 @@
+import koto::ast;
+import std::array;
+import std::fmt;
+import std::map;
+import std::math;
+import std::mem;
+import std::string;
+
+pub struct ExploreOptions {
+    pub record_graph: bool,
+    pub max_graph_nodes: i64,
+    pub max_graph_edges: i64,
+    pub force_generic: bool,
+}
+
+pub fn default_explore_options() -> ExploreOptions {
+    return ExploreOptions {
+        record_graph: false,
+        max_graph_nodes: 0,
+        max_graph_edges: 0,
+        force_generic: false,
+    };
+}
+
+pub fn graph_explore_options() -> ExploreOptions {
+    return ExploreOptions {
+        record_graph: true,
+        max_graph_nodes: 400,
+        max_graph_edges: 4000,
+        force_generic: false,
+    };
+}
+
+struct PackedExpr {
+    kind: ast::ExprKind,
+    a: i64,
+    b: i64,
+    c: i64,
+    val: i64,
+    aux: i64,
+}
+
+struct PackedStmt {
+    kind: ast::StmtKind,
+    expr_id: i64,
+    index_expr: i64,
+    slot: i64,
+    len: i64,
+    then_start: i64,
+    then_len: i64,
+    else_start: i64,
+    else_len: i64,
+}
+
+struct PackedMatchArm {
+    is_wildcard: bool,
+    pat_expr: i64,
+    body_expr: i64,
+}
+
+struct PackedEnv {
+    set_base: i64,
+    total_slots: i64,
+    exprs: array::Array<PackedExpr>,
+    stmts: array::Array<PackedStmt>,
+    expr_lists: array::Array<i64>,
+    stmt_lists: array::Array<i64>,
+    match_arms: array::Array<PackedMatchArm>,
+    map_schemas: array::Array<MapSchema>,
+    const_vals: array::Array<i64>,
+    action_stmt_start: array::Array<i64>,
+    action_stmt_len: array::Array<i64>,
+    action_param_start: array::Array<i64>,
+    action_param_len: array::Array<i64>,
+    action_param_ids: array::Array<i64>,
+    init_stmt_start: array::Array<i64>,
+    init_stmt_len: array::Array<i64>,
+    flat_action_stmts: array::Array<i64>,
+    def_param_start: array::Array<i64>,
+    def_param_ids: array::Array<i64>,
+}
+
+struct PackedEvalState {
+    pre: array::Array<i64>,
+    post: array::Array<i64>,
+    local_ids: array::Array<i64>,
+    local_vals: array::Array<i64>,
+    call_args: array::Array<i64>,
+    locals_base: i64,
+    locals_len: i64,
+    post_dirty: bool,
+    eval_err: bool,
+    fault_code: i64,
+    packed_overflow: bool,
+}
+
+fn new_packed_eval_state(var r: mem::Region, total_slots: i64) -> PackedEvalState {
+    var pre = array::with_capacity<i64>(var r, total_slots);
+    var post = array::with_capacity<i64>(var r, total_slots);
+    var i: i64 = 0;
+    while i < total_slots {
+        pre.push(var r, 0);
+        post.push(var r, 0);
+        i = i + 1;
+    }
+    var local_ids = array::with_capacity<i64>(var r, 256);
+    var local_vals = array::with_capacity<i64>(var r, 256);
+    var k: i64 = 0;
+    while k < 256 {
+        local_ids.push(var r, -1);
+        local_vals.push(var r, 0);
+        k = k + 1;
+    }
+    var call_args = array::with_capacity<i64>(var r, 64);
+    return PackedEvalState {
+        pre: move pre,
+        post: move post,
+        local_ids: move local_ids,
+        local_vals: move local_vals,
+        call_args: move call_args,
+        locals_base: 0,
+        locals_len: 0,
+        post_dirty: true,
+        eval_err: false,
+        fault_code: 0,
+        packed_overflow: false,
+    };
+}
+
+fn packed_fault_msg(code: i64) -> []u8 {
+    if code == 1 { return "integer arithmetic overflow"; }
+    if code == 2 { return "integer division or remainder by zero"; }
+    if code == 3 { return "expression evaluation exceeded maximum recursion depth (256)"; }
+    if code == 4 { return "array index out of bounds"; }
+    if code == 5 { return "array assignment index out of bounds"; }
+    if code == 6 { return "quantifier range exceeds evaluation limit"; }
+    if code == 7 { return "set range exceeds 4096 elements"; }
+    return "expression evaluation failed";
+}
+
+fn packed_set_fault(var st: PackedEvalState, code: i64) -> i64 {
+    st.eval_err = true;
+    if st.fault_code == 0 {
+        st.fault_code = code;
+    }
+    return 0;
+}
+
+fn packed_eval_int(var st: PackedEvalState, kind: ast::ExprKind, a: i64, b: i64) -> i64 {
+    if ast::checked_int(kind, a, b) |v| {
+        return v;
+    }
+    if (kind == ast::ExprKind::Div or kind == ast::ExprKind::Mod) and b == 0 {
+        return packed_set_fault(var st, 2);
+    }
+    return packed_set_fault(var st, 1);
+}
+
+fn packed_push_local(
+    var r: mem::Region,
+    var st: PackedEvalState in r,
+    id: i64,
+    val: i64,
+) -> void {
+    let idx = st.locals_len;
+    if idx < st.local_ids.len() {
+        let im = st.local_ids.as_mut_slice();
+        let vm = st.local_vals.as_mut_slice();
+        im[idx] = id;
+        vm[idx] = val;
+    } else {
+        st.local_ids.push(var r, id);
+        st.local_vals.push(var r, val);
+    }
+    st.locals_len = idx + 1;
+}
+
+fn sync_post_from_pre(var st: PackedEvalState, n: i64) -> void {
+    let p = st.pre.as_slice();
+    let dst = st.post.as_mut_slice();
+    var i: i64 = 0;
+    while i < n {
+        dst[i] = p[i];
+        i = i + 1;
+    }
+    st.post_dirty = false;
+}
+
+fn intern_local_name(
+    var r: mem::Region,
+    var name_map: map::Map<[]u8, i64> in r,
+    var next_id: i64,
+    name: []u8,
+) -> i64 {
+    if mem::len(name) == 0 or mem::equal_bytes(name, "_") {
+        return -1;
+    }
+    if name_map.get(name) |existing| {
+        return existing;
+    }
+    let id = next_id;
+    next_id = next_id + 1;
+    let _ = name_map.put(var r, name, id);
+    return id;
+}
+
+fn build_packed_env(
+    var r: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    const_vals_in: array::Array<i64>,
+    mutant_idx: i64,
+) -> PackedEnv {
+    var var_offsets = array::with_capacity<i64>(var r, spec.vars.len());
+    var var_lens = array::with_capacity<i64>(var r, spec.vars.len());
+    var off: i64 = 0;
+    var vi: i64 = 0;
+    while spec.vars.at(vi) |vd| {
+        var_offsets.push(var r, off);
+        var_lens.push(var r, vd.array_len);
+        off = off + ast::var_slot_count(vd);
+        vi = vi + 1;
+    }
+
+    var name_map = map::new<[]u8, i64>(var r);
+    var next_lid: i64 = 0;
+
+    var action_stmt_start = array::with_capacity<i64>(var r, spec.actions.len());
+    var action_stmt_len = array::with_capacity<i64>(var r, spec.actions.len());
+    var action_param_start = array::with_capacity<i64>(var r, spec.actions.len());
+    var action_param_len = array::with_capacity<i64>(var r, spec.actions.len());
+    var action_param_ids = array::new<i64>(var r);
+    var flat_action_stmts = array::new<i64>(var r);
+
+    var ai: i64 = 0;
+    while spec.actions.at(ai) |act| {
+        action_stmt_start.push(var r, flat_action_stmts.len());
+        action_param_start.push(var r, action_param_ids.len());
+        let ov_pos = find_mutant_action_override(spec, mutant_idx, act.name.as_bytes());
+        if ov_pos >= 0 and mutant_idx >= 0 {
+            if spec.mutants.at(mutant_idx) |mut_decl| {
+                if mut_decl.override_actions.at(ov_pos) |oa| {
+                    action_stmt_len.push(var r, oa.stmt_ids.len());
+                    action_param_len.push(var r, oa.params.len());
+                    var si2: i64 = 0;
+                    while oa.stmt_ids.get(si2) |sid| {
+                        flat_action_stmts.push(var r, sid);
+                        si2 = si2 + 1;
+                    }
+                    var pi: i64 = 0;
+                    while oa.params.at(pi) |pm| {
+                        let lid = intern_local_name(var r, var name_map, var next_lid, pm.name.as_bytes());
+                        action_param_ids.push(var r, lid);
+                        pi = pi + 1;
+                    }
+                }
+            }
+        } else {
+            action_stmt_len.push(var r, act.stmt_ids.len());
+            action_param_len.push(var r, act.params.len());
+            var si2: i64 = 0;
+            while act.stmt_ids.get(si2) |sid| {
+                flat_action_stmts.push(var r, sid);
+                si2 = si2 + 1;
+            }
+            var pi: i64 = 0;
+            while act.params.at(pi) |pm| {
+                let lid = intern_local_name(var r, var name_map, var next_lid, pm.name.as_bytes());
+                action_param_ids.push(var r, lid);
+                pi = pi + 1;
+            }
+        }
+        ai = ai + 1;
+    }
+
+    var init_stmt_start = array::with_capacity<i64>(var r, spec.init_actions.len());
+    var init_stmt_len = array::with_capacity<i64>(var r, spec.init_actions.len());
+    var iai: i64 = 0;
+    while spec.init_actions.at(iai) |ia| {
+        init_stmt_start.push(var r, flat_action_stmts.len());
+        init_stmt_len.push(var r, ia.stmt_ids.len());
+        var si2: i64 = 0;
+        while ia.stmt_ids.get(si2) |sid| {
+            flat_action_stmts.push(var r, sid);
+            si2 = si2 + 1;
+        }
+        iai = iai + 1;
+    }
+
+    var def_param_start = array::with_capacity<i64>(var r, spec.defs.len());
+    var def_param_ids = array::new<i64>(var r);
+    var di: i64 = 0;
+    while spec.defs.at(di) |dd| {
+        def_param_start.push(var r, def_param_ids.len());
+        var pi: i64 = 0;
+        while dd.params.at(pi) |pm| {
+            let lid = intern_local_name(var r, var name_map, var next_lid, pm.name.as_bytes());
+            def_param_ids.push(var r, lid);
+            pi = pi + 1;
+        }
+        di = di + 1;
+    }
+
+    var si: i64 = 0;
+    while spec.stmts.at(si) |st| {
+        if st.kind == ast::StmtKind::LetBind {
+            let _ = intern_local_name(var r, var name_map, var next_lid, st.target_var.as_bytes());
+        }
+        si = si + 1;
+    }
+    var ei: i64 = 0;
+    while spec.exprs.at(ei) |nd| {
+        match nd.kind {
+            LetExpr => { let _ = intern_local_name(var r, var name_map, var next_lid, nd.name.as_bytes()); },
+            Forall => { let _ = intern_local_name(var r, var name_map, var next_lid, nd.name.as_bytes()); },
+            Exists => { let _ = intern_local_name(var r, var name_map, var next_lid, nd.name.as_bytes()); },
+            Count => { let _ = intern_local_name(var r, var name_map, var next_lid, nd.name.as_bytes()); },
+            ForallColl => { let _ = intern_local_name(var r, var name_map, var next_lid, nd.name.as_bytes()); },
+            ExistsColl => { let _ = intern_local_name(var r, var name_map, var next_lid, nd.name.as_bytes()); },
+            CollFold => {
+                let _ = intern_local_name(var r, var name_map, var next_lid, nd.name.as_bytes());
+                let _ = intern_local_name(var r, var name_map, var next_lid, nd.enum_variant.as_bytes());
+            },
+            CollMap => { let _ = intern_local_name(var r, var name_map, var next_lid, nd.name.as_bytes()); },
+            CollFilter => { let _ = intern_local_name(var r, var name_map, var next_lid, nd.name.as_bytes()); },
+            _ => {},
+        }
+        ei = ei + 1;
+    }
+
+    var stmts = array::with_capacity<PackedStmt>(var r, spec.stmts.len());
+    si = 0;
+    while spec.stmts.at(si) |st| {
+        var slot: i64 = -1;
+        var ln: i64 = 0;
+        if st.kind == ast::StmtKind::Assign or st.kind == ast::StmtKind::AssignIndex {
+            let idx = ast::find_var(spec, st.target_var.as_bytes());
+            if idx >= 0 {
+                if var_offsets.get(idx) |vo| { slot = vo; }
+                if var_lens.get(idx) |vl| { ln = vl; }
+            }
+        } else if st.kind == ast::StmtKind::LetBind {
+            if name_map.get(st.target_var.as_bytes()) |lid| { slot = lid; }
+        } else if st.kind == ast::StmtKind::CallAction {
+            slot = ast::find_action(spec, st.target_var.as_bytes());
+            if slot < 0 {
+                ln = ast::find_init_action(spec, st.target_var.as_bytes());
+            } else {
+                ln = -1;
+            }
+        }
+        stmts.push(var r, PackedStmt {
+            kind: st.kind,
+            expr_id: st.expr_id,
+            index_expr: st.index_expr,
+            slot: slot,
+            len: ln,
+            then_start: st.then_start,
+            then_len: st.then_len,
+            else_start: st.else_start,
+            else_len: st.else_len,
+        });
+        si = si + 1;
+    }
+
+    var exprs = array::with_capacity<PackedExpr>(var r, spec.exprs.len());
+    ei = 0;
+    while spec.exprs.at(ei) |nd| {
+        var a = nd.a;
+        var b = nd.b;
+        var c = nd.c;
+        var val = nd.int_val;
+        var aux: i64 = -1;
+        if layout.expr_map_schema.get(ei) |ms| { aux = ms; }
+        match nd.kind {
+            VarRef => {
+                a = -1;
+                b = -1;
+                c = -1;
+                if name_map.get(nd.name.as_bytes()) |lid| { a = lid; }
+                let idx = ast::find_var(spec, nd.name.as_bytes());
+                if idx >= 0 {
+                    if var_offsets.get(idx) |vo| { b = vo; }
+                } else {
+                    c = ast::find_const(spec, nd.name.as_bytes());
+                }
+            },
+            PrimeRef => {
+                b = -1;
+                let idx = ast::find_var(spec, nd.name.as_bytes());
+                if idx >= 0 {
+                    if var_offsets.get(idx) |vo| { b = vo; }
+                }
+            },
+            Index => {
+                b = -1;
+                c = 0;
+                let idx = ast::find_var(spec, nd.name.as_bytes());
+                if idx >= 0 {
+                    if var_offsets.get(idx) |vo| { b = vo; }
+                    if var_lens.get(idx) |vl| { c = vl; }
+                }
+            },
+            PrimeIndex => {
+                b = -1;
+                c = 0;
+                let idx = ast::find_var(spec, nd.name.as_bytes());
+                if idx >= 0 {
+                    if var_offsets.get(idx) |vo| { b = vo; }
+                    if var_lens.get(idx) |vl| { c = vl; }
+                }
+            },
+            Sum => {
+                b = -1;
+                c = 0;
+                let idx = ast::find_var(spec, nd.name.as_bytes());
+                if idx >= 0 {
+                    if var_offsets.get(idx) |vo| { b = vo; }
+                    if var_lens.get(idx) |vl| { c = vl; }
+                }
+            },
+            Call => {
+                let df = ast::find_def(spec, nd.name.as_bytes());
+                c = df;
+                val = -1;
+                aux = 0;
+                if df >= 0 {
+                    if spec.defs.at(df) |dd| { val = dd.body_expr; }
+                    if def_param_start.get(df) |ps| { aux = ps; }
+                }
+            },
+            LetExpr => {
+                aux = -1;
+                if name_map.get(nd.name.as_bytes()) |lid| { aux = lid; }
+            },
+            Forall => {
+                aux = -1;
+                if name_map.get(nd.name.as_bytes()) |lid| { aux = lid; }
+            },
+            Exists => {
+                aux = -1;
+                if name_map.get(nd.name.as_bytes()) |lid| { aux = lid; }
+            },
+            Count => {
+                aux = -1;
+                if name_map.get(nd.name.as_bytes()) |lid| { aux = lid; }
+            },
+            ForallColl => {
+                aux = -1;
+                if name_map.get(nd.name.as_bytes()) |lid| { aux = lid; }
+            },
+            ExistsColl => {
+                aux = -1;
+                if name_map.get(nd.name.as_bytes()) |lid| { aux = lid; }
+            },
+            CollFold => {
+                val = -1;
+                aux = -1;
+                if name_map.get(nd.name.as_bytes()) |lid1| { val = lid1; }
+                if name_map.get(nd.enum_variant.as_bytes()) |lid2| { aux = lid2; }
+            },
+            CollMap => {
+                aux = -1;
+                if name_map.get(nd.name.as_bytes()) |lid| { aux = lid; }
+            },
+            CollFilter => {
+                aux = -1;
+                if name_map.get(nd.name.as_bytes()) |lid| { aux = lid; }
+            },
+            _ => {},
+        }
+        exprs.push(var r, PackedExpr {
+            kind: nd.kind,
+            a: a,
+            b: b,
+            c: c,
+            val: val,
+            aux: aux,
+        });
+        ei = ei + 1;
+    }
+
+    var expr_lists = copy_vals(var r, spec.expr_lists);
+    var stmt_lists = copy_vals(var r, spec.stmt_lists);
+    var match_arms = array::with_capacity<PackedMatchArm>(var r, spec.match_arms.len());
+    var mai: i64 = 0;
+    while spec.match_arms.at(mai) |arm| {
+        match_arms.push(var r, PackedMatchArm {
+            is_wildcard: arm.is_wildcard,
+            pat_expr: arm.pat_expr,
+            body_expr: arm.body_expr,
+        });
+        mai = mai + 1;
+    }
+    var map_schemas = array::with_capacity<MapSchema>(var r, layout.map_schemas.len());
+    var msi: i64 = 0;
+    while layout.map_schemas.get(msi) |ms| {
+        map_schemas.push(var r, ms);
+        msi = msi + 1;
+    }
+    var const_vals = copy_vals(var r, const_vals_in);
+
+    return PackedEnv {
+        set_base: layout.set_base,
+        total_slots: layout.total_slots,
+        exprs: move exprs,
+        stmts: move stmts,
+        expr_lists: move expr_lists,
+        stmt_lists: move stmt_lists,
+        match_arms: move match_arms,
+        map_schemas: move map_schemas,
+        const_vals: move const_vals,
+        action_stmt_start: move action_stmt_start,
+        action_stmt_len: move action_stmt_len,
+        action_param_start: move action_param_start,
+        action_param_len: move action_param_len,
+        action_param_ids: move action_param_ids,
+        init_stmt_start: move init_stmt_start,
+        init_stmt_len: move init_stmt_len,
+        flat_action_stmts: move flat_action_stmts,
+        def_param_start: move def_param_start,
+        def_param_ids: move def_param_ids,
+    };
+}
+
+fn eval_expr_packed(
+    var sr: mem::Region,
+    env: PackedEnv,
+    var st: PackedEvalState in sr,
+    expr_id: i64,
+    depth: i64,
+) -> i64 {
+    if st.eval_err or st.packed_overflow {
+        return 0;
+    }
+    if depth > 256 {
+        return packed_set_fault(var st, 3);
+    }
+    if expr_id < 0 {
+        return 0;
+    }
+    let nd = env.exprs.get_or_panic(expr_id);
+    match nd.kind {
+        IntLit => return nd.val,
+        BoolLit => return nd.val,
+        EnumLit => return nd.val,
+        VarRef => {
+            if nd.a >= 0 and st.locals_len > st.locals_base {
+                let ids = st.local_ids.as_slice();
+                let vals = st.local_vals.as_slice();
+                let lid = nd.a;
+                let base = st.locals_base;
+                var i = st.locals_len - 1;
+                while i >= base {
+                    if ids[i] == lid {
+                        return vals[i];
+                    }
+                    i = i - 1;
+                }
+            }
+            if nd.b >= 0 {
+                return st.pre.get_or_panic(nd.b);
+            }
+            if nd.c >= 0 {
+                return env.const_vals.get_or_panic(nd.c);
+            }
+            return 0;
+        },
+        PrimeRef => {
+            if nd.b >= 0 {
+                return st.post.get_or_panic(nd.b);
+            }
+            return 0;
+        },
+        Index => {
+            let idx = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            if nd.b >= 0 and idx >= 0 and idx < nd.c {
+                return st.pre.get_or_panic(nd.b + idx);
+            }
+            return packed_set_fault(var st, 4);
+        },
+        PrimeIndex => {
+            let idx = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            if nd.b >= 0 and idx >= 0 and idx < nd.c {
+                return st.post.get_or_panic(nd.b + idx);
+            }
+            return packed_set_fault(var st, 4);
+        },
+        Sum => {
+            if nd.b >= 0 {
+                var acc: i64 = 0;
+                var k: i64 = 0;
+                while k < nd.c {
+                    let v = if nd.val != 0 { st.post.get_or_panic(nd.b + k) } else { st.pre.get_or_panic(nd.b + k) };
+                    acc = packed_eval_int(var st, ast::ExprKind::Add, acc, v);
+                    if st.eval_err { return 0; }
+                    k = k + 1;
+                }
+                return acc;
+            }
+            return 0;
+        },
+        Call => {
+            if nd.c >= 0 {
+                let arg_base = st.call_args.len();
+                let elists = env.expr_lists.as_slice();
+                var k: i64 = 0;
+                while k < nd.b {
+                    let av = eval_expr_packed(var sr, env, var st, elists[nd.a + k], depth);
+                    if st.eval_err or st.packed_overflow {
+                        while st.call_args.len() > arg_base { let _ = st.call_args.pop(); }
+                        return 0;
+                    }
+                    st.call_args.push(var sr, av);
+                    k = k + 1;
+                }
+                let saved_len = st.locals_len;
+                let saved_base = st.locals_base;
+                let pids = env.def_param_ids.as_slice();
+                k = 0;
+                while k < nd.b {
+                    let av = st.call_args.get_or_panic(arg_base + k);
+                    packed_push_local(var sr, var st, pids[nd.aux + k], av);
+                    k = k + 1;
+                }
+                while st.call_args.len() > arg_base { let _ = st.call_args.pop(); }
+                st.locals_base = saved_len;
+                let res = eval_expr_packed(var sr, env, var st, nd.val, depth + 1);
+                st.locals_len = saved_len;
+                st.locals_base = saved_base;
+                return res;
+            }
+            return 0;
+        },
+        MapEmpty => {
+            let def_val = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            if nd.aux < 0 { st.packed_overflow = true; return 0; }
+            let schema = env.map_schemas.get_or_panic(nd.aux);
+            if schema.partial or def_val != schema.default_val {
+                st.packed_overflow = true;
+                return 0;
+            }
+            return cast<i64>(schema.empty_packed);
+        },
+        MapPartialEmpty => {
+            if nd.aux < 0 { st.packed_overflow = true; return 0; }
+            let schema = env.map_schemas.get_or_panic(nd.aux);
+            if !schema.partial {
+                st.packed_overflow = true;
+                return 0;
+            }
+            return 0;
+        },
+        MapOf => {
+            if nd.aux < 0 { st.packed_overflow = true; return 0; }
+            let schema = env.map_schemas.get_or_panic(nd.aux);
+            if !schema.partial {
+                st.packed_overflow = true;
+                return 0;
+            }
+            var mval: i64 = 0;
+            let elists = env.expr_lists.as_slice();
+            var k: i64 = 0;
+            while k < nd.b {
+                let kv = eval_expr_packed(var sr, env, var st, elists[nd.a + k * 2], depth);
+                let vv = eval_expr_packed(var sr, env, var st, elists[nd.a + k * 2 + 1], depth);
+                if st.eval_err or st.packed_overflow { return 0; }
+                mval = packed_map_set(schema, mval, kv, vv, var st.packed_overflow);
+                if st.packed_overflow { return 0; }
+                k = k + 1;
+            }
+            return mval;
+        },
+        MapGet => {
+            let mid = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let key = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            if nd.aux < 0 { st.packed_overflow = true; return 0; }
+            let schema = env.map_schemas.get_or_panic(nd.aux);
+            return packed_map_get(schema, mid, key);
+        },
+        MapSet => {
+            let mid = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let key = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            let val = eval_expr_packed(var sr, env, var st, nd.c, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            if nd.aux < 0 { st.packed_overflow = true; return 0; }
+            let schema = env.map_schemas.get_or_panic(nd.aux);
+            return packed_map_set(schema, mid, key, val, var st.packed_overflow);
+        },
+        MapHas => {
+            let mid = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let key = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            if nd.aux < 0 { st.packed_overflow = true; return 0; }
+            let schema = env.map_schemas.get_or_panic(nd.aux);
+            return packed_map_has(schema, mid, key);
+        },
+        MapKeys => {
+            let mid = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            if nd.aux < 0 { st.packed_overflow = true; return 0; }
+            let schema = env.map_schemas.get_or_panic(nd.aux);
+            return packed_map_keys(schema, env.set_base, mid, var st.packed_overflow);
+        },
+        SetEmpty => return 0,
+        SetOf => {
+            var s: i64 = 0;
+            let elists = env.expr_lists.as_slice();
+            var k: i64 = 0;
+            while k < nd.b {
+                let ev = eval_expr_packed(var sr, env, var st, elists[nd.a + k], depth);
+                if st.eval_err or st.packed_overflow { return 0; }
+                s = packed_set_add(env.set_base, s, ev, var st.packed_overflow);
+                if st.packed_overflow { return 0; }
+                k = k + 1;
+            }
+            return s;
+        },
+        SetRange => {
+            let lo = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let hi = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            if ast::range_too_wide(lo, hi, 4095) {
+                return packed_set_fault(var st, 7);
+            }
+            return packed_set_range(env.set_base, lo, hi, var st.packed_overflow);
+        },
+        SetHas => {
+            let sid = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let key = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            return packed_set_has(env.set_base, sid, key);
+        },
+        SetAdd => {
+            let sid = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let key = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            return packed_set_add(env.set_base, sid, key, var st.packed_overflow);
+        },
+        SetRemove => {
+            let sid = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let key = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            return packed_set_remove(env.set_base, sid, key);
+        },
+        SetSize => {
+            let sid = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            return packed_set_size(sid);
+        },
+        SetSubset => {
+            let sa = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let sb = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            return packed_set_subset(sa, sb);
+        },
+        SetUnion => {
+            let sa = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let sb = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            return packed_set_union(sa, sb);
+        },
+        SetDiff => {
+            let sa = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let sb = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            return packed_set_diff(sa, sb);
+        },
+        SetInter => {
+            let sa = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let sb = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            return packed_set_inter(sa, sb);
+        },
+        LetExpr => {
+            let val = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            let saved = st.locals_len;
+            packed_push_local(var sr, var st, nd.aux, val);
+            let res = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            st.locals_len = saved;
+            return res;
+        },
+        Not => {
+            let v = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            return if v == 0 { 1 } else { 0 };
+        },
+        Neg => {
+            let lhs = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            let lo_min: i64 = -9223372036854775807 - 1;
+            if lhs == lo_min { return packed_set_fault(var st, 1); }
+            return -lhs;
+        },
+        Add => {
+            let lhs = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let rhs = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            let hi: i64 = 9223372036854775807;
+            let lo = -hi - 1;
+            if (rhs > 0 and lhs > hi - rhs) or (rhs < 0 and lhs < lo - rhs) {
+                return packed_set_fault(var st, 1);
+            }
+            return lhs + rhs;
+        },
+        Sub => {
+            let lhs = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let rhs = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            let hi: i64 = 9223372036854775807;
+            let lo = -hi - 1;
+            if (rhs < 0 and lhs > hi + rhs) or (rhs > 0 and lhs < lo + rhs) {
+                return packed_set_fault(var st, 1);
+            }
+            return lhs - rhs;
+        },
+        Mul => {
+            let lhs = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let rhs = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            return packed_eval_int(var st, nd.kind, lhs, rhs);
+        },
+        Div => {
+            let lhs = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let rhs = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            return packed_eval_int(var st, nd.kind, lhs, rhs);
+        },
+        Mod => {
+            let lhs = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let rhs = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            if lhs >= 0 and rhs > 0 {
+                return lhs % rhs;
+            }
+            return packed_eval_int(var st, nd.kind, lhs, rhs);
+        },
+        Eq => {
+            let a = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let b = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            return if a == b { 1 } else { 0 };
+        },
+        Ne => {
+            let a = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let b = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            return if a != b { 1 } else { 0 };
+        },
+        Lt => {
+            let a = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let b = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            return if a < b { 1 } else { 0 };
+        },
+        Le => {
+            let a = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let b = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            return if a <= b { 1 } else { 0 };
+        },
+        Gt => {
+            let a = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let b = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            return if a > b { 1 } else { 0 };
+        },
+        Ge => {
+            let a = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            let b = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            return if a >= b { 1 } else { 0 };
+        },
+        And => {
+            if eval_expr_packed(var sr, env, var st, nd.a, depth) == 0 {
+                return 0;
+            }
+            if st.eval_err or st.packed_overflow { return 0; }
+            return if eval_expr_packed(var sr, env, var st, nd.b, depth) != 0 { 1 } else { 0 };
+        },
+        Or => {
+            if eval_expr_packed(var sr, env, var st, nd.a, depth) != 0 {
+                return 1;
+            }
+            if st.eval_err or st.packed_overflow { return 0; }
+            return if eval_expr_packed(var sr, env, var st, nd.b, depth) != 0 { 1 } else { 0 };
+        },
+        Implies => {
+            if eval_expr_packed(var sr, env, var st, nd.a, depth) == 0 {
+                return 1;
+            }
+            if st.eval_err or st.packed_overflow { return 0; }
+            return if eval_expr_packed(var sr, env, var st, nd.b, depth) != 0 { 1 } else { 0 };
+        },
+        Ite => {
+            let c = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            if c != 0 {
+                return eval_expr_packed(var sr, env, var st, nd.b, depth);
+            }
+            return eval_expr_packed(var sr, env, var st, nd.c, depth);
+        },
+        Forall => {
+            let lo = if nd.val != 0 {
+                eval_expr_packed(var sr, env, var st, nd.a, depth)
+            } else {
+                nd.a
+            };
+            let hi = if nd.val != 0 {
+                eval_expr_packed(var sr, env, var st, nd.b, depth)
+            } else {
+                nd.b
+            };
+            if st.eval_err or st.packed_overflow or lo > hi {
+                return 1;
+            }
+            let saved = st.locals_len;
+            packed_push_local(var sr, var st, nd.aux, lo);
+            var qv = lo;
+            while qv <= hi {
+                if ast::range_too_wide(lo, qv, 999999) {
+                    st.locals_len = saved;
+                    return packed_set_fault(var st, 6);
+                }
+                let _ = st.local_vals.replace(saved, qv);
+                if eval_expr_packed(var sr, env, var st, nd.c, depth) == 0 {
+                    st.locals_len = saved;
+                    return 0;
+                }
+                if qv == hi or st.eval_err or st.packed_overflow { break; }
+                qv = qv + 1;
+            }
+            st.locals_len = saved;
+            return 1;
+        },
+        Exists => {
+            let lo = if nd.val != 0 {
+                eval_expr_packed(var sr, env, var st, nd.a, depth)
+            } else {
+                nd.a
+            };
+            let hi = if nd.val != 0 {
+                eval_expr_packed(var sr, env, var st, nd.b, depth)
+            } else {
+                nd.b
+            };
+            if st.eval_err or st.packed_overflow or lo > hi {
+                return 0;
+            }
+            let saved = st.locals_len;
+            packed_push_local(var sr, var st, nd.aux, lo);
+            var qv = lo;
+            while qv <= hi {
+                if ast::range_too_wide(lo, qv, 999999) {
+                    st.locals_len = saved;
+                    return packed_set_fault(var st, 6);
+                }
+                let _ = st.local_vals.replace(saved, qv);
+                if eval_expr_packed(var sr, env, var st, nd.c, depth) != 0 {
+                    st.locals_len = saved;
+                    return 1;
+                }
+                if qv == hi or st.eval_err or st.packed_overflow { break; }
+                qv = qv + 1;
+            }
+            st.locals_len = saved;
+            return 0;
+        },
+        Count => {
+            let lo = if nd.val != 0 {
+                eval_expr_packed(var sr, env, var st, nd.a, depth)
+            } else {
+                nd.a
+            };
+            let hi = if nd.val != 0 {
+                eval_expr_packed(var sr, env, var st, nd.b, depth)
+            } else {
+                nd.b
+            };
+            if st.eval_err or st.packed_overflow or lo > hi {
+                return 0;
+            }
+            let saved = st.locals_len;
+            packed_push_local(var sr, var st, nd.aux, lo);
+            var cnt: i64 = 0;
+            var qv = lo;
+            while qv <= hi {
+                if ast::range_too_wide(lo, qv, 999999) {
+                    st.locals_len = saved;
+                    return packed_set_fault(var st, 6);
+                }
+                let _ = st.local_vals.replace(saved, qv);
+                if eval_expr_packed(var sr, env, var st, nd.c, depth) != 0 {
+                    cnt = cnt + 1;
+                }
+                if st.eval_err or st.packed_overflow {
+                    st.locals_len = saved;
+                    return 0;
+                }
+                if qv == hi { break; }
+                qv = qv + 1;
+            }
+            st.locals_len = saved;
+            return cnt;
+        },
+        ForallColl => {
+            let cid = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            if st.eval_err or st.packed_overflow { return 1; }
+            let saved = st.locals_len;
+            if nd.aux >= 0 {
+                packed_push_local(var sr, var st, nd.aux, 0);
+            }
+            var bits = cast<u64>(cid);
+            while bits != 0 {
+                let tz = cast<i64>(math::trailing_zeros<u64>(bits));
+                bits = bits & (bits - 1);
+                if nd.aux >= 0 { let _ = st.local_vals.replace(saved, env.set_base + tz); }
+                let holds = eval_expr_packed(var sr, env, var st, nd.c, depth);
+                if st.eval_err or st.packed_overflow or holds == 0 {
+                    st.locals_len = saved;
+                    return 0;
+                }
+            }
+            st.locals_len = saved;
+            return 1;
+        },
+        ExistsColl => {
+            let cid = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            let saved = st.locals_len;
+            if nd.aux >= 0 {
+                packed_push_local(var sr, var st, nd.aux, 0);
+            }
+            var bits = cast<u64>(cid);
+            while bits != 0 {
+                let tz = cast<i64>(math::trailing_zeros<u64>(bits));
+                bits = bits & (bits - 1);
+                if nd.aux >= 0 { let _ = st.local_vals.replace(saved, env.set_base + tz); }
+                let holds = eval_expr_packed(var sr, env, var st, nd.c, depth);
+                if st.eval_err or st.packed_overflow {
+                    st.locals_len = saved;
+                    return 0;
+                }
+                if holds != 0 {
+                    st.locals_len = saved;
+                    return 1;
+                }
+            }
+            st.locals_len = saved;
+            return 0;
+        },
+        CollFold => {
+            let cid = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            var acc = eval_expr_packed(var sr, env, var st, nd.b, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            let saved = st.locals_len;
+            var acc_slot: i64 = -1;
+            var el_slot: i64 = -1;
+            if nd.val >= 0 {
+                acc_slot = st.locals_len;
+                packed_push_local(var sr, var st, nd.val, acc);
+            }
+            if nd.aux >= 0 {
+                el_slot = st.locals_len;
+                packed_push_local(var sr, var st, nd.aux, 0);
+            }
+            var bits = cast<u64>(cid);
+            while bits != 0 {
+                let tz = cast<i64>(math::trailing_zeros<u64>(bits));
+                bits = bits & (bits - 1);
+                if acc_slot >= 0 { let _ = st.local_vals.replace(acc_slot, acc); }
+                if el_slot >= 0 { let _ = st.local_vals.replace(el_slot, env.set_base + tz); }
+                acc = eval_expr_packed(var sr, env, var st, nd.c, depth);
+                if st.eval_err or st.packed_overflow {
+                    st.locals_len = saved;
+                    return 0;
+                }
+            }
+            st.locals_len = saved;
+            return acc;
+        },
+        CollMap => {
+            let cid = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            let saved = st.locals_len;
+            if nd.aux >= 0 {
+                packed_push_local(var sr, var st, nd.aux, 0);
+            }
+            var out_s: i64 = 0;
+            var bits = cast<u64>(cid);
+            while bits != 0 {
+                let tz = cast<i64>(math::trailing_zeros<u64>(bits));
+                bits = bits & (bits - 1);
+                if nd.aux >= 0 { let _ = st.local_vals.replace(saved, env.set_base + tz); }
+                let mv = eval_expr_packed(var sr, env, var st, nd.c, depth);
+                if st.eval_err or st.packed_overflow {
+                    st.locals_len = saved;
+                    return 0;
+                }
+                out_s = packed_set_add(env.set_base, out_s, mv, var st.packed_overflow);
+                if st.packed_overflow {
+                    st.locals_len = saved;
+                    return 0;
+                }
+            }
+            st.locals_len = saved;
+            return out_s;
+        },
+        CollFilter => {
+            let cid = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            let saved = st.locals_len;
+            if nd.aux >= 0 {
+                packed_push_local(var sr, var st, nd.aux, 0);
+            }
+            var out_bits: u64 = 0;
+            var bits = cast<u64>(cid);
+            while bits != 0 {
+                let tz = cast<i64>(math::trailing_zeros<u64>(bits));
+                let bit = cast<u64>(1) << cast<u64>(tz);
+                bits = bits & (bits - 1);
+                if nd.aux >= 0 { let _ = st.local_vals.replace(saved, env.set_base + tz); }
+                let keep = eval_expr_packed(var sr, env, var st, nd.c, depth);
+                if st.eval_err or st.packed_overflow {
+                    st.locals_len = saved;
+                    return 0;
+                }
+                if keep != 0 {
+                    out_bits = out_bits | bit;
+                }
+            }
+            st.locals_len = saved;
+            return cast<i64>(out_bits);
+        },
+        Match => {
+            let sv = eval_expr_packed(var sr, env, var st, nd.a, depth);
+            if st.eval_err or st.packed_overflow { return 0; }
+            let arms = env.match_arms.as_slice();
+            var k: i64 = 0;
+            while k < nd.c {
+                let arm = arms[nd.b + k];
+                if arm.is_wildcard {
+                    return eval_expr_packed(var sr, env, var st, arm.body_expr, depth);
+                }
+                let pv = eval_expr_packed(var sr, env, var st, arm.pat_expr, depth);
+                if st.eval_err or st.packed_overflow { return 0; }
+                if sv == pv {
+                    return eval_expr_packed(var sr, env, var st, arm.body_expr, depth);
+                }
+                k = k + 1;
+            }
+            return 0;
+        },
+        _ => {
+            st.packed_overflow = true;
+            return 0;
+        },
+    }
+}
+
+fn exec_flat_stmts_packed(
+    var sr: mem::Region,
+    env: PackedEnv,
+    var st: PackedEvalState in sr,
+    start: i64,
+    len: i64,
+) -> bool {
+    let fslice = env.flat_action_stmts.as_slice();
+    var i: i64 = 0;
+    while i < len {
+        if !exec_stmt_packed(var sr, env, var st, fslice[start + i]) or st.eval_err or st.packed_overflow {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn exec_stmt_range_packed(
+    var sr: mem::Region,
+    env: PackedEnv,
+    var st: PackedEvalState in sr,
+    start: i64,
+    len: i64,
+) -> bool {
+    let slists = env.stmt_lists.as_slice();
+    var i: i64 = 0;
+    while i < len {
+        if !exec_stmt_packed(var sr, env, var st, slists[start + i]) or st.eval_err or st.packed_overflow {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn exec_stmt_packed(
+    var sr: mem::Region,
+    env: PackedEnv,
+    var st: PackedEvalState in sr,
+    sid: i64,
+) -> bool {
+    let stmt = env.stmts.get_or_panic(sid);
+    match stmt.kind {
+        Require => {
+            let v = eval_expr_packed(var sr, env, var st, stmt.expr_id, 0);
+            return !st.eval_err and !st.packed_overflow and v != 0;
+        },
+        LetBind => {
+            let val = eval_expr_packed(var sr, env, var st, stmt.expr_id, 0);
+            if st.eval_err or st.packed_overflow { return false; }
+            packed_push_local(var sr, var st, stmt.slot, val);
+            return true;
+        },
+        Assign => {
+            let val = eval_expr_packed(var sr, env, var st, stmt.expr_id, 0);
+            if st.eval_err or st.packed_overflow { return false; }
+            if stmt.slot >= 0 {
+                let _ = st.post.replace(stmt.slot, val);
+                st.post_dirty = true;
+            }
+            return true;
+        },
+        AssignIndex => {
+            let idx = eval_expr_packed(var sr, env, var st, stmt.index_expr, 0);
+            let val = eval_expr_packed(var sr, env, var st, stmt.expr_id, 0);
+            if st.eval_err or st.packed_overflow { return false; }
+            if stmt.slot >= 0 {
+                if idx < 0 or idx >= stmt.len {
+                    let _ = packed_set_fault(var st, 5);
+                    return false;
+                }
+                let _ = st.post.replace(stmt.slot + idx, val);
+                st.post_dirty = true;
+            }
+            return true;
+        },
+        IfBranch => {
+            let cond = eval_expr_packed(var sr, env, var st, stmt.expr_id, 0);
+            if st.eval_err or st.packed_overflow { return false; }
+            let saved = st.locals_len;
+            let ok = if cond != 0 {
+                exec_stmt_range_packed(var sr, env, var st, stmt.then_start, stmt.then_len)
+            } else {
+                exec_stmt_range_packed(var sr, env, var st, stmt.else_start, stmt.else_len)
+            };
+            st.locals_len = saved;
+            return ok;
+        },
+        Assert => {
+            let v = eval_expr_packed(var sr, env, var st, stmt.expr_id, 0);
+            return !st.eval_err and !st.packed_overflow and v != 0;
+        },
+        CallAction => {
+            let arg_base = st.call_args.len();
+            let elists = env.expr_lists.as_slice();
+            var k: i64 = 0;
+            while k < stmt.then_len {
+                let av = eval_expr_packed(var sr, env, var st, elists[stmt.then_start + k], 0);
+                if st.eval_err or st.packed_overflow {
+                    while st.call_args.len() > arg_base { let _ = st.call_args.pop(); }
+                    return false;
+                }
+                st.call_args.push(var sr, av);
+                k = k + 1;
+            }
+            if stmt.slot >= 0 {
+                let aidx = stmt.slot;
+                let saved = st.locals_len;
+                let pstart = env.action_param_start.get_or_panic(aidx);
+                let plen = env.action_param_len.get_or_panic(aidx);
+                let pids = env.action_param_ids.as_slice();
+                k = 0;
+                while k < plen {
+                    var av: i64 = 0;
+                    if k < stmt.then_len { av = st.call_args.get_or_panic(arg_base + k); }
+                    packed_push_local(var sr, var st, pids[pstart + k], av);
+                    k = k + 1;
+                }
+                while st.call_args.len() > arg_base { let _ = st.call_args.pop(); }
+                let sstart = env.action_stmt_start.get_or_panic(aidx);
+                let slen = env.action_stmt_len.get_or_panic(aidx);
+                let ok = exec_flat_stmts_packed(var sr, env, var st, sstart, slen);
+                st.locals_len = saved;
+                return ok;
+            }
+            while st.call_args.len() > arg_base { let _ = st.call_args.pop(); }
+            if stmt.len >= 0 {
+                let iidx = stmt.len;
+                let saved = st.locals_len;
+                let sstart = env.init_stmt_start.get_or_panic(iidx);
+                let slen = env.init_stmt_len.get_or_panic(iidx);
+                let ok = exec_flat_stmts_packed(var sr, env, var st, sstart, slen);
+                st.locals_len = saved;
+                return ok;
+            }
+            return false;
+        },
+        Nondet => return false,
+        AnyChoice => return false,
+    }
+}
+
+fn decode_combo_pvals(
+    var r: mem::Region,
+    apd: ActionParamDomains,
+    combo_in: i64,
+) -> array::Array<i64> {
+    let np = apd.doms.len();
+    var pvals = array::with_capacity<i64>(var r, np);
+    var i: i64 = 0;
+    while i < np {
+        pvals.push(var r, 0);
+        i = i + 1;
+    }
+    var rem = combo_in;
+    var p = np - 1;
+    while p >= 0 {
+        if apd.doms.at(p) |dom| {
+            let dlen = dom.len();
+            if dlen > 0 {
+                let idx = rem % dlen;
+                rem = rem / dlen;
+                if dom.get(idx) |v| {
+                    if pvals.at_mut(p) |var slot| { slot = v; }
+                }
+            }
+        }
+        p = p - 1;
+    }
+    return move pvals;
+}
+
+fn format_step_label_for_action(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    heap: ValHeap,
+    ai: i64,
+    pvals: array::Array<i64>,
+) -> string::String {
+    var ov_pos: i64 = -1;
+    if action_ov_idx.get(ai) |op| { ov_pos = op; }
+    if ov_pos >= 0 and mutant_idx >= 0 {
+        if spec.mutants.at(mutant_idx) |mut_decl| {
+            if mut_decl.override_actions.at(ov_pos) |oa| {
+                return format_action_label_with_heap(var out_r, spec, heap, oa, pvals);
+            }
+        }
+    }
+    if spec.actions.at(ai) |act| {
+        return format_action_label_with_heap(var out_r, spec, heap, act, pvals);
+    }
+    return string::new(var out_r);
+}
+
+fn format_step_label_from_code(
+    var out_r: mem::Region,
+    var sr: mem::Region,
+    spec: ast::Spec,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    heap: ValHeap,
+    code: u32,
+) -> string::String in out_r {
+    let ai = step_code_action(code);
+    let combo = step_code_combo(code);
+    if action_pdoms.at(ai) |apd| {
+        let pvals = decode_combo_pvals(var sr, apd, combo);
+        return format_step_label_for_action(var out_r, spec, mutant_idx, action_ov_idx, heap, ai, pvals);
+    }
+    return string::new(var out_r);
+}
+
+fn reexec_find_step_label_packed(
+    var out_r: mem::Region,
+    var sr: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    env: PackedEnv,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    heap: ValHeap,
+    parent_vals: []i64,
+    child_vals: []i64,
+) -> string::String in out_r {
+    let nslots = layout.total_slots;
+    var est = new_packed_eval_state(var sr, nslots);
+    {
+        let pm = est.pre.as_mut_slice();
+        var i: i64 = 0;
+        while i < nslots {
+            pm[i] = parent_vals[i];
+            i = i + 1;
+        }
+    }
+    var ai: i64 = 0;
+    while ai < spec.actions.len() {
+        if action_pdoms.at(ai) |apd| {
+            var total_combos: i64 = 1;
+            var pi: i64 = 0;
+            while apd.doms.at(pi) |dom| {
+                total_combos = total_combos * dom.len();
+                pi = pi + 1;
+            }
+            let pstart = env.action_param_start.get_or_panic(ai);
+            let pids = env.action_param_ids.as_slice();
+            let sstart = env.action_stmt_start.get_or_panic(ai);
+            let slen = env.action_stmt_len.get_or_panic(ai);
+            var combo: i64 = 0;
+            while combo < total_combos {
+                let pvals = decode_combo_pvals(var sr, apd, combo);
+                sync_post_from_pre(var est, nslots);
+                est.locals_base = 0;
+                est.locals_len = 0;
+                var pk: i64 = 0;
+                while pvals.get(pk) |pv| {
+                    packed_push_local(var sr, var est, pids[pstart + pk], pv);
+                    pk = pk + 1;
+                }
+                est.eval_err = false;
+                est.packed_overflow = false;
+                let enabled = exec_flat_stmts_packed(var sr, env, var est, sstart, slen);
+                if enabled and !est.eval_err and !est.packed_overflow {
+                    let post_s = est.post.as_slice();
+                    var same = true;
+                    var si: i64 = 0;
+                    while si < nslots {
+                        if post_s[si] != child_vals[si] {
+                            same = false;
+                            break;
+                        }
+                        si = si + 1;
+                    }
+                    if same {
+                        return format_step_label_for_action(var out_r, spec, mutant_idx, action_ov_idx, heap, ai, pvals);
+                    }
+                }
+                combo = combo + 1;
+            }
+        }
+        ai = ai + 1;
+    }
+    return string::new(var out_r);
+}
+
+fn unpack_from_tables(
+    layout: StateLayout,
+    tbl1: PackedStateTable1,
+    tblw: PackedStateTableW,
+    id: i64,
+    var out_vals: []i64,
+) -> void {
+    if layout.words == 1 {
+        unpack_state_u64(layout, tbl1.states.get_or_panic(id), var out_vals);
+    } else {
+        let pslice = tblw.pool.as_slice();
+        unpack_state_words(layout, pslice, id * layout.words, var out_vals);
+    }
+}
+
+fn get_parent_id_tables(layout: StateLayout, tbl1: PackedStateTable1, tblw: PackedStateTableW, id: i64) -> u32 {
+    if layout.words == 1 {
+        return tbl1.parent_id.get_or_panic(id);
+    }
+    return tblw.parent_id.get_or_panic(id);
+}
+
+fn get_parent_step_tables(layout: StateLayout, tbl1: PackedStateTable1, tblw: PackedStateTableW, id: i64) -> u32 {
+    if layout.words == 1 {
+        return tbl1.parent_step.get_or_panic(id);
+    }
+    return tblw.parent_step.get_or_panic(id);
+}
+
+fn build_packed_trace(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    env: PackedEnv,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    tbl1: PackedStateTable1,
+    tblw: PackedStateTableW,
+    var heap: ValHeap in out_r,
+    target_id: i64,
+) -> array::Array<TraceStep> in out_r {
+    var trace = array::new<TraceStep>(var out_r);
+    region tr_r(mem::page_backing()) {
+        var rev = array::new<i64>(var tr_r);
+        var cur = target_id;
+        while cur >= 0 {
+            rev.push(var tr_r, cur);
+            let pid = get_parent_id_tables(layout, tbl1, tblw, cur);
+            if pid == empty_u32 {
+                cur = -1;
+            } else {
+                cur = cast<i64>(pid);
+            }
+        }
+        let nslots = layout.total_slots;
+        var prev_buf = array::with_capacity<i64>(var tr_r, nslots);
+        var cur_buf = array::with_capacity<i64>(var tr_r, nslots);
+        var si: i64 = 0;
+        while si < nslots {
+            prev_buf.push(var tr_r, 0);
+            cur_buf.push(var tr_r, 0);
+            si = si + 1;
+        }
+        var idx = rev.len() - 1;
+        while idx >= 0 {
+            if rev.get(idx) |nid| {
+                let c_mut = cur_buf.as_mut_slice();
+                unpack_from_tables(layout, tbl1, tblw, nid, var c_mut);
+                let mat_vals = materialize_packed_state_to_heap(var out_r, var tr_r, layout, c_mut, var heap);
+                let pid = get_parent_id_tables(layout, tbl1, tblw, nid);
+                var lbl = string::new(var out_r);
+                if pid == empty_u32 {
+                    lbl.append_bytes(var out_r, "init");
+                } else {
+                    let code = get_parent_step_tables(layout, tbl1, tblw, nid);
+                    if code != step_reexec_u32 {
+                        lbl = format_step_label_from_code(var out_r, var tr_r, spec, mutant_idx, action_ov_idx, action_pdoms, heap, code);
+                    } else {
+                        let p_mut = prev_buf.as_mut_slice();
+                        unpack_from_tables(layout, tbl1, tblw, cast<i64>(pid), var p_mut);
+                        lbl = reexec_find_step_label_packed(var out_r, var tr_r, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms, heap, p_mut, c_mut);
+                    }
+                }
+                let ts = TraceStep { action_label: move lbl, vals: move mat_vals };
+                trace.push(var out_r, move ts);
+            }
+            idx = idx - 1;
+        }
+    }
+    return move trace;
+}
+
+struct PackedAdjGraph {
+    n: i64,
+    edge_head: array::Array<i64>,
+    edge_next: array::Array<i64>,
+    edge_to: array::Array<i64>,
+    edge_action: array::Array<i64>,
+    edge_step: array::Array<u32>,
+}
+
+fn build_packed_adj_graph(
+    var r: mem::Region,
+    n: i64,
+    all_from: array::Array<i64>,
+    all_to: array::Array<i64>,
+    all_act: array::Array<i64>,
+    all_step: array::Array<u32>,
+) -> PackedAdjGraph {
+    var head = array::with_capacity<i64>(var r, n);
+    var i: i64 = 0;
+    while i < n {
+        head.push(var r, -1);
+        i = i + 1;
+    }
+    let m = all_from.len();
+    var next = array::with_capacity<i64>(var r, m);
+    var edge_to = array::with_capacity<i64>(var r, m);
+    var edge_act = array::with_capacity<i64>(var r, m);
+    var edge_step = array::with_capacity<u32>(var r, m);
+    let f_s = all_from.as_slice();
+    let t_s = all_to.as_slice();
+    let a_s = all_act.as_slice();
+    let st_s = all_step.as_slice();
+    var ei: i64 = 0;
+    while ei < m {
+        let u = f_s[ei];
+        var prev_head: i64 = -1;
+        if head.get(u) |h| { prev_head = h; }
+        next.push(var r, prev_head);
+        if head.at_mut(u) |var slot| { slot = ei; }
+        edge_to.push(var r, t_s[ei]);
+        edge_act.push(var r, a_s[ei]);
+        edge_step.push(var r, st_s[ei]);
+        ei = ei + 1;
+    }
+    return PackedAdjGraph {
+        n: n,
+        edge_head: move head,
+        edge_next: move next,
+        edge_to: move edge_to,
+        edge_action: move edge_act,
+        edge_step: move edge_step,
+    };
+}
+
+fn append_packed_scc_shortest_path(
+    var out_r: mem::Region,
+    g: PackedAdjGraph,
+    scc_mark: array::Array<i64>,
+    scc_id: i64,
+    from_u: i64,
+    to_v: i64,
+    var walk_nodes: array::Array<i64>,
+    var walk_edges: array::Array<i64>,
+    var walk_actions: array::Array<i64>,
+) -> void {
+    if from_u == to_v {
+        return;
+    }
+    region sp_r(mem::page_backing()) {
+        var parent = array::with_capacity<i64>(var sp_r, g.n);
+        var pedge = array::with_capacity<i64>(var sp_r, g.n);
+        var vis = array::with_capacity<i64>(var sp_r, g.n);
+        var i: i64 = 0;
+        while i < g.n {
+            parent.push(var sp_r, -1);
+            pedge.push(var sp_r, -1);
+            vis.push(var sp_r, 0);
+            i = i + 1;
+        }
+        if vis.at_mut(from_u) |var slot| { slot = 1; }
+        var q = array::new<i64>(var sp_r);
+        q.push(var sp_r, from_u);
+        var qh: i64 = 0;
+        var found = false;
+        while qh < q.len() and !found {
+            var u: i64 = -1;
+            if q.get(qh) |uv| { u = uv; }
+            qh = qh + 1;
+            var e: i64 = -1;
+            if g.edge_head.get(u) |h| { e = h; }
+            while e >= 0 and !found {
+                var v: i64 = -1;
+                if g.edge_to.get(e) |tv| { v = tv; }
+                var vm: i64 = -1;
+                if scc_mark.get(v) |mv| { vm = mv; }
+                var sv: i64 = 0;
+                if vis.get(v) |vv| { sv = vv; }
+                if vm == scc_id and sv == 0 {
+                    if vis.at_mut(v) |var slot| { slot = 1; }
+                    if parent.at_mut(v) |var slot| { slot = u; }
+                    if pedge.at_mut(v) |var slot| { slot = e; }
+                    if v == to_v {
+                        found = true;
+                    } else {
+                        q.push(var sp_r, v);
+                    }
+                }
+                if g.edge_next.get(e) |nx| { e = nx; } else { e = -1; }
+            }
+        }
+        if found {
+            var rev_n = array::new<i64>(var sp_r);
+            var rev_e = array::new<i64>(var sp_r);
+            var cur = to_v;
+            while cur != from_u and cur >= 0 {
+                rev_n.push(var sp_r, cur);
+                var pe: i64 = -1;
+                if pedge.get(cur) |ev| { pe = ev; }
+                rev_e.push(var sp_r, pe);
+                if parent.get(cur) |pr| { cur = pr; } else { cur = -1; }
+            }
+            var k = rev_n.len() - 1;
+            while k >= 0 {
+                if rev_n.get(k) |nd| { walk_nodes.push(var out_r, nd); }
+                var pe: i64 = -1;
+                if rev_e.get(k) |ev| { pe = ev; }
+                var act_id: i64 = -1;
+                if g.edge_action.get(pe) |av| { act_id = av; }
+                walk_actions.push(var out_r, act_id);
+                walk_edges.push(var out_r, pe);
+                k = k - 1;
+            }
+        }
+    }
+}
+
+fn find_packed_fair_bad_lasso(
+    var r: mem::Region,
+    g: PackedAdjGraph,
+    node_depths: array::Array<u32>,
+    reachable: array::Array<i64>,
+    fair_actions: array::Array<i64>,
+    node_fair_en: array::Array<i64>,
+    var out_anchor: i64,
+    var out_cyc_nodes: array::Array<i64>,
+    var out_cyc_edges: array::Array<i64>,
+) -> bool {
+    let n = g.n;
+    let num_fair = fair_actions.len();
+    var dfn = array::with_capacity<i64>(var r, n);
+    var low = array::with_capacity<i64>(var r, n);
+    var on_stack = array::with_capacity<i64>(var r, n);
+    var scc_mark = array::with_capacity<i64>(var r, n);
+    var i: i64 = 0;
+    while i < n {
+        dfn.push(var r, -1);
+        low.push(var r, -1);
+        on_stack.push(var r, 0);
+        scc_mark.push(var r, -1);
+        i = i + 1;
+    }
+
+    var tarjan_stack = array::new<i64>(var r);
+    var dfs_u = array::new<i64>(var r);
+    var dfs_e = array::new<i64>(var r);
+    var dfs_child = array::new<i64>(var r);
+    var timer: i64 = 0;
+    var next_scc_id: i64 = 0;
+
+    var start: i64 = 0;
+    while start < n {
+        var r_start: i64 = 0;
+        if reachable.get(start) |rv| { r_start = rv; }
+        var d_start: i64 = -1;
+        if dfn.get(start) |dv| { d_start = dv; }
+        if r_start != 0 and d_start < 0 {
+            if dfn.at_mut(start) |var slot| { slot = timer; }
+            if low.at_mut(start) |var slot| { slot = timer; }
+            timer = timer + 1;
+            if on_stack.at_mut(start) |var slot| { slot = 1; }
+            tarjan_stack.push(var r, start);
+            var h0: i64 = -1;
+            if g.edge_head.get(start) |hv| { h0 = hv; }
+            dfs_u.push(var r, start);
+            dfs_e.push(var r, h0);
+            dfs_child.push(var r, -1);
+
+            while dfs_u.len() > 0 {
+                let top = dfs_u.len() - 1;
+                var u: i64 = -1;
+                var e: i64 = -1;
+                var child: i64 = -1;
+                if dfs_u.get(top) |uv| { u = uv; }
+                if dfs_e.get(top) |ev| { e = ev; }
+                if dfs_child.get(top) |cv| { child = cv; }
+
+                if child >= 0 {
+                    var l_child: i64 = 0;
+                    var l_u: i64 = 0;
+                    if low.get(child) |lv| { l_child = lv; }
+                    if low.get(u) |lv| { l_u = lv; }
+                    if l_child < l_u {
+                        if low.at_mut(u) |var slot| { slot = l_child; }
+                    }
+                    if dfs_child.at_mut(top) |var slot| { slot = -1; }
+                }
+
+                if e >= 0 {
+                    var nx_e: i64 = -1;
+                    if g.edge_next.get(e) |nx| { nx_e = nx; }
+                    if dfs_e.at_mut(top) |var slot| { slot = nx_e; }
+
+                    var v: i64 = -1;
+                    if g.edge_to.get(e) |tv| { v = tv; }
+                    var r_v: i64 = 0;
+                    if reachable.get(v) |rv| { r_v = rv; }
+                    if r_v != 0 {
+                        var d_v: i64 = -1;
+                        if dfn.get(v) |dv| { d_v = dv; }
+                        if d_v < 0 {
+                            if dfs_child.at_mut(top) |var slot| { slot = v; }
+                            if dfn.at_mut(v) |var slot| { slot = timer; }
+                            if low.at_mut(v) |var slot| { slot = timer; }
+                            timer = timer + 1;
+                            if on_stack.at_mut(v) |var slot| { slot = 1; }
+                            tarjan_stack.push(var r, v);
+                            var hv: i64 = -1;
+                            if g.edge_head.get(v) |h| { hv = h; }
+                            dfs_u.push(var r, v);
+                            dfs_e.push(var r, hv);
+                            dfs_child.push(var r, -1);
+                        } else {
+                            var os_v: i64 = 0;
+                            if on_stack.get(v) |ov| { os_v = ov; }
+                            if os_v != 0 {
+                                var l_u: i64 = 0;
+                                if low.get(u) |lv| { l_u = lv; }
+                                if d_v < l_u {
+                                    if low.at_mut(u) |var slot| { slot = d_v; }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let _ = dfs_u.pop();
+                    let _ = dfs_e.pop();
+                    let _ = dfs_child.pop();
+
+                    var d_u: i64 = -1;
+                    var l_u: i64 = -2;
+                    if dfn.get(u) |dv| { d_u = dv; }
+                    if low.get(u) |lv| { l_u = lv; }
+                    if d_u == l_u {
+                        let scc_id = next_scc_id;
+                        next_scc_id = next_scc_id + 1;
+                        var scc_nodes = array::new<i64>(var r);
+                        var popping = true;
+                        while popping and tarjan_stack.len() > 0 {
+                            var w: i64 = -1;
+                            if tarjan_stack.pop() |wv| { w = wv; }
+                            if on_stack.at_mut(w) |var slot| { slot = 0; }
+                            if scc_mark.at_mut(w) |var slot| { slot = scc_id; }
+                            scc_nodes.push(var r, w);
+                            if w == u { popping = false; }
+                        }
+
+                        var has_internal_edge = false;
+                        var anchor: i64 = -1;
+                        var best_depth: i64 = 1000000000000;
+                        var si: i64 = 0;
+                        while scc_nodes.get(si) |x| {
+                            var xdepth: i64 = 0;
+                            if node_depths.get(x) |xd| { xdepth = cast<i64>(xd); }
+                            if xdepth < best_depth or (xdepth == best_depth and (anchor < 0 or x < anchor)) {
+                                best_depth = xdepth;
+                                anchor = x;
+                            }
+                            var ex: i64 = -1;
+                            if g.edge_head.get(x) |h| { ex = h; }
+                            while ex >= 0 {
+                                var y: i64 = -1;
+                                if g.edge_to.get(ex) |tv| { y = tv; }
+                                var ym: i64 = -1;
+                                if scc_mark.get(y) |mv| { ym = mv; }
+                                if ym == scc_id {
+                                    has_internal_edge = true;
+                                }
+                                if g.edge_next.get(ex) |nx| { ex = nx; } else { ex = -1; }
+                            }
+                            si = si + 1;
+                        }
+
+                        if has_internal_edge and anchor >= 0 {
+                            var fair_ok = true;
+                            var fi: i64 = 0;
+                            while fi < num_fair and fair_ok {
+                                var fa: i64 = -1;
+                                if fair_actions.get(fi) |av| { fa = av; }
+                                var disabled_somewhere = false;
+                                var taken_inside = false;
+                                si = 0;
+                                while scc_nodes.get(si) |x| {
+                                    var en_v: i64 = 0;
+                                    if node_fair_en.get(x * num_fair + fi) |ev| { en_v = ev; }
+                                    if en_v == 0 {
+                                        disabled_somewhere = true;
+                                    }
+                                    if !disabled_somewhere and !taken_inside {
+                                        var ex: i64 = -1;
+                                        if g.edge_head.get(x) |h| { ex = h; }
+                                        while ex >= 0 {
+                                            var y: i64 = -1;
+                                            if g.edge_to.get(ex) |tv| { y = tv; }
+                                            var ym: i64 = -1;
+                                            if scc_mark.get(y) |mv| { ym = mv; }
+                                            var ea: i64 = -1;
+                                            if g.edge_action.get(ex) |av| { ea = av; }
+                                            if ym == scc_id and ea == fa {
+                                                taken_inside = true;
+                                            }
+                                            if g.edge_next.get(ex) |nx| { ex = nx; } else { ex = -1; }
+                                        }
+                                    }
+                                    si = si + 1;
+                                }
+                                if !disabled_somewhere and !taken_inside {
+                                    fair_ok = false;
+                                }
+                                fi = fi + 1;
+                            }
+
+                            if fair_ok {
+                                var walk_actions = array::new<i64>(var r);
+                                var cur = anchor;
+                                fi = 0;
+                                while fi < num_fair {
+                                    var fa: i64 = -1;
+                                    if fair_actions.get(fi) |av| { fa = av; }
+                                    var satisfied = false;
+                                    var anchor_en: i64 = 1;
+                                    if node_fair_en.get(anchor * num_fair + fi) |ev| { anchor_en = ev; }
+                                    if anchor_en == 0 { satisfied = true; }
+                                    var wi: i64 = 0;
+                                    while out_cyc_nodes.get(wi) |wn| {
+                                        if !satisfied {
+                                            var wn_en: i64 = 1;
+                                            if node_fair_en.get(wn * num_fair + fi) |ev| { wn_en = ev; }
+                                            if wn_en == 0 { satisfied = true; }
+                                        }
+                                        wi = wi + 1;
+                                    }
+                                    wi = 0;
+                                    while walk_actions.get(wi) |wa| {
+                                        if !satisfied and wa == fa { satisfied = true; }
+                                        wi = wi + 1;
+                                    }
+                                    if !satisfied {
+                                        var dis_node: i64 = -1;
+                                        si = 0;
+                                        while scc_nodes.get(si) |x| {
+                                            if dis_node < 0 {
+                                                var en_v: i64 = 1;
+                                                if node_fair_en.get(x * num_fair + fi) |ev| { en_v = ev; }
+                                                if en_v == 0 { dis_node = x; }
+                                            }
+                                            si = si + 1;
+                                        }
+                                        if dis_node >= 0 {
+                                            append_packed_scc_shortest_path(var r, g, scc_mark, scc_id, cur, dis_node, var out_cyc_nodes, var out_cyc_edges, var walk_actions);
+                                            cur = dis_node;
+                                        } else {
+                                            var src_x: i64 = -1;
+                                            var take_e: i64 = -1;
+                                            si = 0;
+                                            while scc_nodes.get(si) |x| {
+                                                if take_e < 0 {
+                                                    var ex: i64 = -1;
+                                                    if g.edge_head.get(x) |h| { ex = h; }
+                                                    while ex >= 0 and take_e < 0 {
+                                                        var y: i64 = -1;
+                                                        if g.edge_to.get(ex) |tv| { y = tv; }
+                                                        var ym: i64 = -1;
+                                                        if scc_mark.get(y) |mv| { ym = mv; }
+                                                        var ea: i64 = -1;
+                                                        if g.edge_action.get(ex) |av| { ea = av; }
+                                                        if ym == scc_id and ea == fa {
+                                                            src_x = x;
+                                                            take_e = ex;
+                                                        }
+                                                        if g.edge_next.get(ex) |nx| { ex = nx; } else { ex = -1; }
+                                                    }
+                                                }
+                                                si = si + 1;
+                                            }
+                                            if take_e >= 0 {
+                                                append_packed_scc_shortest_path(var r, g, scc_mark, scc_id, cur, src_x, var out_cyc_nodes, var out_cyc_edges, var walk_actions);
+                                                var dst_y = src_x;
+                                                if g.edge_to.get(take_e) |tv| { dst_y = tv; }
+                                                out_cyc_nodes.push(var r, dst_y);
+                                                walk_actions.push(var r, fa);
+                                                out_cyc_edges.push(var r, take_e);
+                                                cur = dst_y;
+                                            }
+                                        }
+                                    }
+                                    fi = fi + 1;
+                                }
+
+                                if out_cyc_nodes.len() == 0 {
+                                    var e_step: i64 = -1;
+                                    var ex: i64 = -1;
+                                    if g.edge_head.get(anchor) |h| { ex = h; }
+                                    while ex >= 0 and e_step < 0 {
+                                        var y: i64 = -1;
+                                        if g.edge_to.get(ex) |tv| { y = tv; }
+                                        var ym: i64 = -1;
+                                        if scc_mark.get(y) |mv| { ym = mv; }
+                                        if ym == scc_id { e_step = ex; }
+                                        if g.edge_next.get(ex) |nx| { ex = nx; } else { ex = -1; }
+                                    }
+                                    if e_step >= 0 {
+                                        var dst_y = anchor;
+                                        if g.edge_to.get(e_step) |tv| { dst_y = tv; }
+                                        var act_id: i64 = -1;
+                                        if g.edge_action.get(e_step) |av| { act_id = av; }
+                                        out_cyc_nodes.push(var r, dst_y);
+                                        walk_actions.push(var r, act_id);
+                                        out_cyc_edges.push(var r, e_step);
+                                        cur = dst_y;
+                                    }
+                                }
+
+                                if cur != anchor {
+                                    append_packed_scc_shortest_path(var r, g, scc_mark, scc_id, cur, anchor, var out_cyc_nodes, var out_cyc_edges, var walk_actions);
+                                }
+                                out_anchor = anchor;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        start = start + 1;
+    }
+    return false;
+}
+
+fn format_packed_graph_edge_label(
+    var out_r: mem::Region,
+    var sr: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    env: PackedEnv,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    tbl1: PackedStateTable1,
+    tblw: PackedStateTableW,
+    heap: ValHeap,
+    g: PackedAdjGraph,
+    from_id: i64,
+    to_id: i64,
+    eid: i64,
+) -> string::String in out_r {
+    var code = step_reexec_u32;
+    if g.edge_step.get(eid) |c| { code = c; }
+    if code != step_reexec_u32 {
+        return format_step_label_from_code(var out_r, var sr, spec, mutant_idx, action_ov_idx, action_pdoms, heap, code);
+    }
+    let nslots = layout.total_slots;
+    var pbuf = array::with_capacity<i64>(var sr, nslots);
+    var cbuf = array::with_capacity<i64>(var sr, nslots);
+    var i: i64 = 0;
+    while i < nslots {
+        pbuf.push(var sr, 0);
+        cbuf.push(var sr, 0);
+        i = i + 1;
+    }
+    let pm = pbuf.as_mut_slice();
+    let cm = cbuf.as_mut_slice();
+    unpack_from_tables(layout, tbl1, tblw, from_id, var pm);
+    unpack_from_tables(layout, tbl1, tblw, to_id, var cm);
+    return reexec_find_step_label_packed(var out_r, var sr, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms, heap, pm, cm);
+}
+
+fn build_packed_liveness_lasso_trace(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    env: PackedEnv,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    tbl1: PackedStateTable1,
+    tblw: PackedStateTableW,
+    var heap: ValHeap in out_r,
+    lv: ast::LivenessDecl,
+    g: PackedAdjGraph,
+    p_parent: array::Array<i64>,
+    p_edge: array::Array<i64>,
+    anchor_u: i64,
+    cyc_nodes: array::Array<i64>,
+    cyc_edges: array::Array<i64>,
+    var out_loop_start: i64,
+) -> array::Array<TraceStep> in out_r {
+    var tr = array::new<TraceStep>(var out_r);
+    region sr(mem::page_backing()) {
+        let nslots = layout.total_slots;
+        var tmp_buf = array::with_capacity<i64>(var sr, nslots);
+        var si: i64 = 0;
+        while si < nslots {
+            tmp_buf.push(var sr, 0);
+            si = si + 1;
+        }
+        if lv.kind == ast::LivenessKind::AlwaysEventually {
+            tr = build_packed_trace(var out_r, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms, tbl1, tblw, var heap, anchor_u);
+        } else {
+            var rev_seg_n = array::new<i64>(var sr);
+            var rev_seg_p = array::new<i64>(var sr);
+            var rev_seg_e = array::new<i64>(var sr);
+            var cur = anchor_u;
+            while cur >= 0 {
+                var pp: i64 = -1;
+                if p_parent.get(cur) |pv| { pp = pv; }
+                if pp < 0 {
+                    tr = build_packed_trace(var out_r, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms, tbl1, tblw, var heap, cur);
+                    cur = -1;
+                } else {
+                    rev_seg_n.push(var sr, cur);
+                    rev_seg_p.push(var sr, pp);
+                    var pe: i64 = -1;
+                    if p_edge.get(cur) |ev| { pe = ev; }
+                    rev_seg_e.push(var sr, pe);
+                    cur = pp;
+                }
+            }
+            var sk = rev_seg_n.len() - 1;
+            while sk >= 0 {
+                var sn: i64 = -1;
+                var sp: i64 = -1;
+                var se: i64 = -1;
+                if rev_seg_n.get(sk) |v| { sn = v; }
+                if rev_seg_p.get(sk) |v| { sp = v; }
+                if rev_seg_e.get(sk) |v| { se = v; }
+                let tm = tmp_buf.as_mut_slice();
+                unpack_from_tables(layout, tbl1, tblw, sn, var tm);
+                let mat = materialize_packed_state_to_heap(var out_r, var sr, layout, tm, var heap);
+                let lbl = format_packed_graph_edge_label(var out_r, var sr, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms, tbl1, tblw, heap, g, sp, sn, se);
+                let ts = TraceStep { action_label: move lbl, vals: move mat };
+                tr.push(var out_r, move ts);
+                sk = sk - 1;
+            }
+        }
+        out_loop_start = tr.len() - 1;
+        var prev_u = anchor_u;
+        var ci: i64 = 0;
+        while cyc_nodes.get(ci) |cn| {
+            var ce: i64 = -1;
+            if cyc_edges.get(ci) |ev| { ce = ev; }
+            let tm = tmp_buf.as_mut_slice();
+            unpack_from_tables(layout, tbl1, tblw, cn, var tm);
+            let mat = materialize_packed_state_to_heap(var out_r, var sr, layout, tm, var heap);
+            let lbl = format_packed_graph_edge_label(var out_r, var sr, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms, tbl1, tblw, heap, g, prev_u, cn, ce);
+            let ts = TraceStep { action_label: move lbl, vals: move mat };
+            tr.push(var out_r, move ts);
+            prev_u = cn;
+            ci = ci + 1;
+        }
+    }
+    return move tr;
+}
+
+fn check_single_liveness_packed(
+    var out_r: mem::Region,
+    var lv_r: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    env: PackedEnv,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    tbl1: PackedStateTable1,
+    tblw: PackedStateTableW,
+    node_depths: array::Array<u32>,
+    g: PackedAdjGraph,
+    enabled_bits: BitFlags,
+    fair_actions: array::Array<i64>,
+    node_fair_en: array::Array<i64>,
+    truncated: bool,
+    lv: ast::LivenessDecl,
+    var heap: ValHeap in out_r,
+    var est: PackedEvalState in lv_r,
+) -> LivenessResult in out_r {
+    let n = g.n;
+    if lv.kind == ast::LivenessKind::NoDeadlock {
+        var u: i64 = 0;
+        while u < n {
+            if !bitflags_get(enabled_bits, u) {
+                let tr = build_packed_trace(var out_r, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms, tbl1, tblw, var heap, u);
+                return LivenessResult {
+                    name: string::from_bytes(var out_r, lv.name.as_bytes()),
+                    passed: false,
+                    incomplete: false,
+                    is_deadlock: true,
+                    loop_start: -1,
+                    trace: move tr,
+                    reason: string::from_bytes(var out_r, "deadlock"),
+                };
+            }
+            u = u + 1;
+        }
+        if truncated {
+            return LivenessResult {
+                name: string::from_bytes(var out_r, lv.name.as_bytes()),
+                passed: false,
+                incomplete: true,
+                is_deadlock: false,
+                loop_start: -1,
+                trace: array::new<TraceStep>(var out_r),
+                reason: string::from_bytes(var out_r, "incomplete: state space truncated"),
+            };
+        }
+        return LivenessResult {
+            name: string::from_bytes(var out_r, lv.name.as_bytes()),
+            passed: true,
+            incomplete: false,
+            is_deadlock: false,
+            loop_start: -1,
+            trace: array::new<TraceStep>(var out_r),
+            reason: string::new(var out_r),
+        };
+    }
+
+    var allowed = array::with_capacity<i64>(var lv_r, n);
+    var p_nodes = array::new<i64>(var lv_r);
+    var u: i64 = 0;
+    while u < n and !est.eval_err and !est.packed_overflow {
+        {
+            let pm = est.pre.as_mut_slice();
+            unpack_from_tables(layout, tbl1, tblw, u, var pm);
+        }
+        est.locals_base = 0;
+        est.locals_len = 0;
+        if lv.kind == ast::LivenessKind::AlwaysEventually {
+            let holds_p = eval_expr_packed(var lv_r, env, var est, lv.cond_a, 0) != 0;
+            allowed.push(var lv_r, if holds_p { 0 } else { 1 });
+        } else {
+            let holds_q = eval_expr_packed(var lv_r, env, var est, lv.cond_b, 0) != 0;
+            allowed.push(var lv_r, if holds_q { 0 } else { 1 });
+            if !holds_q and !est.eval_err and !est.packed_overflow {
+                est.locals_base = 0;
+                est.locals_len = 0;
+                let holds_p = eval_expr_packed(var lv_r, env, var est, lv.cond_a, 0) != 0;
+                if holds_p {
+                    p_nodes.push(var lv_r, u);
+                }
+            }
+        }
+        u = u + 1;
+    }
+
+    if est.eval_err or est.packed_overflow {
+        return LivenessResult {
+            name: string::from_bytes(var out_r, lv.name.as_bytes()),
+            passed: false,
+            incomplete: true,
+            is_deadlock: false,
+            loop_start: -1,
+            trace: array::new<TraceStep>(var out_r),
+            reason: string::from_bytes(var out_r, "evaluation error"),
+        };
+    }
+
+    var reachable = array::with_capacity<i64>(var lv_r, n);
+    var p_parent = array::with_capacity<i64>(var lv_r, n);
+    var p_edge = array::with_capacity<i64>(var lv_r, n);
+    u = 0;
+    while u < n {
+        reachable.push(var lv_r, 0);
+        p_parent.push(var lv_r, -1);
+        p_edge.push(var lv_r, -1);
+        u = u + 1;
+    }
+
+    var rq = array::new<i64>(var lv_r);
+    if lv.kind == ast::LivenessKind::AlwaysEventually {
+        u = 0;
+        while u < n {
+            var ok_u: i64 = 0;
+            if allowed.get(u) |av| { ok_u = av; }
+            if ok_u != 0 {
+                if reachable.at_mut(u) |var slot| { slot = 1; }
+                rq.push(var lv_r, u);
+            }
+            u = u + 1;
+        }
+    } else {
+        var pi: i64 = 0;
+        while p_nodes.get(pi) |pu| {
+            if reachable.at_mut(pu) |var slot| { slot = 1; }
+            rq.push(var lv_r, pu);
+            pi = pi + 1;
+        }
+        var qh: i64 = 0;
+        while qh < rq.len() {
+            var cur: i64 = -1;
+            if rq.get(qh) |cv| { cur = cv; }
+            qh = qh + 1;
+            var e: i64 = -1;
+            if g.edge_head.get(cur) |hv| { e = hv; }
+            while e >= 0 {
+                var nxt: i64 = -1;
+                if g.edge_to.get(e) |tv| { nxt = tv; }
+                var ok_n: i64 = 0;
+                if allowed.get(nxt) |av| { ok_n = av; }
+                var r_n: i64 = 0;
+                if reachable.get(nxt) |rv| { r_n = rv; }
+                if ok_n != 0 and r_n == 0 {
+                    if reachable.at_mut(nxt) |var slot| { slot = 1; }
+                    if p_parent.at_mut(nxt) |var slot| { slot = cur; }
+                    if p_edge.at_mut(nxt) |var slot| { slot = e; }
+                    rq.push(var lv_r, nxt);
+                }
+                if g.edge_next.get(e) |nx| { e = nx; } else { e = -1; }
+            }
+        }
+    }
+
+    u = 0;
+    while u < n {
+        var r_u: i64 = 0;
+        if reachable.get(u) |rv| { r_u = rv; }
+        if r_u != 0 and !bitflags_get(enabled_bits, u) {
+            var dead_loop: i64 = -1;
+            let empty_cn = array::new<i64>(var lv_r);
+            let empty_ce = array::new<i64>(var lv_r);
+            let dead_tr = build_packed_liveness_lasso_trace(
+                var out_r, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms,
+                tbl1, tblw, var heap, lv, g, p_parent, p_edge, u, empty_cn, empty_ce, var dead_loop,
+            );
+            return LivenessResult {
+                name: string::from_bytes(var out_r, lv.name.as_bytes()),
+                passed: false,
+                incomplete: false,
+                is_deadlock: true,
+                loop_start: -1,
+                trace: move dead_tr,
+                reason: string::from_bytes(var out_r, "deadlock"),
+            };
+        }
+        u = u + 1;
+    }
+
+    var fair_anchor: i64 = -1;
+    var fair_cyc_nodes = array::new<i64>(var lv_r);
+    var fair_cyc_edges = array::new<i64>(var lv_r);
+    if find_packed_fair_bad_lasso(
+        var lv_r, g, node_depths, reachable, fair_actions, node_fair_en,
+        var fair_anchor, var fair_cyc_nodes, var fair_cyc_edges,
+    ) {
+        var loop_start: i64 = -1;
+        let tr = build_packed_liveness_lasso_trace(
+            var out_r, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms,
+            tbl1, tblw, var heap, lv, g, p_parent, p_edge, fair_anchor, fair_cyc_nodes, fair_cyc_edges, var loop_start,
+        );
+        return LivenessResult {
+            name: string::from_bytes(var out_r, lv.name.as_bytes()),
+            passed: false,
+            incomplete: false,
+            is_deadlock: false,
+            loop_start: loop_start,
+            trace: move tr,
+            reason: string::from_bytes(var out_r, "lasso counterexample"),
+        };
+    }
+
+    if truncated {
+        return LivenessResult {
+            name: string::from_bytes(var out_r, lv.name.as_bytes()),
+            passed: false,
+            incomplete: true,
+            is_deadlock: false,
+            loop_start: -1,
+            trace: array::new<TraceStep>(var out_r),
+            reason: string::from_bytes(var out_r, "incomplete: state space truncated"),
+        };
+    }
+
+    return LivenessResult {
+        name: string::from_bytes(var out_r, lv.name.as_bytes()),
+        passed: true,
+        incomplete: false,
+        is_deadlock: false,
+        loop_start: -1,
+        trace: array::new<TraceStep>(var out_r),
+        reason: string::new(var out_r),
+    };
+}
+
+struct PackedStepCtx {
+    cur_id: i64,
+    cur_depth: i64,
+    cur_packed1: u64,
+    ai: i64,
+    is_fair_act: bool,
+    combo: i64,
+    has_prime_invs: bool,
+    need_deadlock: bool,
+    need_liveness_graph: bool,
+    liveness_edge_cap: i64,
+    liveness_mem_cap: i64,
+    total_edges: i64,
+    truncated: bool,
+    stop_now: bool,
+    num_fair_inst: i64,
+}
+
+fn fair_inst_key_n(var r: mem::Region, action_idx: i64, param_vals: array::Array<i64>, np: i64) -> string::String {
+    var out = string::new(var r);
+    fmt::append_i64(var r, var out, action_idx);
+    out.append_byte(var r, 58);
+    var i: i64 = 0;
+    while i < np {
+        if i > 0 {
+            out.append_byte(var r, 44);
+        }
+        if param_vals.get(i) |pv| {
+            fmt::append_i64(var r, var out, pv);
+        }
+        i = i + 1;
+    }
+    return move out;
+}
+
+struct PackedTables {
+    tbl1: PackedStateTable1,
+    tblw: PackedStateTableW,
+    enabled_bits: BitFlags,
+}
+
+fn packed_tables_deinit(move t: PackedTables) -> void {
+    table1_deinit(move t.tbl1);
+    tablew_deinit(move t.tblw);
+    bitflags_deinit(move t.enabled_bits);
+}
+
+struct PackedBfsState {
+    tmp_words: array::Array<u64>,
+    pvals: array::Array<i64>,
+    node_depths: array::Array<u32>,
+    node_en_lists: array::Array<array::Array<i64>>,
+    fair_inst_map: map::Map<[]u8, i64>,
+    all_from: array::Array<i64>,
+    all_to: array::Array<i64>,
+    all_act: array::Array<i64>,
+    all_step: array::Array<u32>,
+    ctx: PackedStepCtx,
+}
+
+fn handle_packed_transition(
+    var out_r: mem::Region,
+    var bfs_r: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    env: PackedEnv,
+    mutant_idx: i64,
+    opts: ExploreOptions,
+    stop_on_fail_invs: array::Array<string::String>,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    var tables: PackedTables,
+    var est: PackedEvalState in bfs_r,
+    var bfs: PackedBfsState in bfs_r,
+    var heap: ValHeap in out_r,
+    var nodes: array::Array<StateNode> in out_r,
+    var edges: array::Array<StateEdge> in out_r,
+    var inv_results: array::Array<InvExploreResult> in out_r,
+) -> void {
+    if bfs.ctx.stop_now or est.eval_err or est.packed_overflow {
+        return;
+    }
+
+    if bfs.ctx.need_deadlock {
+        bitflags_set(var tables.enabled_bits, bfs.ctx.cur_id);
+    }
+
+    if bfs.ctx.has_prime_invs {
+        var ii: i64 = 0;
+        while spec.invariants.at(ii) |inv| {
+            if inv.has_prime and !bfs.ctx.stop_now {
+                var already_failed = false;
+                if inv_results.at(ii) |ir| { already_failed = !ir.passed; }
+                if !already_failed {
+                    est.locals_base = 0;
+                    est.locals_len = 0;
+                    let holds = eval_expr_packed(var bfs_r, env, var est, inv.expr_id, 0) != 0;
+                    if est.eval_err or est.packed_overflow {
+                        bfs.ctx.stop_now = true;
+                        return;
+                    }
+                    if !holds {
+                        let lbl = format_step_label_for_action(var out_r, spec, mutant_idx, action_ov_idx, heap, bfs.ctx.ai, bfs.pvals);
+                        var tr = build_packed_trace(var out_r, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms, tables.tbl1, tables.tblw, var heap, bfs.ctx.cur_id);
+                        let post_s = est.post.as_slice();
+                        let mat_post = materialize_packed_state_to_heap(var out_r, var bfs_r, layout, post_s, var heap);
+                        let mat_post2 = copy_vals(var out_r, mat_post);
+                        let step_last = TraceStep {
+                            action_label: string::from_bytes(var out_r, lbl.as_bytes()),
+                            vals: move mat_post,
+                        };
+                        tr.push(var out_r, move step_last);
+                        if inv_results.at_mut(ii) |var ir| {
+                            ir.passed = false;
+                            ir.trace = move tr;
+                            ir.violated_action = move lbl;
+                            ir.violated_post = move mat_post2;
+                        }
+                        if all_stop_invs_failed(inv_results, stop_on_fail_invs) {
+                            bfs.ctx.stop_now = true;
+                        }
+                    }
+                }
+            }
+            ii = ii + 1;
+        }
+    }
+
+    var pack_ok = true;
+    var post_packed1: u64 = 0;
+    {
+        let post_s = est.post.as_slice();
+        if layout.words == 1 {
+            post_packed1 = pack_state_u64(layout, post_s, var pack_ok);
+        } else {
+            let tw_mut = bfs.tmp_words.as_mut_slice();
+            pack_state_words(layout, post_s, var tw_mut, var pack_ok);
+        }
+    }
+    if !pack_ok {
+        est.packed_overflow = true;
+        return;
+    }
+
+    let step_code = encode_step_code(bfs.ctx.ai, bfs.ctx.combo);
+    var edge_fair_id: i64 = -1;
+    if bfs.ctx.need_liveness_graph and bfs.ctx.is_fair_act {
+        var changed = false;
+        if layout.words == 1 {
+            changed = post_packed1 != bfs.ctx.cur_packed1;
+        } else {
+            let pslice = tables.tblw.pool.as_slice();
+            let tw_s = bfs.tmp_words.as_slice();
+            let base = bfs.ctx.cur_id * layout.words;
+            var wi: i64 = 0;
+            while wi < layout.words {
+                if pslice[base + wi] != tw_s[wi] {
+                    changed = true;
+                    break;
+                }
+                wi = wi + 1;
+            }
+        }
+        if changed {
+            var np_fair: i64 = 0;
+            if action_pdoms.at(bfs.ctx.ai) |apd| { np_fair = apd.doms.len(); }
+            let fkey = fair_inst_key_n(var bfs_r, bfs.ctx.ai, bfs.pvals, np_fair);
+            if bfs.fair_inst_map.get(fkey.as_bytes()) |existing_fid| {
+                edge_fair_id = existing_fid;
+            } else {
+                edge_fair_id = bfs.ctx.num_fair_inst;
+                bfs.ctx.num_fair_inst = bfs.ctx.num_fair_inst + 1;
+                let _ = bfs.fair_inst_map.put(var bfs_r, fkey.as_bytes(), edge_fair_id);
+            }
+            if bfs.node_en_lists.at_mut(bfs.ctx.cur_id) |var elist| {
+                if !array_contains_i64(elist, edge_fair_id) {
+                    elist.push(var bfs_r, edge_fair_id);
+                }
+            }
+        }
+    }
+
+    var is_new = false;
+    var to_id: i64 = -1;
+    if layout.words == 1 {
+        to_id = table1_find_or_insert(var tables.tbl1, post_packed1, cast<u32>(bfs.ctx.cur_id), step_code, spec.explore_max_states, var is_new, var bfs.ctx.truncated);
+    } else {
+        let tw_s = bfs.tmp_words.as_slice();
+        to_id = tablew_find_or_insert(var tables.tblw, tw_s, cast<u32>(bfs.ctx.cur_id), step_code, spec.explore_max_states, var is_new, var bfs.ctx.truncated);
+    }
+
+    if is_new and to_id >= 0 {
+        if bfs.ctx.need_liveness_graph or opts.record_graph {
+            bfs.node_depths.push(var bfs_r, cast<u32>(bfs.ctx.cur_depth + 1));
+        }
+        if bfs.ctx.need_liveness_graph {
+            let empty_en = array::new<i64>(var bfs_r);
+            bfs.node_en_lists.push(var bfs_r, move empty_en);
+        }
+        if opts.record_graph and to_id < opts.max_graph_nodes {
+            let lbl = format_step_label_for_action(var out_r, spec, mutant_idx, action_ov_idx, heap, bfs.ctx.ai, bfs.pvals);
+            let post_s = est.post.as_slice();
+            let mat = materialize_packed_state_to_heap(var out_r, var bfs_r, layout, post_s, var heap);
+            let sn = StateNode {
+                id: to_id,
+                vals: move mat,
+                parent_id: bfs.ctx.cur_id,
+                action_label: move lbl,
+                depth: bfs.ctx.cur_depth + 1,
+                is_init: false,
+            };
+            nodes.push(var out_r, move sn);
+        }
+    }
+
+    if to_id >= 0 {
+        bfs.ctx.total_edges = bfs.ctx.total_edges + 1;
+        if opts.record_graph and bfs.ctx.cur_id < opts.max_graph_nodes and to_id < opts.max_graph_nodes and edges.len() < opts.max_graph_edges {
+            let lbl = format_step_label_for_action(var out_r, spec, mutant_idx, action_ov_idx, heap, bfs.ctx.ai, bfs.pvals);
+            let ed = StateEdge {
+                from_id: bfs.ctx.cur_id,
+                to_id: to_id,
+                label: move lbl,
+            };
+            edges.push(var out_r, move ed);
+        }
+        if bfs.ctx.need_liveness_graph {
+            let can_add = bfs.all_from.len() < bfs.ctx.liveness_edge_cap
+                and (spec.explore_max_liveness_edges > 0 or bfs_r.bytes_reserved() < bfs.ctx.liveness_mem_cap);
+            if can_add {
+                bfs.all_from.push(var bfs_r, bfs.ctx.cur_id);
+                bfs.all_to.push(var bfs_r, to_id);
+                bfs.all_act.push(var bfs_r, edge_fair_id);
+                bfs.all_step.push(var bfs_r, step_code);
+            } else {
+                bfs.ctx.truncated = true;
+            }
+        }
+    }
+}
+
+fn exec_action_params_packed_rec(
+    var out_r: mem::Region,
+    var bfs_r: mem::Region,
+    spec: ast::Spec,
+    layout: StateLayout,
+    env: PackedEnv,
+    mutant_idx: i64,
+    opts: ExploreOptions,
+    stop_on_fail_invs: array::Array<string::String>,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    param_domains: array::Array<array::Array<i64>>,
+    pidx: i64,
+    np: i64,
+    sstart: i64,
+    slen: i64,
+    var tables: PackedTables,
+    var est: PackedEvalState in bfs_r,
+    var bfs: PackedBfsState in bfs_r,
+    var heap: ValHeap in out_r,
+    var nodes: array::Array<StateNode> in out_r,
+    var edges: array::Array<StateEdge> in out_r,
+    var inv_results: array::Array<InvExploreResult> in out_r,
+) -> void {
+    if bfs.ctx.stop_now or est.eval_err or est.packed_overflow {
+        return;
+    }
+    if pidx >= np {
+        let cur_combo = bfs.ctx.combo;
+        bfs.ctx.combo = cur_combo + 1;
+        if est.post_dirty {
+            sync_post_from_pre(var est, env.total_slots);
+        }
+        est.locals_base = 0;
+        est.locals_len = 0;
+        let pstart = env.action_param_start.get_or_panic(bfs.ctx.ai);
+        let pids = env.action_param_ids.as_slice();
+        var k: i64 = 0;
+        while k < np {
+            let pv = bfs.pvals.get_or_panic(k);
+            packed_push_local(var bfs_r, var est, pids[pstart + k], pv);
+            k = k + 1;
+        }
+        let enabled = exec_flat_stmts_packed(var bfs_r, env, var est, sstart, slen);
+        if est.eval_err {
+            bfs.ctx.stop_now = true;
+            return;
+        }
+        if est.packed_overflow {
+            return;
+        }
+        if enabled {
+            let saved_combo = bfs.ctx.combo;
+            bfs.ctx.combo = cur_combo;
+            handle_packed_transition(
+                var out_r, var bfs_r, spec, layout, env, mutant_idx, opts, stop_on_fail_invs,
+                action_ov_idx, action_pdoms, var tables, var est, var bfs, var heap, var nodes, var edges, var inv_results,
+            );
+            bfs.ctx.combo = saved_combo;
+        }
+        return;
+    }
+    if param_domains.at(pidx) |dom| {
+        let dslice = dom.as_slice();
+        let dlen = dom.len();
+        var i: i64 = 0;
+        while i < dlen {
+            if bfs.ctx.stop_now or est.eval_err or est.packed_overflow {
+                return;
+            }
+            let _ = bfs.pvals.replace(pidx, dslice[i]);
+            exec_action_params_packed_rec(
+                var out_r, var bfs_r, spec, layout, env, mutant_idx, opts, stop_on_fail_invs,
+                action_ov_idx, action_pdoms, param_domains, pidx + 1, np, sstart, slen,
+                var tables, var est, var bfs, var heap, var nodes, var edges, var inv_results,
+            );
+            i = i + 1;
+        }
+    }
+}
+
+struct PackedBfsOutcome {
+    layout_supported: bool,
+    fell_back: bool,
+    layout_words: i64,
+    report: ExploreReport,
+}
+
+fn empty_packed_outcome(var r: mem::Region, layout_supported: bool, fell_back: bool) -> PackedBfsOutcome {
+    return PackedBfsOutcome {
+        layout_supported: layout_supported,
+        fell_back: fell_back,
+        layout_words: 0,
+        report: ExploreReport {
+            heap: new_val_heap(var r),
+            const_vals: array::new<i64>(var r),
+            distinct_states: 0,
+            nodes: array::new<StateNode>(var r),
+            edges: array::new<StateEdge>(var r),
+            total_edges: 0,
+            truncated: false,
+            eval_error: false,
+            eval_error_msg: string::new(var r),
+            inv_results: array::new<InvExploreResult>(var r),
+            reach_results: array::new<ReachResult>(var r),
+            liveness_results: array::new<LivenessResult>(var r),
+            mutant_results: array::new<MutantResult>(var r),
+        },
+    };
+}
+
+fn run_bfs_packed(
+    var r: mem::Region,
+    spec: ast::Spec,
+    mutant_idx: i64,
+    opts: ExploreOptions,
+    stop_on_fail_invs: array::Array<string::String>,
+) -> PackedBfsOutcome {
+    var fell_back = false;
+    var layout_supported = false;
+    var heap = new_val_heap(var r);
+    var const_vals = array::new<i64>(var r);
+    var nodes = array::new<StateNode>(var r);
+    var edges = array::new<StateEdge>(var r);
+    var total_edges: i64 = 0;
+    var distinct_states: i64 = 0;
+    var truncated = false;
+    var eval_err = false;
+    var err_msg = string::new(var r);
+    var out_layout_words: i64 = 0;
+
+    var inv_results = array::with_capacity<InvExploreResult>(var r, spec.invariants.len());
+    var reach_results = array::with_capacity<ReachResult>(var r, spec.reaches.len());
+    var liveness_results = array::new<LivenessResult>(var r);
+
+    region init_r(mem::page_backing()) {
+        var init_heap = new_val_heap(var init_r);
+        let init_consts = resolve_consts_for_mutant_in_heap(var init_r, spec, mutant_idx, var init_heap);
+        var init_truncated = false;
+        var init_eval_err = init_heap.fault.len() > 0;
+        region bfs_r(mem::page_backing()) {
+            let init_cache = build_eval_cache(var bfs_r, spec);
+            let init_states = enumerate_init_states_core(var bfs_r, var init_r, spec, init_cache, init_consts, var init_heap, var init_truncated, var init_eval_err);
+            init_eval_err = init_eval_err or init_heap.fault.len() > 0;
+
+            if init_eval_err or init_states.len() == 0 {
+                fell_back = true;
+            }
+
+            var layout = unsupported_layout(var bfs_r);
+            if !fell_back {
+                layout = analyze_state_layout(var bfs_r, spec, mutant_idx, init_consts, init_states, init_heap);
+                if !layout.supported {
+                    fell_back = true;
+                } else {
+                    layout_supported = true;
+                    out_layout_words = layout.words;
+                }
+            }
+
+            if !fell_back {
+                var ci: i64 = 0;
+                while init_consts.get(ci) |cv| {
+                    const_vals.push(var r, cv);
+                    ci = ci + 1;
+                }
+
+                var ii: i64 = 0;
+                var has_prime_invs = false;
+                while spec.invariants.at(ii) |inv| {
+                    if inv.has_prime { has_prime_invs = true; }
+                    let ir = InvExploreResult {
+                        name: string::from_bytes(var r, inv.name.as_bytes()),
+                        passed: true,
+                        trace: array::new<TraceStep>(var r),
+                        violated_action: string::new(var r),
+                        violated_post: array::new<i64>(var r),
+                    };
+                    inv_results.push(var r, move ir);
+                    ii = ii + 1;
+                }
+                var ri: i64 = 0;
+                while spec.reaches.at(ri) |rc| {
+                    let rr = ReachResult {
+                        name: string::from_bytes(var r, rc.name.as_bytes()),
+                        reached: false,
+                        depth: -1,
+                        trace: array::new<TraceStep>(var r),
+                    };
+                    reach_results.push(var r, move rr);
+                    ri = ri + 1;
+                }
+
+                let env = build_packed_env(var bfs_r, spec, layout, const_vals, mutant_idx);
+                var need_deadlock = false;
+                var need_liveness_graph = false;
+                var lvi: i64 = 0;
+                while spec.liveness.at(lvi) |lv| {
+                    need_deadlock = true;
+                    if lv.kind != ast::LivenessKind::NoDeadlock {
+                        need_liveness_graph = true;
+                    }
+                    lvi = lvi + 1;
+                }
+
+                var action_ov_idx = array::with_capacity<i64>(var bfs_r, spec.actions.len());
+                var action_is_fair = array::with_capacity<bool>(var bfs_r, spec.actions.len());
+                var action_pdoms = array::with_capacity<ActionParamDomains>(var bfs_r, spec.actions.len());
+                var max_params: i64 = 0;
+                var fai: i64 = 0;
+                while spec.actions.at(fai) |act| {
+                    let ov_pos = find_mutant_action_override(spec, mutant_idx, act.name.as_bytes());
+                    var is_fair = act.is_fair;
+                    if ov_pos >= 0 and mutant_idx >= 0 {
+                        if spec.mutants.at(mutant_idx) |mut_decl| {
+                            if mut_decl.override_actions.at(ov_pos) |oa| {
+                                is_fair = oa.is_fair;
+                                if oa.params.len() > max_params { max_params = oa.params.len(); }
+                                let pd = build_action_param_domains(var init_r, var bfs_r, spec, oa, const_vals, var init_heap);
+                                action_pdoms.push(var bfs_r, move pd);
+                            }
+                        }
+                    } else {
+                        if act.params.len() > max_params { max_params = act.params.len(); }
+                        let pd = build_action_param_domains(var init_r, var bfs_r, spec, act, const_vals, var init_heap);
+                        action_pdoms.push(var bfs_r, move pd);
+                    }
+                    action_ov_idx.push(var bfs_r, ov_pos);
+                    action_is_fair.push(var bfs_r, is_fair);
+                    fai = fai + 1;
+                }
+
+                if init_heap.fault.len() > 0 {
+                    fell_back = true;
+                }
+
+                if !fell_back {
+                    var tmp_words_arr = array::with_capacity<u64>(var bfs_r, layout.words);
+                    var wi: i64 = 0;
+                    while wi < layout.words {
+                        tmp_words_arr.push(var bfs_r, 0);
+                        wi = wi + 1;
+                    }
+                    var pvals_arr = array::with_capacity<i64>(var bfs_r, max_params);
+                    var pki: i64 = 0;
+                    while pki < max_params {
+                        pvals_arr.push(var bfs_r, 0);
+                        pki = pki + 1;
+                    }
+
+                    var tables = PackedTables {
+                        tbl1: table1_new(if layout.words == 1 { spec.explore_max_states } else { 16 }),
+                        tblw: tablew_new(if layout.words > 1 { layout.words } else { 2 }, if layout.words > 1 { spec.explore_max_states } else { 16 }),
+                        enabled_bits: bitflags_new(),
+                    };
+                    defer packed_tables_deinit(move tables);
+
+                    var bfs = PackedBfsState {
+                        tmp_words: move tmp_words_arr,
+                        pvals: move pvals_arr,
+                        node_depths: array::new<u32>(var bfs_r),
+                        node_en_lists: array::new<array::Array<i64>>(var bfs_r),
+                        fair_inst_map: map::new<[]u8, i64>(var bfs_r),
+                        all_from: array::new<i64>(var bfs_r),
+                        all_to: array::new<i64>(var bfs_r),
+                        all_act: array::new<i64>(var bfs_r),
+                        all_step: array::new<u32>(var bfs_r),
+                        ctx: PackedStepCtx {
+                            cur_id: 0,
+                            cur_depth: 0,
+                            cur_packed1: 0,
+                            ai: 0,
+                            is_fair_act: false,
+                            combo: 0,
+                            has_prime_invs: has_prime_invs,
+                            need_deadlock: need_deadlock,
+                            need_liveness_graph: need_liveness_graph,
+                            liveness_edge_cap: if spec.explore_max_liveness_edges > 0 { spec.explore_max_liveness_edges } else { 10000000 },
+                            liveness_mem_cap: 1073741824,
+                            total_edges: 0,
+                            truncated: init_truncated,
+                            stop_now: false,
+                            num_fair_inst: 0,
+                        },
+                    };
+
+                    var est = new_packed_eval_state(var bfs_r, layout.total_slots);
+
+                    var isi: i64 = 0;
+                    while init_states.at(isi) |st_raw| {
+                        var conv_ok = true;
+                        {
+                            let pre_mut = est.pre.as_mut_slice();
+                            convert_heap_state_to_packed(layout, init_heap, st_raw, var pre_mut, var conv_ok);
+                        }
+                        if !conv_ok {
+                            est.packed_overflow = true;
+                            break;
+                        }
+                        var pack_ok = true;
+                        var is_new = false;
+                        var nid: i64 = -1;
+                        if layout.words == 1 {
+                            let p1 = pack_state_u64(layout, est.pre.as_slice(), var pack_ok);
+                            if !pack_ok {
+                                est.packed_overflow = true;
+                                break;
+                            }
+                            nid = table1_find_or_insert(var tables.tbl1, p1, empty_u32, empty_u32, spec.explore_max_states, var is_new, var bfs.ctx.truncated);
+                        } else {
+                            {
+                                let tw_mut = bfs.tmp_words.as_mut_slice();
+                                pack_state_words(layout, est.pre.as_slice(), var tw_mut, var pack_ok);
+                            }
+                            if !pack_ok {
+                                est.packed_overflow = true;
+                                break;
+                            }
+                            nid = tablew_find_or_insert(var tables.tblw, bfs.tmp_words.as_slice(), empty_u32, empty_u32, spec.explore_max_states, var is_new, var bfs.ctx.truncated);
+                        }
+                        if is_new and nid >= 0 {
+                            if need_liveness_graph or opts.record_graph {
+                                bfs.node_depths.push(var bfs_r, 0);
+                            }
+                            if need_liveness_graph {
+                                let empty_en = array::new<i64>(var bfs_r);
+                                bfs.node_en_lists.push(var bfs_r, move empty_en);
+                            }
+                            if opts.record_graph and nid < opts.max_graph_nodes {
+                                let mat = materialize_packed_state_to_heap(var r, var bfs_r, layout, est.pre.as_slice(), var heap);
+                                let sn = StateNode {
+                                    id: nid,
+                                    vals: move mat,
+                                    parent_id: -1,
+                                    action_label: string::from_bytes(var r, "init"),
+                                    depth: 0,
+                                    is_init: true,
+                                };
+                                nodes.push(var r, move sn);
+                            }
+                        }
+                        isi = isi + 1;
+                    }
+
+                    let num_acts = spec.actions.len();
+                    let num_invs = spec.invariants.len();
+                    let num_reaches = spec.reaches.len();
+                    var qhead: i64 = 0;
+                    while !bfs.ctx.stop_now and !est.eval_err and !est.packed_overflow {
+                        let total_now = if layout.words == 1 { tables.tbl1.states.len() } else { tables.tblw.count };
+                        if qhead >= total_now {
+                            break;
+                        }
+                        let cur_id = qhead;
+                        qhead = qhead + 1;
+                        bfs.ctx.cur_id = cur_id;
+                        if need_liveness_graph or opts.record_graph {
+                            bfs.ctx.cur_depth = cast<i64>(bfs.node_depths.get_or_panic(cur_id));
+                        } else {
+                            bfs.ctx.cur_depth = 0;
+                        }
+                        if layout.words == 1 {
+                            let p1 = tables.tbl1.states.get_or_panic(cur_id);
+                            bfs.ctx.cur_packed1 = p1;
+                            let pre_mut = est.pre.as_mut_slice();
+                            unpack_state_u64(layout, p1, var pre_mut);
+                        } else {
+                            let pslice = tables.tblw.pool.as_slice();
+                            let pre_mut = est.pre.as_mut_slice();
+                            unpack_state_words(layout, pslice, cur_id * layout.words, var pre_mut);
+                        }
+
+                        ii = 0;
+                        while ii < num_invs {
+                            if spec.invariants.at(ii) |inv| {
+                                if !inv.has_prime and !bfs.ctx.stop_now {
+                                    var already_failed = false;
+                                    if inv_results.at(ii) |ir| { already_failed = !ir.passed; }
+                                    if !already_failed {
+                                        est.locals_base = 0;
+                                        est.locals_len = 0;
+                                        let holds = eval_expr_packed(var bfs_r, env, var est, inv.expr_id, 0) != 0;
+                                        if est.eval_err or est.packed_overflow {
+                                            bfs.ctx.stop_now = true;
+                                        } else if !holds {
+                                            let tr = build_packed_trace(var r, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms, tables.tbl1, tables.tblw, var heap, cur_id);
+                                            if inv_results.at_mut(ii) |var ir| {
+                                                ir.passed = false;
+                                                ir.trace = move tr;
+                                            }
+                                            if all_stop_invs_failed(inv_results, stop_on_fail_invs) {
+                                                bfs.ctx.stop_now = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ii = ii + 1;
+                        }
+
+                        if num_reaches > 0 {
+                            ri = 0;
+                            while ri < num_reaches and !bfs.ctx.stop_now and !est.eval_err and !est.packed_overflow {
+                                if spec.reaches.at(ri) |rc| {
+                                    var already_reached = false;
+                                    if reach_results.at(ri) |rr| { already_reached = rr.reached; }
+                                    if !already_reached {
+                                        est.locals_base = 0;
+                                        est.locals_len = 0;
+                                        let reached_now = eval_expr_packed(var bfs_r, env, var est, rc.expr_id, 0) != 0;
+                                        if est.eval_err or est.packed_overflow {
+                                            bfs.ctx.stop_now = true;
+                                        } else if reached_now {
+                                            let tr = build_packed_trace(var r, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms, tables.tbl1, tables.tblw, var heap, cur_id);
+                                            let depth_val = tr.len() - 1;
+                                            if reach_results.at_mut(ri) |var rr| {
+                                                rr.reached = true;
+                                                rr.depth = depth_val;
+                                                rr.trace = move tr;
+                                            }
+                                        }
+                                    }
+                                }
+                                ri = ri + 1;
+                            }
+                        }
+
+                        est.post_dirty = true;
+                        var ai: i64 = 0;
+                        while ai < num_acts and !bfs.ctx.stop_now and !est.eval_err and !est.packed_overflow {
+                            bfs.ctx.ai = ai;
+                            bfs.ctx.combo = 0;
+                            var is_fair_a = false;
+                            if action_is_fair.get(ai) |fb| { is_fair_a = fb; }
+                            bfs.ctx.is_fair_act = is_fair_a;
+                            let np = env.action_param_len.get_or_panic(ai);
+                            let sstart = env.action_stmt_start.get_or_panic(ai);
+                            let slen = env.action_stmt_len.get_or_panic(ai);
+                            let pstart = env.action_param_start.get_or_panic(ai);
+
+                            if np == 0 {
+                                if est.post_dirty {
+                                    sync_post_from_pre(var est, env.total_slots);
+                                }
+                                est.locals_base = 0;
+                                est.locals_len = 0;
+                                let enabled = exec_flat_stmts_packed(var bfs_r, env, var est, sstart, slen);
+                                if est.eval_err {
+                                    bfs.ctx.stop_now = true;
+                                } else if !est.packed_overflow and enabled {
+                                    handle_packed_transition(
+                                        var r, var bfs_r, spec, layout, env, mutant_idx, opts, stop_on_fail_invs,
+                                        action_ov_idx, action_pdoms, var tables, var est, var bfs, var heap, var nodes, var edges, var inv_results,
+                                    );
+                                }
+                            } else if np == 1 {
+                                if action_pdoms.at(ai) |apd| {
+                                    if apd.doms.at(0) |dom0| {
+                                        let d0 = dom0.as_slice();
+                                        let len0 = dom0.len();
+                                        let pid0 = env.action_param_ids.get_or_panic(pstart);
+                                        var i0: i64 = 0;
+                                        while i0 < len0 and !bfs.ctx.stop_now and !est.eval_err and !est.packed_overflow {
+                                            let v0 = d0[i0];
+                                            let _ = bfs.pvals.replace(0, v0);
+                                            if est.post_dirty {
+                                                sync_post_from_pre(var est, env.total_slots);
+                                            }
+                                            est.locals_base = 0;
+                                            est.locals_len = 1;
+                                            let _ = est.local_ids.replace(0, pid0);
+                                            let _ = est.local_vals.replace(0, v0);
+                                            let enabled = exec_flat_stmts_packed(var bfs_r, env, var est, sstart, slen);
+                                            if est.eval_err {
+                                                bfs.ctx.stop_now = true;
+                                            } else if !est.packed_overflow and enabled {
+                                                bfs.ctx.combo = i0;
+                                                handle_packed_transition(
+                                                    var r, var bfs_r, spec, layout, env, mutant_idx, opts, stop_on_fail_invs,
+                                                    action_ov_idx, action_pdoms, var tables, var est, var bfs, var heap, var nodes, var edges, var inv_results,
+                                                );
+                                            }
+                                            i0 = i0 + 1;
+                                        }
+                                    }
+                                }
+                            } else if np == 2 {
+                                if action_pdoms.at(ai) |apd| {
+                                    if apd.doms.at(0) |dom0| {
+                                        if apd.doms.at(1) |dom1| {
+                                            let d0 = dom0.as_slice();
+                                            let d1 = dom1.as_slice();
+                                            let len0 = dom0.len();
+                                            let len1 = dom1.len();
+                                            let pid0 = env.action_param_ids.get_or_panic(pstart);
+                                            let pid1 = env.action_param_ids.get_or_panic(pstart + 1);
+                                            var cidx: i64 = 0;
+                                            var i0: i64 = 0;
+                                            while i0 < len0 and !bfs.ctx.stop_now and !est.eval_err and !est.packed_overflow {
+                                                let v0 = d0[i0];
+                                                let _ = bfs.pvals.replace(0, v0);
+                                                var i1: i64 = 0;
+                                                while i1 < len1 and !bfs.ctx.stop_now and !est.eval_err and !est.packed_overflow {
+                                                    let v1 = d1[i1];
+                                                    let _ = bfs.pvals.replace(1, v1);
+                                                    if est.post_dirty {
+                                                        sync_post_from_pre(var est, env.total_slots);
+                                                    }
+                                                    est.locals_base = 0;
+                                                    est.locals_len = 2;
+                                                    let _ = est.local_ids.replace(0, pid0);
+                                                    let _ = est.local_vals.replace(0, v0);
+                                                    let _ = est.local_ids.replace(1, pid1);
+                                                    let _ = est.local_vals.replace(1, v1);
+                                                    let enabled = exec_flat_stmts_packed(var bfs_r, env, var est, sstart, slen);
+                                                    if est.eval_err {
+                                                        bfs.ctx.stop_now = true;
+                                                    } else if !est.packed_overflow and enabled {
+                                                        bfs.ctx.combo = cidx;
+                                                        handle_packed_transition(
+                                                            var r, var bfs_r, spec, layout, env, mutant_idx, opts, stop_on_fail_invs,
+                                                            action_ov_idx, action_pdoms, var tables, var est, var bfs, var heap, var nodes, var edges, var inv_results,
+                                                        );
+                                                    }
+                                                    cidx = cidx + 1;
+                                                    i1 = i1 + 1;
+                                                }
+                                                i0 = i0 + 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                if action_pdoms.at(ai) |apd| {
+                                    exec_action_params_packed_rec(
+                                        var r, var bfs_r, spec, layout, env, mutant_idx, opts, stop_on_fail_invs,
+                                        action_ov_idx, action_pdoms, apd.doms, 0, np, sstart, slen,
+                                        var tables, var est, var bfs, var heap, var nodes, var edges, var inv_results,
+                                    );
+                                }
+                            }
+                            ai = ai + 1;
+                        }
+                    }
+
+                    if est.packed_overflow and !est.eval_err {
+                        fell_back = true;
+                    } else {
+                        distinct_states = if layout.words == 1 { tables.tbl1.states.len() } else { tables.tblw.count };
+                        total_edges = bfs.ctx.total_edges;
+                        truncated = bfs.ctx.truncated;
+                        eval_err = est.eval_err;
+                        if eval_err {
+                            err_msg.append_bytes(var r, packed_fault_msg(est.fault_code));
+                        }
+
+                        if distinct_states == 0 or eval_err {
+                            var li: i64 = 0;
+                            while spec.liveness.at(li) |lv| {
+                                let reason = if eval_err { "evaluation failed" } else { "no initial states" };
+                                let lres = LivenessResult {
+                                    name: string::from_bytes(var r, lv.name.as_bytes()),
+                                    passed: false,
+                                    incomplete: true,
+                                    is_deadlock: false,
+                                    loop_start: -1,
+                                    trace: array::new<TraceStep>(var r),
+                                    reason: string::from_bytes(var r, reason),
+                                };
+                                liveness_results.push(var r, move lres);
+                                li = li + 1;
+                            }
+                        } else if need_deadlock and !need_liveness_graph and !bfs.ctx.stop_now {
+                            var li: i64 = 0;
+                            while spec.liveness.at(li) |lv| {
+                                var dead_u: i64 = -1;
+                                var u: i64 = 0;
+                                while u < distinct_states {
+                                    if !bitflags_get(tables.enabled_bits, u) {
+                                        dead_u = u;
+                                        break;
+                                    }
+                                    u = u + 1;
+                                }
+                                if dead_u >= 0 {
+                                    let tr = build_packed_trace(var r, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms, tables.tbl1, tables.tblw, var heap, dead_u);
+                                    let lres = LivenessResult {
+                                        name: string::from_bytes(var r, lv.name.as_bytes()),
+                                        passed: false,
+                                        incomplete: false,
+                                        is_deadlock: true,
+                                        loop_start: -1,
+                                        trace: move tr,
+                                        reason: string::from_bytes(var r, "deadlock"),
+                                    };
+                                    liveness_results.push(var r, move lres);
+                                } else if truncated {
+                                    let lres = LivenessResult {
+                                        name: string::from_bytes(var r, lv.name.as_bytes()),
+                                        passed: false,
+                                        incomplete: true,
+                                        is_deadlock: false,
+                                        loop_start: -1,
+                                        trace: array::new<TraceStep>(var r),
+                                        reason: string::from_bytes(var r, "incomplete: state space truncated"),
+                                    };
+                                    liveness_results.push(var r, move lres);
+                                } else {
+                                    let lres = LivenessResult {
+                                        name: string::from_bytes(var r, lv.name.as_bytes()),
+                                        passed: true,
+                                        incomplete: false,
+                                        is_deadlock: false,
+                                        loop_start: -1,
+                                        trace: array::new<TraceStep>(var r),
+                                        reason: string::new(var r),
+                                    };
+                                    liveness_results.push(var r, move lres);
+                                }
+                                li = li + 1;
+                            }
+                        } else if need_liveness_graph and !bfs.ctx.stop_now {
+                            let num_fair_inst = bfs.ctx.num_fair_inst;
+                            var fair_actions = array::with_capacity<i64>(var bfs_r, num_fair_inst);
+                            var fidx: i64 = 0;
+                            while fidx < num_fair_inst {
+                                fair_actions.push(var bfs_r, fidx);
+                                fidx = fidx + 1;
+                            }
+                            let total_fair_cells = distinct_states * num_fair_inst;
+                            var node_fair_en = array::with_capacity<i64>(var bfs_r, total_fair_cells);
+                            var fc: i64 = 0;
+                            while fc < total_fair_cells {
+                                node_fair_en.push(var bfs_r, 0);
+                                fc = fc + 1;
+                            }
+                            var nu: i64 = 0;
+                            while nu < distinct_states {
+                                if bfs.node_en_lists.at(nu) |elist| {
+                                    var ek: i64 = 0;
+                                    while elist.get(ek) |fid| {
+                                        if fid >= 0 and fid < num_fair_inst {
+                                            if node_fair_en.at_mut(nu * num_fair_inst + fid) |var slot| { slot = 1; }
+                                        }
+                                        ek = ek + 1;
+                                    }
+                                }
+                                nu = nu + 1;
+                            }
+                            let adj = build_packed_adj_graph(var bfs_r, distinct_states, bfs.all_from, bfs.all_to, bfs.all_act, bfs.all_step);
+                            var li: i64 = 0;
+                            while spec.liveness.at(li) |lv| {
+                                if !eval_err and !fell_back {
+                                    region lv_r(mem::page_backing()) {
+                                        var lv_est = new_packed_eval_state(var lv_r, layout.total_slots);
+                                        let lres = check_single_liveness_packed(
+                                            var r, var lv_r, spec, layout, env, mutant_idx, action_ov_idx, action_pdoms,
+                                            tables.tbl1, tables.tblw, bfs.node_depths, adj, tables.enabled_bits, fair_actions, node_fair_en,
+                                            truncated, lv, var heap, var lv_est,
+                                        );
+                                        if lv_est.packed_overflow and !lv_est.eval_err {
+                                            fell_back = true;
+                                        } else {
+                                            if lv_est.eval_err {
+                                                eval_err = true;
+                                                if err_msg.len() == 0 {
+                                                    err_msg.append_bytes(var r, packed_fault_msg(lv_est.fault_code));
+                                                }
+                                            }
+                                            liveness_results.push(var r, move lres);
+                                        }
+                                    }
+                                }
+                                li = li + 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if fell_back {
+        return empty_packed_outcome(var r, layout_supported, true);
+    }
+
+    return PackedBfsOutcome {
+        layout_supported: layout_supported,
+        fell_back: false,
+        layout_words: out_layout_words,
+        report: ExploreReport {
+            heap: move heap,
+            const_vals: move const_vals,
+            distinct_states: distinct_states,
+            nodes: move nodes,
+            edges: move edges,
+            total_edges: total_edges,
+            truncated: truncated,
+            eval_error: eval_err,
+            eval_error_msg: move err_msg,
+            inv_results: move inv_results,
+            reach_results: move reach_results,
+            liveness_results: move liveness_results,
+            mutant_results: array::new<MutantResult>(var r),
+        },
+    };
+}

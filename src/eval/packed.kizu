@@ -1,0 +1,2968 @@
+import koto::ast;
+import std::array;
+import std::math;
+import std::mem;
+import std::string;
+
+pub enum SlotKind {
+    Bool,
+    Enum,
+    BoundedInt,
+    FullInt,
+    BitSet,
+    PackedMap,
+}
+
+pub struct SlotLayout {
+    pub kind: SlotKind,
+    pub var_idx: i64,
+    pub elem_idx: i64,
+    pub word_idx: i64,
+    pub bit_offset: i64,
+    pub bit_width: i64,
+    pub mask: u64,
+    pub min_val: i64,
+    pub max_val: i64,
+    pub set_shift: i64,
+    pub set_allowed_mask: u64,
+    pub map_schema_idx: i64,
+}
+
+pub struct MapSchema {
+    pub partial: bool,
+    pub default_val: i64,
+    pub key_lo: i64,
+    pub key_hi: i64,
+    pub num_keys: i64,
+    pub val_lo: i64,
+    pub val_bits: i64,
+    pub val_mask: u64,
+    pub total_bits: i64,
+    pub total_mask: u64,
+    pub empty_packed: u64,
+}
+
+pub struct StateLayout {
+    pub supported: bool,
+    pub total_slots: i64,
+    pub words: i64,
+    pub total_bits: i64,
+    pub set_base: i64,
+    pub has_sets: bool,
+    pub has_maps: bool,
+    pub slots: array::Array<SlotLayout>,
+    pub map_schemas: array::Array<MapSchema>,
+    pub expr_map_schema: array::Array<i64>,
+}
+
+struct RangeVal {
+    known: bool,
+    lo: i64,
+    hi: i64,
+}
+
+struct LocalRange {
+    name: string::String,
+    known: bool,
+    lo: i64,
+    hi: i64,
+    map_schema: i64,
+}
+
+fn bits_for_span_u64(span: u64) -> i64 {
+    if span == 0 {
+        return 1;
+    }
+    return 64 - cast<i64>(math::leading_zeros<u64>(span));
+}
+
+fn mask_for_bits(bits: i64) -> u64 {
+    if bits <= 0 {
+        return 0;
+    }
+    if bits >= 64 {
+        return 0xffffffffffffffff;
+    }
+    return (cast<u64>(1) << cast<u64>(bits)) - 1;
+}
+
+fn range_unknown() -> RangeVal {
+    return RangeVal { known: false, lo: 0, hi: 0 };
+}
+
+fn range_point(v: i64) -> RangeVal {
+    return RangeVal { known: true, lo: v, hi: v };
+}
+
+fn range_join(a: RangeVal, b: RangeVal) -> RangeVal {
+    if !a.known or !b.known {
+        return range_unknown();
+    }
+    let lo = if a.lo < b.lo { a.lo } else { b.lo };
+    let hi = if a.hi > b.hi { a.hi } else { b.hi };
+    return RangeVal { known: true, lo: lo, hi: hi };
+}
+
+fn range_merge_into(var has: bool, var lo: i64, var hi: i64, v_lo: i64, v_hi: i64) -> void {
+    if !has {
+        has = true;
+        lo = v_lo;
+        hi = v_hi;
+    } else {
+        if v_lo < lo { lo = v_lo; }
+        if v_hi > hi { hi = v_hi; }
+    }
+}
+
+fn unsupported_layout(var r: mem::Region) -> StateLayout {
+    return StateLayout {
+        supported: false,
+        total_slots: 0,
+        words: 0,
+        total_bits: 0,
+        set_base: 0,
+        has_sets: false,
+        has_maps: false,
+        slots: array::new<SlotLayout>(var r),
+        map_schemas: array::new<MapSchema>(var r),
+        expr_map_schema: array::new<i64>(var r),
+    };
+}
+
+fn is_scalar_val_type(ty: ast::ValType) -> bool {
+    return ty == ast::ValType::Int or ty == ast::ValType::Bool or ty == ast::ValType::Enum;
+}
+
+fn is_supported_var_type(spec: ast::Spec, vd: ast::VarDecl) -> bool {
+    if is_scalar_val_type(vd.ty) {
+        return true;
+    }
+    if vd.ty == ast::ValType::SetInt {
+        let et = ast::set_elem_type(spec, vd.enum_idx);
+        if et.ty == ast::ValType::Int {
+            return true;
+        }
+        if et.ty == ast::ValType::Enum {
+            if spec.enums.at(et.type_idx) |ed| {
+                return ed.variants.len() >= 1 and ed.variants.len() <= 64;
+            }
+        }
+        return false;
+    }
+    if vd.ty == ast::ValType::MapInt {
+        let kt = ast::map_key_type(spec, vd.enum_idx);
+        let vt = ast::map_val_type(spec, vd.enum_idx);
+        return is_scalar_val_type(kt.ty) and is_scalar_val_type(vt.ty);
+    }
+    return false;
+}
+
+fn is_supported_expr_kind(kind: ast::ExprKind) -> bool {
+    match kind {
+        StrLit => return false,
+        CtorApp => return false,
+        RecordLit => return false,
+        RecordUpdate => return false,
+        FieldAccess => return false,
+        TupleLit => return false,
+        TupleIndex => return false,
+        ListLit => return false,
+        ListRange => return false,
+        ListLen => return false,
+        ListGet => return false,
+        ListAppend => return false,
+        ListConcat => return false,
+        ListSlice => return false,
+        ListSet => return false,
+        SetPowerset => return false,
+        SetTuples => return false,
+        MapBy => return false,
+        _ => return true,
+    }
+}
+
+fn expr_uses_only_supported(spec: ast::Spec, eid: i64, depth: i64) -> bool {
+    if eid < 0 or depth > 256 {
+        return true;
+    }
+    if spec.exprs.at(eid) |nd| {
+        if !is_supported_expr_kind(nd.kind) {
+            return false;
+        }
+        match nd.kind {
+            Call => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        if !expr_uses_only_supported(spec, aid, depth + 1) { return false; }
+                    }
+                    k = k + 1;
+                }
+                return true;
+            },
+            SetOf => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        if !expr_uses_only_supported(spec, aid, depth + 1) { return false; }
+                    }
+                    k = k + 1;
+                }
+                return true;
+            },
+            MapOf => {
+                var k: i64 = 0;
+                while k < nd.b * 2 {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        if !expr_uses_only_supported(spec, aid, depth + 1) { return false; }
+                    }
+                    k = k + 1;
+                }
+                return true;
+            },
+            Forall => {
+                if nd.int_val != 0 {
+                    if !expr_uses_only_supported(spec, nd.a, depth + 1) { return false; }
+                    if !expr_uses_only_supported(spec, nd.b, depth + 1) { return false; }
+                }
+                return expr_uses_only_supported(spec, nd.c, depth + 1);
+            },
+            Exists => {
+                if nd.int_val != 0 {
+                    if !expr_uses_only_supported(spec, nd.a, depth + 1) { return false; }
+                    if !expr_uses_only_supported(spec, nd.b, depth + 1) { return false; }
+                }
+                return expr_uses_only_supported(spec, nd.c, depth + 1);
+            },
+            Count => {
+                if nd.int_val != 0 {
+                    if !expr_uses_only_supported(spec, nd.a, depth + 1) { return false; }
+                    if !expr_uses_only_supported(spec, nd.b, depth + 1) { return false; }
+                }
+                return expr_uses_only_supported(spec, nd.c, depth + 1);
+            },
+            Match => {
+                if !expr_uses_only_supported(spec, nd.a, depth + 1) { return false; }
+                var k: i64 = 0;
+                while k < nd.c {
+                    if spec.match_arms.at(nd.b + k) |arm| {
+                        if arm.is_ctor_pat { return false; }
+                        if !arm.is_wildcard {
+                            if !expr_uses_only_supported(spec, arm.pat_expr, depth + 1) { return false; }
+                        }
+                        if !expr_uses_only_supported(spec, arm.body_expr, depth + 1) { return false; }
+                    }
+                    k = k + 1;
+                }
+                return true;
+            },
+            IntLit => return true,
+            BoolLit => return true,
+            EnumLit => return true,
+            VarRef => return true,
+            PrimeRef => return true,
+            Sum => return true,
+            SetEmpty => return true,
+            MapPartialEmpty => return true,
+            _ => {
+                if !expr_uses_only_supported(spec, nd.a, depth + 1) { return false; }
+                if !expr_uses_only_supported(spec, nd.b, depth + 1) { return false; }
+                if !expr_uses_only_supported(spec, nd.c, depth + 1) { return false; }
+                return true;
+            },
+        }
+    }
+    return true;
+}
+
+fn stmt_slice_supported(spec: ast::Spec, stmt_ids: array::Array<i64>, depth: i64) -> bool {
+    var i: i64 = 0;
+    while stmt_ids.get(i) |sid| {
+        if !stmt_supported(spec, sid, depth) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn stmt_range_supported(spec: ast::Spec, start: i64, len: i64, depth: i64) -> bool {
+    var i: i64 = 0;
+    while i < len {
+        if spec.stmt_lists.get(start + i) |sid| {
+            if !stmt_supported(spec, sid, depth) { return false; }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn stmt_supported(spec: ast::Spec, sid: i64, depth: i64) -> bool {
+    if sid < 0 or depth > 64 {
+        return true;
+    }
+    if spec.stmts.at(sid) |st| {
+        match st.kind {
+            Require => return expr_uses_only_supported(spec, st.expr_id, 0),
+            Assert => return expr_uses_only_supported(spec, st.expr_id, 0),
+            LetBind => return expr_uses_only_supported(spec, st.expr_id, 0),
+            Assign => return expr_uses_only_supported(spec, st.expr_id, 0),
+            AssignIndex => return expr_uses_only_supported(spec, st.index_expr, 0) and expr_uses_only_supported(spec, st.expr_id, 0),
+            IfBranch => {
+                if !expr_uses_only_supported(spec, st.expr_id, 0) { return false; }
+                if !stmt_range_supported(spec, st.then_start, st.then_len, depth + 1) { return false; }
+                return stmt_range_supported(spec, st.else_start, st.else_len, depth + 1);
+            },
+            CallAction => return false,
+            Nondet => return false,
+            AnyChoice => return false,
+        }
+    }
+    return true;
+}
+
+fn lookup_local_range(locals: array::Array<LocalRange>, name: []u8) -> ?RangeVal {
+    var i = locals.len() - 1;
+    while i >= 0 {
+        if locals.at(i) |lr| {
+            if mem::equal_bytes(lr.name.as_bytes(), name) {
+                return RangeVal { known: lr.known, lo: lr.lo, hi: lr.hi };
+            }
+        }
+        i = i - 1;
+    }
+    return null;
+}
+
+fn lookup_local_map_schema(locals: array::Array<LocalRange>, name: []u8) -> ?i64 {
+    var i = locals.len() - 1;
+    while i >= 0 {
+        if locals.at(i) |lr| {
+            if mem::equal_bytes(lr.name.as_bytes(), name) {
+                return lr.map_schema;
+            }
+        }
+        i = i - 1;
+    }
+    return null;
+}
+
+fn param_domain_range(spec: ast::Spec, pm: ast::VarDecl, const_vals: array::Array<i64>) -> RangeVal {
+    match pm.ty {
+        Bool => return RangeVal { known: true, lo: 0, hi: 1 },
+        Enum => {
+            var n: i64 = 1;
+            if spec.enums.at(pm.enum_idx) |ed| { n = ed.variants.len(); }
+            return RangeVal { known: true, lo: 0, hi: if n > 0 { n - 1 } else { 0 } };
+        },
+        Int => {
+            var lo: i64 = 1;
+            var hi = max_const_int(spec, const_vals);
+            let bi = find_bind_idx(spec, pm.name.as_bytes());
+            if bi >= 0 {
+                if spec.explore_binds.at(bi) |b| {
+                    lo = b.lo;
+                    hi = b.hi;
+                }
+            }
+            if lo <= hi {
+                return RangeVal { known: true, lo: lo, hi: hi };
+            }
+            return range_unknown();
+        },
+        _ => return range_unknown(),
+    }
+}
+
+fn estimate_expr_range_impl(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    eid: i64,
+    const_vals: array::Array<i64>,
+    var_closed: array::Array<bool>,
+    var_lo: array::Array<i64>,
+    var_hi: array::Array<i64>,
+    var locals: array::Array<LocalRange> in sr,
+    allow_arith: bool,
+    depth: i64,
+) -> RangeVal {
+    if eid < 0 or depth > 32 {
+        return range_unknown();
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            IntLit => return range_point(nd.int_val),
+            BoolLit => return range_point(nd.int_val),
+            EnumLit => return range_point(nd.int_val),
+            VarRef => {
+                if lookup_local_range(locals, nd.name.as_bytes()) |lr| {
+                    return lr;
+                }
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi >= 0 {
+                    var cl = false;
+                    var lo: i64 = 0;
+                    var hi: i64 = 0;
+                    if var_closed.get(vi) |c| { cl = c; }
+                    if var_lo.get(vi) |v| { lo = v; }
+                    if var_hi.get(vi) |v| { hi = v; }
+                    if cl {
+                        return RangeVal { known: true, lo: lo, hi: hi };
+                    }
+                    return range_unknown();
+                }
+                let ci = ast::find_const(spec, nd.name.as_bytes());
+                if ci >= 0 {
+                    if const_vals.get(ci) |cv| {
+                        return range_point(cv);
+                    }
+                }
+                return range_unknown();
+            },
+            Index => {
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi >= 0 {
+                    var cl = false;
+                    var lo: i64 = 0;
+                    var hi: i64 = 0;
+                    if var_closed.get(vi) |c| { cl = c; }
+                    if var_lo.get(vi) |v| { lo = v; }
+                    if var_hi.get(vi) |v| { hi = v; }
+                    if cl {
+                        return RangeVal { known: true, lo: lo, hi: hi };
+                    }
+                }
+                return range_unknown();
+            },
+            Mod => {
+                var ok_b = true;
+                let bv = eval_const_only(spec, nd.b, const_vals, "", 0, var ok_b);
+                if ok_b and bv != 0 {
+                    let lo_min: i64 = -9223372036854775807 - 1;
+                    if bv != lo_min {
+                        let m = if bv < 0 { -bv } else { bv };
+                        return RangeVal { known: true, lo: 0, hi: m - 1 };
+                    }
+                }
+                return range_unknown();
+            },
+            Add => {
+                if !allow_arith { return range_unknown(); }
+                let ra = estimate_expr_range_impl(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var locals, allow_arith, depth + 1);
+                let rb = estimate_expr_range_impl(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var locals, allow_arith, depth + 1);
+                if ra.known and rb.known {
+                    if ast::checked_int(ast::ExprKind::Add, ra.lo, rb.lo) |lo| {
+                        if ast::checked_int(ast::ExprKind::Add, ra.hi, rb.hi) |hi| {
+                            if lo <= hi {
+                                return RangeVal { known: true, lo: lo, hi: hi };
+                            }
+                        }
+                    }
+                }
+                return range_unknown();
+            },
+            Sub => {
+                if !allow_arith { return range_unknown(); }
+                let ra = estimate_expr_range_impl(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var locals, allow_arith, depth + 1);
+                let rb = estimate_expr_range_impl(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var locals, allow_arith, depth + 1);
+                if ra.known and rb.known {
+                    if ast::checked_int(ast::ExprKind::Sub, ra.lo, rb.hi) |lo| {
+                        if ast::checked_int(ast::ExprKind::Sub, ra.hi, rb.lo) |hi| {
+                            if lo <= hi {
+                                return RangeVal { known: true, lo: lo, hi: hi };
+                            }
+                        }
+                    }
+                }
+                return range_unknown();
+            },
+            Ite => {
+                let rb = estimate_expr_range_impl(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var locals, allow_arith, depth + 1);
+                let rc = estimate_expr_range_impl(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var locals, allow_arith, depth + 1);
+                return range_join(rb, rc);
+            },
+            LetExpr => {
+                let rv = estimate_expr_range_impl(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var locals, allow_arith, depth + 1);
+                let saved = locals.len();
+                let entry = LocalRange {
+                    name: string::from_bytes(var sr, nd.name.as_bytes()),
+                    known: rv.known,
+                    lo: rv.lo,
+                    hi: rv.hi,
+                    map_schema: -1,
+                };
+                locals.push(var sr, move entry);
+                let res = estimate_expr_range_impl(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var locals, allow_arith, depth + 1);
+                while locals.len() > saved { let _ = locals.pop(); }
+                return res;
+            },
+            Match => {
+                var has_arm = false;
+                var acc = range_unknown();
+                var k: i64 = 0;
+                while k < nd.c {
+                    if spec.match_arms.at(nd.b + k) |arm| {
+                        let ar = estimate_expr_range_impl(var sr, spec, arm.body_expr, const_vals, var_closed, var_lo, var_hi, var locals, allow_arith, depth + 1);
+                        if !has_arm {
+                            acc = ar;
+                            has_arm = true;
+                        } else {
+                            acc = range_join(acc, ar);
+                        }
+                    }
+                    k = k + 1;
+                }
+                return acc;
+            },
+            Neg => {
+                let ra = estimate_expr_range_impl(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var locals, allow_arith, depth + 1);
+                if ra.known {
+                    let lo_min: i64 = -9223372036854775807 - 1;
+                    if ra.lo > lo_min and ra.hi > lo_min {
+                        return RangeVal { known: true, lo: -ra.hi, hi: -ra.lo };
+                    }
+                }
+                return range_unknown();
+            },
+            _ => return range_unknown(),
+        }
+    }
+    return range_unknown();
+}
+
+fn estimate_expr_range(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    eid: i64,
+    const_vals: array::Array<i64>,
+    var_closed: array::Array<bool>,
+    var_lo: array::Array<i64>,
+    var_hi: array::Array<i64>,
+    var locals: array::Array<LocalRange> in sr,
+    depth: i64,
+) -> RangeVal {
+    return estimate_expr_range_impl(var sr, spec, eid, const_vals, var_closed, var_lo, var_hi, var locals, false, depth);
+}
+
+fn estimate_expr_range_arith(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    eid: i64,
+    const_vals: array::Array<i64>,
+    var_closed: array::Array<bool>,
+    var_lo: array::Array<i64>,
+    var_hi: array::Array<i64>,
+    var locals: array::Array<LocalRange> in sr,
+    depth: i64,
+) -> RangeVal {
+    return estimate_expr_range_impl(var sr, spec, eid, const_vals, var_closed, var_lo, var_hi, var locals, true, depth);
+}
+
+fn inv_var_from_expr(spec: ast::Spec, eid: i64) -> i64 {
+    if spec.exprs.at(eid) |nd| {
+        if nd.kind == ast::ExprKind::VarRef or nd.kind == ast::ExprKind::Index {
+            return ast::find_var(spec, nd.name.as_bytes());
+        }
+    }
+    return -1;
+}
+
+fn scan_invariant_bounds_rec(
+    spec: ast::Spec,
+    eid: i64,
+    const_vals: array::Array<i64>,
+    var inv_has_lo: array::Array<bool>,
+    var inv_lo: array::Array<i64>,
+    var inv_has_hi: array::Array<bool>,
+    var inv_hi: array::Array<i64>,
+    depth: i64,
+) -> void {
+    if eid < 0 or depth > 64 {
+        return;
+    }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            And => {
+                scan_invariant_bounds_rec(spec, nd.a, const_vals, var inv_has_lo, var inv_lo, var inv_has_hi, var inv_hi, depth + 1);
+                scan_invariant_bounds_rec(spec, nd.b, const_vals, var inv_has_lo, var inv_lo, var inv_has_hi, var inv_hi, depth + 1);
+            },
+            Forall => {
+                scan_invariant_bounds_rec(spec, nd.c, const_vals, var inv_has_lo, var inv_lo, var inv_has_hi, var inv_hi, depth + 1);
+            },
+            Ge => {
+                let va = inv_var_from_expr(spec, nd.a);
+                let vb = inv_var_from_expr(spec, nd.b);
+                if va >= 0 and vb < 0 {
+                    var ok = true;
+                    let cv = eval_const_only(spec, nd.b, const_vals, "", 0, var ok);
+                    if ok {
+                        if inv_has_lo.at_mut(va) |var hl| {
+                            if !hl {
+                                hl = true;
+                                if inv_lo.at_mut(va) |var slot| { slot = cv; }
+                            } else if inv_lo.at_mut(va) |var slot| {
+                                if cv > slot { slot = cv; }
+                            }
+                        }
+                    }
+                } else if vb >= 0 and va < 0 {
+                    var ok = true;
+                    let cv = eval_const_only(spec, nd.a, const_vals, "", 0, var ok);
+                    if ok {
+                        if inv_has_hi.at_mut(vb) |var hh| {
+                            if !hh {
+                                hh = true;
+                                if inv_hi.at_mut(vb) |var slot| { slot = cv; }
+                            } else if inv_hi.at_mut(vb) |var slot| {
+                                if cv < slot { slot = cv; }
+                            }
+                        }
+                    }
+                }
+            },
+            Gt => {
+                let va = inv_var_from_expr(spec, nd.a);
+                let vb = inv_var_from_expr(spec, nd.b);
+                let hi_max: i64 = 9223372036854775807;
+                let lo_min: i64 = -hi_max - 1;
+                if va >= 0 and vb < 0 {
+                    var ok = true;
+                    let cv = eval_const_only(spec, nd.b, const_vals, "", 0, var ok);
+                    if ok and cv < hi_max {
+                        let bnd = cv + 1;
+                        if inv_has_lo.at_mut(va) |var hl| {
+                            if !hl {
+                                hl = true;
+                                if inv_lo.at_mut(va) |var slot| { slot = bnd; }
+                            } else if inv_lo.at_mut(va) |var slot| {
+                                if bnd > slot { slot = bnd; }
+                            }
+                        }
+                    }
+                } else if vb >= 0 and va < 0 {
+                    var ok = true;
+                    let cv = eval_const_only(spec, nd.a, const_vals, "", 0, var ok);
+                    if ok and cv > lo_min {
+                        let bnd = cv - 1;
+                        if inv_has_hi.at_mut(vb) |var hh| {
+                            if !hh {
+                                hh = true;
+                                if inv_hi.at_mut(vb) |var slot| { slot = bnd; }
+                            } else if inv_hi.at_mut(vb) |var slot| {
+                                if bnd < slot { slot = bnd; }
+                            }
+                        }
+                    }
+                }
+            },
+            Le => {
+                let va = inv_var_from_expr(spec, nd.a);
+                let vb = inv_var_from_expr(spec, nd.b);
+                if va >= 0 and vb < 0 {
+                    var ok = true;
+                    let cv = eval_const_only(spec, nd.b, const_vals, "", 0, var ok);
+                    if ok {
+                        if inv_has_hi.at_mut(va) |var hh| {
+                            if !hh {
+                                hh = true;
+                                if inv_hi.at_mut(va) |var slot| { slot = cv; }
+                            } else if inv_hi.at_mut(va) |var slot| {
+                                if cv < slot { slot = cv; }
+                            }
+                        }
+                    }
+                } else if vb >= 0 and va < 0 {
+                    var ok = true;
+                    let cv = eval_const_only(spec, nd.a, const_vals, "", 0, var ok);
+                    if ok {
+                        if inv_has_lo.at_mut(vb) |var hl| {
+                            if !hl {
+                                hl = true;
+                                if inv_lo.at_mut(vb) |var slot| { slot = cv; }
+                            } else if inv_lo.at_mut(vb) |var slot| {
+                                if cv > slot { slot = cv; }
+                            }
+                        }
+                    }
+                }
+            },
+            Lt => {
+                let va = inv_var_from_expr(spec, nd.a);
+                let vb = inv_var_from_expr(spec, nd.b);
+                let hi_max: i64 = 9223372036854775807;
+                let lo_min: i64 = -hi_max - 1;
+                if va >= 0 and vb < 0 {
+                    var ok = true;
+                    let cv = eval_const_only(spec, nd.b, const_vals, "", 0, var ok);
+                    if ok and cv > lo_min {
+                        let bnd = cv - 1;
+                        if inv_has_hi.at_mut(va) |var hh| {
+                            if !hh {
+                                hh = true;
+                                if inv_hi.at_mut(va) |var slot| { slot = bnd; }
+                            } else if inv_hi.at_mut(va) |var slot| {
+                                if bnd < slot { slot = bnd; }
+                            }
+                        }
+                    }
+                } else if vb >= 0 and va < 0 {
+                    var ok = true;
+                    let cv = eval_const_only(spec, nd.a, const_vals, "", 0, var ok);
+                    if ok and cv < hi_max {
+                        let bnd = cv + 1;
+                        if inv_has_lo.at_mut(vb) |var hl| {
+                            if !hl {
+                                hl = true;
+                                if inv_lo.at_mut(vb) |var slot| { slot = bnd; }
+                            } else if inv_lo.at_mut(vb) |var slot| {
+                                if bnd > slot { slot = bnd; }
+                            }
+                        }
+                    }
+                }
+            },
+            Eq => {
+                let va = inv_var_from_expr(spec, nd.a);
+                let vb = inv_var_from_expr(spec, nd.b);
+                if va >= 0 and vb < 0 {
+                    var ok = true;
+                    let cv = eval_const_only(spec, nd.b, const_vals, "", 0, var ok);
+                    if ok {
+                        if inv_has_lo.at_mut(va) |var hl| {
+                            if !hl { hl = true; if inv_lo.at_mut(va) |var s| { s = cv; } }
+                            else if inv_lo.at_mut(va) |var s| { if cv > s { s = cv; } }
+                        }
+                        if inv_has_hi.at_mut(va) |var hh| {
+                            if !hh { hh = true; if inv_hi.at_mut(va) |var s| { s = cv; } }
+                            else if inv_hi.at_mut(va) |var s| { if cv < s { s = cv; } }
+                        }
+                    }
+                } else if vb >= 0 and va < 0 {
+                    var ok = true;
+                    let cv = eval_const_only(spec, nd.a, const_vals, "", 0, var ok);
+                    if ok {
+                        if inv_has_lo.at_mut(vb) |var hl| {
+                            if !hl { hl = true; if inv_lo.at_mut(vb) |var s| { s = cv; } }
+                            else if inv_lo.at_mut(vb) |var s| { if cv > s { s = cv; } }
+                        }
+                        if inv_has_hi.at_mut(vb) |var hh| {
+                            if !hh { hh = true; if inv_hi.at_mut(vb) |var s| { s = cv; } }
+                            else if inv_hi.at_mut(vb) |var s| { if cv < s { s = cv; } }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn propagate_stmt_rhs_bounds(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    sid: i64,
+    const_vals: array::Array<i64>,
+    var var_closed: array::Array<bool>,
+    var var_lo: array::Array<i64>,
+    var var_hi: array::Array<i64>,
+    var locals: array::Array<LocalRange> in sr,
+    var changed: bool,
+    depth: i64,
+) -> void {
+    if sid < 0 or depth > 32 {
+        return;
+    }
+    if spec.stmts.at(sid) |st| {
+        match st.kind {
+            LetBind => {
+                let rv = estimate_expr_range(var sr, spec, st.expr_id, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                let entry = LocalRange {
+                    name: string::from_bytes(var sr, st.target_var.as_bytes()),
+                    known: rv.known,
+                    lo: rv.lo,
+                    hi: rv.hi,
+                    map_schema: -1,
+                };
+                locals.push(var sr, move entry);
+            },
+            Assign => {
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                if vi >= 0 {
+                    if spec.vars.at(vi) |vd| {
+                        if vd.ty == ast::ValType::Int {
+                            let rv = estimate_expr_range(var sr, spec, st.expr_id, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                            if !rv.known {
+                                if var_closed.at_mut(vi) |var cl| {
+                                    if cl {
+                                        cl = false;
+                                        changed = true;
+                                    }
+                                }
+                            } else {
+                                if var_lo.at_mut(vi) |var vlo| {
+                                    if rv.lo < vlo { vlo = rv.lo; changed = true; }
+                                }
+                                if var_hi.at_mut(vi) |var vhi| {
+                                    if rv.hi > vhi { vhi = rv.hi; changed = true; }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            AssignIndex => {
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                if vi >= 0 {
+                    if spec.vars.at(vi) |vd| {
+                        if vd.ty == ast::ValType::Int {
+                            let rv = estimate_expr_range(var sr, spec, st.expr_id, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                            if !rv.known {
+                                if var_closed.at_mut(vi) |var cl| {
+                                    if cl {
+                                        cl = false;
+                                        changed = true;
+                                    }
+                                }
+                            } else {
+                                if var_lo.at_mut(vi) |var vlo| {
+                                    if rv.lo < vlo { vlo = rv.lo; changed = true; }
+                                }
+                                if var_hi.at_mut(vi) |var vhi| {
+                                    if rv.hi > vhi { vhi = rv.hi; changed = true; }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            IfBranch => {
+                let saved = locals.len();
+                var k: i64 = 0;
+                while k < st.then_len {
+                    if spec.stmt_lists.get(st.then_start + k) |sub_id| {
+                        propagate_stmt_rhs_bounds(var sr, spec, sub_id, const_vals, var var_closed, var var_lo, var var_hi, var locals, var changed, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                while locals.len() > saved { let _ = locals.pop(); }
+                k = 0;
+                while k < st.else_len {
+                    if spec.stmt_lists.get(st.else_start + k) |sub_id| {
+                        propagate_stmt_rhs_bounds(var sr, spec, sub_id, const_vals, var var_closed, var var_lo, var var_hi, var locals, var changed, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                while locals.len() > saved { let _ = locals.pop(); }
+            },
+            CallAction => {
+                let aidx = ast::find_action(spec, st.target_var.as_bytes());
+                if aidx >= 0 {
+                    if spec.actions.at(aidx) |act| {
+                        let saved = locals.len();
+                        var k: i64 = 0;
+                        while act.params.at(k) |pm| {
+                            var rv = range_unknown();
+                            if k < st.then_len {
+                                if spec.expr_lists.get(st.then_start + k) |aid| {
+                                    rv = estimate_expr_range(var sr, spec, aid, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                                }
+                            }
+                            let entry = LocalRange {
+                                name: string::from_bytes(var sr, pm.name.as_bytes()),
+                                known: rv.known,
+                                lo: rv.lo,
+                                hi: rv.hi,
+                                map_schema: -1,
+                            };
+                            locals.push(var sr, move entry);
+                            k = k + 1;
+                        }
+                        var si: i64 = 0;
+                        while act.stmt_ids.get(si) |sub_id| {
+                            propagate_stmt_rhs_bounds(var sr, spec, sub_id, const_vals, var var_closed, var var_lo, var var_hi, var locals, var changed, depth + 1);
+                            si = si + 1;
+                        }
+                        while locals.len() > saved { let _ = locals.pop(); }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn scan_expr_set_and_map(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    eid: i64,
+    const_vals: array::Array<i64>,
+    var_closed: array::Array<bool>,
+    var_lo: array::Array<i64>,
+    var_hi: array::Array<i64>,
+    var_map_schema: array::Array<i64>,
+    var locals: array::Array<LocalRange> in sr,
+    var set_has_global: bool,
+    var set_g_lo: i64,
+    var set_g_hi: i64,
+    var set_has_unknown: bool,
+    var set_var_has: array::Array<bool>,
+    var set_var_lo: array::Array<i64>,
+    var set_var_hi: array::Array<i64>,
+    var set_var_wide: array::Array<bool>,
+    var map_k_has: array::Array<bool>,
+    var map_k_lo: array::Array<i64>,
+    var map_k_hi: array::Array<i64>,
+    var map_v_has: array::Array<bool>,
+    var map_v_lo: array::Array<i64>,
+    var map_v_hi: array::Array<i64>,
+    var map_bad: bool,
+    var expr_map_schema: array::Array<i64>,
+    var visited_expr: array::Array<bool>,
+    depth: i64,
+) -> i64 {
+    if eid < 0 or depth > 64 {
+        return -1;
+    }
+    if visited_expr.at_mut(eid) |var vs| { vs = true; }
+    var ms_out: i64 = -1;
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            VarRef => {
+                if lookup_local_map_schema(locals, nd.name.as_bytes()) |lms| {
+                    ms_out = lms;
+                } else {
+                    let vi = ast::find_var(spec, nd.name.as_bytes());
+                    if vi >= 0 {
+                        if var_map_schema.get(vi) |ms| { ms_out = ms; }
+                    }
+                }
+            },
+            PrimeRef => {
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi >= 0 {
+                    if var_map_schema.get(vi) |ms| { ms_out = ms; }
+                }
+            },
+            Index => {
+                let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi >= 0 {
+                    if var_map_schema.get(vi) |ms| { ms_out = ms; }
+                }
+            },
+            PrimeIndex => {
+                let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let vi = ast::find_var(spec, nd.name.as_bytes());
+                if vi >= 0 {
+                    if var_map_schema.get(vi) |ms| { ms_out = ms; }
+                }
+            },
+            SetAdd => {
+                let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let er = estimate_expr_range_arith(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                if er.known {
+                    range_merge_into(var set_has_global, var set_g_lo, var set_g_hi, er.lo, er.hi);
+                } else {
+                    set_has_unknown = true;
+                }
+                let svi = inv_var_from_expr(spec, nd.a);
+                if svi >= 0 {
+                    if er.known {
+                        var has = false;
+                        var slo: i64 = 0;
+                        var shi: i64 = 0;
+                        if set_var_has.get(svi) |h| { has = h; }
+                        if set_var_lo.get(svi) |v| { slo = v; }
+                        if set_var_hi.get(svi) |v| { shi = v; }
+                        range_merge_into(var has, var slo, var shi, er.lo, er.hi);
+                        if set_var_has.at_mut(svi) |var s| { s = has; }
+                        if set_var_lo.at_mut(svi) |var s| { s = slo; }
+                        if set_var_hi.at_mut(svi) |var s| { s = shi; }
+                    } else {
+                        if set_var_wide.at_mut(svi) |var w| { w = true; }
+                    }
+                }
+            },
+            SetOf => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        let _ = scan_expr_set_and_map(var sr, spec, aid, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                        let er = estimate_expr_range_arith(var sr, spec, aid, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                        if er.known {
+                            range_merge_into(var set_has_global, var set_g_lo, var set_g_hi, er.lo, er.hi);
+                        } else {
+                            set_has_unknown = true;
+                        }
+                    }
+                    k = k + 1;
+                }
+            },
+            SetRange => {
+                let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let rlo = estimate_expr_range_arith(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                let rhi = estimate_expr_range_arith(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                if rlo.known and rhi.known {
+                    if rlo.lo <= rhi.hi {
+                        range_merge_into(var set_has_global, var set_g_lo, var set_g_hi, rlo.lo, rhi.hi);
+                    }
+                } else {
+                    set_has_unknown = true;
+                }
+            },
+            MapGet => {
+                let ms = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                if ms < 0 {
+                    map_bad = true;
+                } else if expr_map_schema.at_mut(eid) |var slot| {
+                    if slot >= 0 and slot != ms { map_bad = true; }
+                    slot = ms;
+                }
+            },
+            MapHas => {
+                let ms = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                if ms < 0 {
+                    map_bad = true;
+                } else if expr_map_schema.at_mut(eid) |var slot| {
+                    if slot >= 0 and slot != ms { map_bad = true; }
+                    slot = ms;
+                }
+            },
+            MapKeys => {
+                let ms = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                if ms < 0 {
+                    map_bad = true;
+                } else if expr_map_schema.at_mut(eid) |var slot| {
+                    if slot >= 0 and slot != ms { map_bad = true; }
+                    slot = ms;
+                }
+            },
+            MapSet => {
+                let ms = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                if ms >= 0 {
+                    ms_out = ms;
+                    let kr = estimate_expr_range_arith(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                    let vr = estimate_expr_range_arith(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                    if kr.known {
+                        var has = false;
+                        var klo: i64 = 0;
+                        var khi: i64 = 0;
+                        if map_k_has.get(ms) |h| { has = h; }
+                        if map_k_lo.get(ms) |v| { klo = v; }
+                        if map_k_hi.get(ms) |v| { khi = v; }
+                        range_merge_into(var has, var klo, var khi, kr.lo, kr.hi);
+                        if map_k_has.at_mut(ms) |var s| { s = has; }
+                        if map_k_lo.at_mut(ms) |var s| { s = klo; }
+                        if map_k_hi.at_mut(ms) |var s| { s = khi; }
+                    }
+                    if vr.known {
+                        var has = false;
+                        var vlo: i64 = 0;
+                        var vhi: i64 = 0;
+                        if map_v_has.get(ms) |h| { has = h; }
+                        if map_v_lo.get(ms) |v| { vlo = v; }
+                        if map_v_hi.get(ms) |v| { vhi = v; }
+                        range_merge_into(var has, var vlo, var vhi, vr.lo, vr.hi);
+                        if map_v_has.at_mut(ms) |var s| { s = has; }
+                        if map_v_lo.at_mut(ms) |var s| { s = vlo; }
+                        if map_v_hi.at_mut(ms) |var s| { s = vhi; }
+                    }
+                } else {
+                    if expr_map_schema.get(eid) |existing| {
+                        ms_out = existing;
+                    }
+                }
+            },
+            MapOf => {
+                var k: i64 = 0;
+                while k < nd.b * 2 {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        let _ = scan_expr_set_and_map(var sr, spec, aid, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                if expr_map_schema.get(eid) |existing| { ms_out = existing; }
+            },
+            MapEmpty => {
+                let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                if expr_map_schema.get(eid) |existing| { ms_out = existing; }
+            },
+            MapPartialEmpty => {
+                if expr_map_schema.get(eid) |existing| { ms_out = existing; }
+            },
+            Eq => {
+                let msa = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let msb = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                if msa >= 0 and msb >= 0 and msa != msb {
+                    map_bad = true;
+                } else if msa >= 0 and msb < 0 {
+                    bind_map_expr_schema(var sr, spec, nd.b, msa, const_vals, var_closed, var_lo, var_hi, var locals, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+                } else if msb >= 0 and msa < 0 {
+                    bind_map_expr_schema(var sr, spec, nd.a, msb, const_vals, var_closed, var_lo, var_hi, var locals, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+                }
+            },
+            Ne => {
+                let msa = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let msb = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                if msa >= 0 and msb >= 0 and msa != msb {
+                    map_bad = true;
+                } else if msa >= 0 and msb < 0 {
+                    bind_map_expr_schema(var sr, spec, nd.b, msa, const_vals, var_closed, var_lo, var_hi, var locals, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+                } else if msb >= 0 and msa < 0 {
+                    bind_map_expr_schema(var sr, spec, nd.a, msb, const_vals, var_closed, var_lo, var_hi, var locals, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+                }
+            },
+            Ite => {
+                let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let msb = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let msc = scan_expr_set_and_map(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                if msb >= 0 and msc >= 0 and msb != msc {
+                    map_bad = true;
+                } else if msb >= 0 {
+                    ms_out = msb;
+                } else if msc >= 0 {
+                    ms_out = msc;
+                }
+            },
+            LetExpr => {
+                let msa = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let rv = estimate_expr_range(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                let saved = locals.len();
+                let entry = LocalRange {
+                    name: string::from_bytes(var sr, nd.name.as_bytes()),
+                    known: rv.known,
+                    lo: rv.lo,
+                    hi: rv.hi,
+                    map_schema: msa,
+                };
+                locals.push(var sr, move entry);
+                ms_out = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                while locals.len() > saved { let _ = locals.pop(); }
+            },
+            Forall => {
+                var qlo = nd.a;
+                var qhi = nd.b;
+                var qknown = true;
+                if nd.int_val != 0 {
+                    let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                    let _ = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                    let ra = estimate_expr_range(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                    let rb = estimate_expr_range(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                    qknown = ra.known and rb.known;
+                    qlo = ra.lo;
+                    qhi = rb.hi;
+                }
+                let saved = locals.len();
+                let entry = LocalRange {
+                    name: string::from_bytes(var sr, nd.name.as_bytes()),
+                    known: qknown,
+                    lo: qlo,
+                    hi: qhi,
+                    map_schema: -1,
+                };
+                locals.push(var sr, move entry);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                while locals.len() > saved { let _ = locals.pop(); }
+            },
+            Exists => {
+                var qlo = nd.a;
+                var qhi = nd.b;
+                var qknown = true;
+                if nd.int_val != 0 {
+                    let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                    let _ = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                    let ra = estimate_expr_range(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                    let rb = estimate_expr_range(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                    qknown = ra.known and rb.known;
+                    qlo = ra.lo;
+                    qhi = rb.hi;
+                }
+                let saved = locals.len();
+                let entry = LocalRange {
+                    name: string::from_bytes(var sr, nd.name.as_bytes()),
+                    known: qknown,
+                    lo: qlo,
+                    hi: qhi,
+                    map_schema: -1,
+                };
+                locals.push(var sr, move entry);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                while locals.len() > saved { let _ = locals.pop(); }
+            },
+            Count => {
+                var qlo = nd.a;
+                var qhi = nd.b;
+                var qknown = true;
+                if nd.int_val != 0 {
+                    let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                    let _ = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                    let ra = estimate_expr_range(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                    let rb = estimate_expr_range(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                    qknown = ra.known and rb.known;
+                    qlo = ra.lo;
+                    qhi = rb.hi;
+                }
+                let saved = locals.len();
+                let entry = LocalRange {
+                    name: string::from_bytes(var sr, nd.name.as_bytes()),
+                    known: qknown,
+                    lo: qlo,
+                    hi: qhi,
+                    map_schema: -1,
+                };
+                locals.push(var sr, move entry);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                while locals.len() > saved { let _ = locals.pop(); }
+            },
+            Call => {
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k) |aid| {
+                        let _ = scan_expr_set_and_map(var sr, spec, aid, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                    }
+                    k = k + 1;
+                }
+            },
+            Match => {
+                let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                var k: i64 = 0;
+                while k < nd.c {
+                    if spec.match_arms.at(nd.b + k) |arm| {
+                        if !arm.is_wildcard {
+                            let _ = scan_expr_set_and_map(var sr, spec, arm.pat_expr, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                        }
+                        let arm_ms = scan_expr_set_and_map(var sr, spec, arm.body_expr, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                        if arm_ms >= 0 {
+                            if ms_out >= 0 and ms_out != arm_ms { map_bad = true; }
+                            ms_out = arm_ms;
+                        }
+                    }
+                    k = k + 1;
+                }
+            },
+            ForallColl => {
+                let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let saved = locals.len();
+                let entry = LocalRange { name: string::from_bytes(var sr, nd.name.as_bytes()), known: false, lo: 0, hi: 0, map_schema: -1 };
+                locals.push(var sr, move entry);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                while locals.len() > saved { let _ = locals.pop(); }
+            },
+            ExistsColl => {
+                let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let saved = locals.len();
+                let entry = LocalRange { name: string::from_bytes(var sr, nd.name.as_bytes()), known: false, lo: 0, hi: 0, map_schema: -1 };
+                locals.push(var sr, move entry);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                while locals.len() > saved { let _ = locals.pop(); }
+            },
+            CollFold => {
+                let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let saved = locals.len();
+                let e1 = LocalRange { name: string::from_bytes(var sr, nd.name.as_bytes()), known: false, lo: 0, hi: 0, map_schema: -1 };
+                let e2 = LocalRange { name: string::from_bytes(var sr, nd.enum_variant.as_bytes()), known: false, lo: 0, hi: 0, map_schema: -1 };
+                locals.push(var sr, move e1);
+                locals.push(var sr, move e2);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                while locals.len() > saved { let _ = locals.pop(); }
+            },
+            CollMap => {
+                set_has_unknown = true;
+                let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let saved = locals.len();
+                let e1 = LocalRange { name: string::from_bytes(var sr, nd.name.as_bytes()), known: false, lo: 0, hi: 0, map_schema: -1 };
+                locals.push(var sr, move e1);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                while locals.len() > saved { let _ = locals.pop(); }
+            },
+            CollFilter => {
+                let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let saved = locals.len();
+                let e1 = LocalRange { name: string::from_bytes(var sr, nd.name.as_bytes()), known: false, lo: 0, hi: 0, map_schema: -1 };
+                locals.push(var sr, move e1);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                while locals.len() > saved { let _ = locals.pop(); }
+            },
+            IntLit => {},
+            BoolLit => {},
+            EnumLit => {},
+            Sum => {},
+            SetEmpty => {},
+            _ => {
+                let _ = scan_expr_set_and_map(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let _ = scan_expr_set_and_map(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+            },
+        }
+    }
+    if ms_out >= 0 {
+        if expr_map_schema.at_mut(eid) |var slot| {
+            if slot >= 0 and slot != ms_out { map_bad = true; }
+            slot = ms_out;
+        }
+    }
+    return ms_out;
+}
+
+fn bind_map_expr_schema(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    eid: i64,
+    ms: i64,
+    const_vals: array::Array<i64>,
+    var_closed: array::Array<bool>,
+    var_lo: array::Array<i64>,
+    var_hi: array::Array<i64>,
+    var locals: array::Array<LocalRange> in sr,
+    var map_k_has: array::Array<bool>,
+    var map_k_lo: array::Array<i64>,
+    var map_k_hi: array::Array<i64>,
+    var map_v_has: array::Array<bool>,
+    var map_v_lo: array::Array<i64>,
+    var map_v_hi: array::Array<i64>,
+    var map_bad: bool,
+    var expr_map_schema: array::Array<i64>,
+    var visited_expr: array::Array<bool>,
+    depth: i64,
+) -> void {
+    if eid < 0 or ms < 0 or depth > 32 {
+        return;
+    }
+    if visited_expr.at_mut(eid) |var vs| { vs = true; }
+    if spec.exprs.at(eid) |nd| {
+        match nd.kind {
+            MapOf => {
+                if expr_map_schema.at_mut(eid) |var slot| {
+                    if slot >= 0 and slot != ms { map_bad = true; }
+                    slot = ms;
+                }
+                var k: i64 = 0;
+                while k < nd.b {
+                    if spec.expr_lists.get(nd.a + k * 2) |ke| {
+                        let kr = estimate_expr_range_arith(var sr, spec, ke, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                        if kr.known {
+                            var has = false;
+                            var klo: i64 = 0;
+                            var khi: i64 = 0;
+                            if map_k_has.get(ms) |h| { has = h; }
+                            if map_k_lo.get(ms) |v| { klo = v; }
+                            if map_k_hi.get(ms) |v| { khi = v; }
+                            range_merge_into(var has, var klo, var khi, kr.lo, kr.hi);
+                            if map_k_has.at_mut(ms) |var s| { s = has; }
+                            if map_k_lo.at_mut(ms) |var s| { s = klo; }
+                            if map_k_hi.at_mut(ms) |var s| { s = khi; }
+                        }
+                    }
+                    if spec.expr_lists.get(nd.a + k * 2 + 1) |ve| {
+                        let vr = estimate_expr_range_arith(var sr, spec, ve, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                        if vr.known {
+                            var has = false;
+                            var vlo: i64 = 0;
+                            var vhi: i64 = 0;
+                            if map_v_has.get(ms) |h| { has = h; }
+                            if map_v_lo.get(ms) |v| { vlo = v; }
+                            if map_v_hi.get(ms) |v| { vhi = v; }
+                            range_merge_into(var has, var vlo, var vhi, vr.lo, vr.hi);
+                            if map_v_has.at_mut(ms) |var s| { s = has; }
+                            if map_v_lo.at_mut(ms) |var s| { s = vlo; }
+                            if map_v_hi.at_mut(ms) |var s| { s = vhi; }
+                        }
+                    }
+                    k = k + 1;
+                }
+            },
+            MapEmpty => {
+                if expr_map_schema.at_mut(eid) |var slot| {
+                    if slot >= 0 and slot != ms { map_bad = true; }
+                    slot = ms;
+                }
+                let vr = estimate_expr_range_arith(var sr, spec, nd.a, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                if vr.known {
+                    var has = false;
+                    var vlo: i64 = 0;
+                    var vhi: i64 = 0;
+                    if map_v_has.get(ms) |h| { has = h; }
+                    if map_v_lo.get(ms) |v| { vlo = v; }
+                    if map_v_hi.get(ms) |v| { vhi = v; }
+                    range_merge_into(var has, var vlo, var vhi, vr.lo, vr.hi);
+                    if map_v_has.at_mut(ms) |var s| { s = has; }
+                    if map_v_lo.at_mut(ms) |var s| { s = vlo; }
+                    if map_v_hi.at_mut(ms) |var s| { s = vhi; }
+                }
+            },
+            MapPartialEmpty => {
+                if expr_map_schema.at_mut(eid) |var slot| {
+                    if slot >= 0 and slot != ms { map_bad = true; }
+                    slot = ms;
+                }
+            },
+            MapSet => {
+                if expr_map_schema.at_mut(eid) |var slot| {
+                    if slot >= 0 and slot != ms { map_bad = true; }
+                    slot = ms;
+                }
+                bind_map_expr_schema(var sr, spec, nd.a, ms, const_vals, var_closed, var_lo, var_hi, var locals, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                let kr = estimate_expr_range_arith(var sr, spec, nd.b, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                let vr = estimate_expr_range_arith(var sr, spec, nd.c, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                if kr.known {
+                    var has = false;
+                    var klo: i64 = 0;
+                    var khi: i64 = 0;
+                    if map_k_has.get(ms) |h| { has = h; }
+                    if map_k_lo.get(ms) |v| { klo = v; }
+                    if map_k_hi.get(ms) |v| { khi = v; }
+                    range_merge_into(var has, var klo, var khi, kr.lo, kr.hi);
+                    if map_k_has.at_mut(ms) |var s| { s = has; }
+                    if map_k_lo.at_mut(ms) |var s| { s = klo; }
+                    if map_k_hi.at_mut(ms) |var s| { s = khi; }
+                }
+                if vr.known {
+                    var has = false;
+                    var vlo: i64 = 0;
+                    var vhi: i64 = 0;
+                    if map_v_has.get(ms) |h| { has = h; }
+                    if map_v_lo.get(ms) |v| { vlo = v; }
+                    if map_v_hi.get(ms) |v| { vhi = v; }
+                    range_merge_into(var has, var vlo, var vhi, vr.lo, vr.hi);
+                    if map_v_has.at_mut(ms) |var s| { s = has; }
+                    if map_v_lo.at_mut(ms) |var s| { s = vlo; }
+                    if map_v_hi.at_mut(ms) |var s| { s = vhi; }
+                }
+            },
+            Ite => {
+                bind_map_expr_schema(var sr, spec, nd.b, ms, const_vals, var_closed, var_lo, var_hi, var locals, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                bind_map_expr_schema(var sr, spec, nd.c, ms, const_vals, var_closed, var_lo, var_hi, var locals, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+            },
+            LetExpr => {
+                bind_map_expr_schema(var sr, spec, nd.b, ms, const_vals, var_closed, var_lo, var_hi, var locals, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+            },
+            Match => {
+                var k: i64 = 0;
+                while k < nd.c {
+                    if spec.match_arms.at(nd.b + k) |arm| {
+                        bind_map_expr_schema(var sr, spec, arm.body_expr, ms, const_vals, var_closed, var_lo, var_hi, var locals, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                    }
+                    k = k + 1;
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn set_assign_is_simple_self_op(spec: ast::Spec, eid: i64, target_vi: i64) -> bool {
+    if spec.exprs.at(eid) |nd| {
+        if nd.kind == ast::ExprKind::SetEmpty {
+            return true;
+        }
+        if nd.kind == ast::ExprKind::SetAdd or nd.kind == ast::ExprKind::SetRemove {
+            let sub_vi = inv_var_from_expr(spec, nd.a);
+            if sub_vi == target_vi {
+                return true;
+            }
+            return set_assign_is_simple_self_op(spec, nd.a, target_vi);
+        }
+        if nd.kind == ast::ExprKind::VarRef or nd.kind == ast::ExprKind::Index {
+            return ast::find_var(spec, nd.name.as_bytes()) == target_vi;
+        }
+    }
+    return false;
+}
+
+fn scan_stmt_set_and_map(
+    var sr: mem::Region,
+    spec: ast::Spec,
+    sid: i64,
+    const_vals: array::Array<i64>,
+    var_closed: array::Array<bool>,
+    var_lo: array::Array<i64>,
+    var_hi: array::Array<i64>,
+    var_map_schema: array::Array<i64>,
+    var locals: array::Array<LocalRange> in sr,
+    var set_has_global: bool,
+    var set_g_lo: i64,
+    var set_g_hi: i64,
+    var set_has_unknown: bool,
+    var set_var_has: array::Array<bool>,
+    var set_var_lo: array::Array<i64>,
+    var set_var_hi: array::Array<i64>,
+    var set_var_wide: array::Array<bool>,
+    var map_k_has: array::Array<bool>,
+    var map_k_lo: array::Array<i64>,
+    var map_k_hi: array::Array<i64>,
+    var map_v_has: array::Array<bool>,
+    var map_v_lo: array::Array<i64>,
+    var map_v_hi: array::Array<i64>,
+    var map_bad: bool,
+    var expr_map_schema: array::Array<i64>,
+    var visited_expr: array::Array<bool>,
+    depth: i64,
+) -> void {
+    if sid < 0 or depth > 32 {
+        return;
+    }
+    if spec.stmts.at(sid) |st| {
+        match st.kind {
+            Require => {
+                let _ = scan_expr_set_and_map(var sr, spec, st.expr_id, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+            },
+            Assert => {
+                let _ = scan_expr_set_and_map(var sr, spec, st.expr_id, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+            },
+            LetBind => {
+                let ms = scan_expr_set_and_map(var sr, spec, st.expr_id, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+                let rv = estimate_expr_range(var sr, spec, st.expr_id, const_vals, var_closed, var_lo, var_hi, var locals, 0);
+                let entry = LocalRange {
+                    name: string::from_bytes(var sr, st.target_var.as_bytes()),
+                    known: rv.known,
+                    lo: rv.lo,
+                    hi: rv.hi,
+                    map_schema: ms,
+                };
+                locals.push(var sr, move entry);
+            },
+            Assign => {
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                if vi >= 0 {
+                    if var_map_schema.get(vi) |tms| {
+                        if tms >= 0 {
+                            bind_map_expr_schema(var sr, spec, st.expr_id, tms, const_vals, var_closed, var_lo, var_hi, var locals, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+                        }
+                    }
+                    if spec.vars.at(vi) |vd| {
+                        if vd.ty == ast::ValType::SetInt and !set_assign_is_simple_self_op(spec, st.expr_id, vi) {
+                            if set_var_wide.at_mut(vi) |var w| { w = true; }
+                        }
+                    }
+                }
+                let rms = scan_expr_set_and_map(var sr, spec, st.expr_id, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+                if vi >= 0 {
+                    if var_map_schema.get(vi) |tms| {
+                        if tms >= 0 and rms >= 0 and tms != rms { map_bad = true; }
+                        if tms >= 0 and rms < 0 { map_bad = true; }
+                    }
+                }
+            },
+            AssignIndex => {
+                let _ = scan_expr_set_and_map(var sr, spec, st.index_expr, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+                let vi = ast::find_var(spec, st.target_var.as_bytes());
+                if vi >= 0 {
+                    if var_map_schema.get(vi) |tms| {
+                        if tms >= 0 {
+                            bind_map_expr_schema(var sr, spec, st.expr_id, tms, const_vals, var_closed, var_lo, var_hi, var locals, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+                        }
+                    }
+                    if spec.vars.at(vi) |vd| {
+                        if vd.ty == ast::ValType::SetInt and !set_assign_is_simple_self_op(spec, st.expr_id, vi) {
+                            if set_var_wide.at_mut(vi) |var w| { w = true; }
+                        }
+                    }
+                }
+                let rms = scan_expr_set_and_map(var sr, spec, st.expr_id, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+                if vi >= 0 {
+                    if var_map_schema.get(vi) |tms| {
+                        if tms >= 0 and rms >= 0 and tms != rms { map_bad = true; }
+                        if tms >= 0 and rms < 0 { map_bad = true; }
+                    }
+                }
+            },
+            IfBranch => {
+                let _ = scan_expr_set_and_map(var sr, spec, st.expr_id, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+                let saved = locals.len();
+                var k: i64 = 0;
+                while k < st.then_len {
+                    if spec.stmt_lists.get(st.then_start + k) |sub_id| {
+                        scan_stmt_set_and_map(var sr, spec, sub_id, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                while locals.len() > saved { let _ = locals.pop(); }
+                k = 0;
+                while k < st.else_len {
+                    if spec.stmt_lists.get(st.else_start + k) |sub_id| {
+                        scan_stmt_set_and_map(var sr, spec, sub_id, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, depth + 1);
+                    }
+                    k = k + 1;
+                }
+                while locals.len() > saved { let _ = locals.pop(); }
+            },
+            CallAction => {
+                var k: i64 = 0;
+                while k < st.then_len {
+                    if spec.expr_lists.get(st.then_start + k) |aid| {
+                        let _ = scan_expr_set_and_map(var sr, spec, aid, const_vals, var_closed, var_lo, var_hi, var_map_schema, var locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var expr_map_schema, var visited_expr, 0);
+                    }
+                    k = k + 1;
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+pub fn analyze_state_layout(
+    var r: mem::Region,
+    spec: ast::Spec,
+    mutant_idx: i64,
+    const_vals: array::Array<i64>,
+    init_states: array::Array<array::Array<i64>>,
+    init_heap: ValHeap,
+) -> StateLayout {
+    if spec.vars.len() == 0 or init_states.len() == 0 {
+        return unsupported_layout(var r);
+    }
+
+    var ci: i64 = 0;
+    while spec.consts.at(ci) |cd| {
+        if !is_scalar_val_type(cd.ty) {
+            return unsupported_layout(var r);
+        }
+        ci = ci + 1;
+    }
+
+    var has_sets = false;
+    var has_maps = false;
+    var has_enum_sets = false;
+    var vi: i64 = 0;
+    while spec.vars.at(vi) |vd| {
+        if !is_supported_var_type(spec, vd) {
+            return unsupported_layout(var r);
+        }
+        if vd.ty == ast::ValType::SetInt {
+            has_sets = true;
+            let et = ast::set_elem_type(spec, vd.enum_idx);
+            if et.ty == ast::ValType::Enum {
+                has_enum_sets = true;
+            }
+        }
+        if vd.ty == ast::ValType::MapInt {
+            has_maps = true;
+        }
+        vi = vi + 1;
+    }
+
+    var di: i64 = 0;
+    while spec.defs.at(di) |dd| {
+        if !is_scalar_val_type(dd.ret_ty) and dd.ret_ty != ast::ValType::SetInt {
+            return unsupported_layout(var r);
+        }
+        var pi: i64 = 0;
+        while dd.params.at(pi) |pm| {
+            if !is_scalar_val_type(pm.ty) and pm.ty != ast::ValType::SetInt {
+                return unsupported_layout(var r);
+            }
+            pi = pi + 1;
+        }
+        if !expr_uses_only_supported(spec, dd.body_expr, 0) {
+            return unsupported_layout(var r);
+        }
+        di = di + 1;
+    }
+
+    var ii: i64 = 0;
+    while spec.invariants.at(ii) |inv| {
+        if !expr_uses_only_supported(spec, inv.expr_id, 0) {
+            return unsupported_layout(var r);
+        }
+        ii = ii + 1;
+    }
+    var ri: i64 = 0;
+    while spec.reaches.at(ri) |rc| {
+        if !expr_uses_only_supported(spec, rc.expr_id, 0) {
+            return unsupported_layout(var r);
+        }
+        ri = ri + 1;
+    }
+    var li: i64 = 0;
+    while spec.liveness.at(li) |lv| {
+        if lv.kind != ast::LivenessKind::NoDeadlock {
+            if !expr_uses_only_supported(spec, lv.cond_a, 0) {
+                return unsupported_layout(var r);
+            }
+            if lv.kind == ast::LivenessKind::LeadsTo and !expr_uses_only_supported(spec, lv.cond_b, 0) {
+                return unsupported_layout(var r);
+            }
+        }
+        li = li + 1;
+    }
+
+    var ai: i64 = 0;
+    while spec.actions.at(ai) |act| {
+        let ov_pos = find_mutant_action_override(spec, mutant_idx, act.name.as_bytes());
+        if ov_pos >= 0 and mutant_idx >= 0 {
+            if spec.mutants.at(mutant_idx) |mut_decl| {
+                if mut_decl.override_actions.at(ov_pos) |oa| {
+                    var pi: i64 = 0;
+                    while oa.params.at(pi) |pm| {
+                        if !is_scalar_val_type(pm.ty) { return unsupported_layout(var r); }
+                        pi = pi + 1;
+                    }
+                    if !stmt_slice_supported(spec, oa.stmt_ids, 0) { return unsupported_layout(var r); }
+                }
+            }
+        } else {
+            var pi: i64 = 0;
+            while act.params.at(pi) |pm| {
+                if !is_scalar_val_type(pm.ty) { return unsupported_layout(var r); }
+                pi = pi + 1;
+            }
+            if !stmt_slice_supported(spec, act.stmt_ids, 0) { return unsupported_layout(var r); }
+        }
+        ai = ai + 1;
+    }
+
+    let nvars = spec.vars.len();
+    let total_slots = ast::total_state_slots(spec);
+    let nexprs = spec.exprs.len();
+
+    var expr_map_schema = array::with_capacity<i64>(var r, nexprs);
+    var map_schemas = array::new<MapSchema>(var r);
+    var slots = array::with_capacity<SlotLayout>(var r, total_slots);
+    var words_used: i64 = 0;
+    var total_bits: i64 = 0;
+    var final_set_base: i64 = 0;
+    var layout_ok = true;
+
+    region sr(mem::page_backing()) {
+        var sr_expr_map_schema = array::with_capacity<i64>(var sr, nexprs);
+        var ei: i64 = 0;
+        while ei < nexprs {
+            sr_expr_map_schema.push(var sr, -1);
+            ei = ei + 1;
+        }
+        var init_has = array::with_capacity<bool>(var sr, nvars);
+        var init_lo = array::with_capacity<i64>(var sr, nvars);
+        var init_hi = array::with_capacity<i64>(var sr, nvars);
+        var rhs_closed = array::with_capacity<bool>(var sr, nvars);
+        var rhs_lo = array::with_capacity<i64>(var sr, nvars);
+        var rhs_hi = array::with_capacity<i64>(var sr, nvars);
+        var inv_has_lo = array::with_capacity<bool>(var sr, nvars);
+        var inv_lo = array::with_capacity<i64>(var sr, nvars);
+        var inv_has_hi = array::with_capacity<bool>(var sr, nvars);
+        var inv_hi = array::with_capacity<i64>(var sr, nvars);
+
+        var set_var_has = array::with_capacity<bool>(var sr, nvars);
+        var set_var_lo = array::with_capacity<i64>(var sr, nvars);
+        var set_var_hi = array::with_capacity<i64>(var sr, nvars);
+        var set_var_wide = array::with_capacity<bool>(var sr, nvars);
+
+        var var_map_schema = array::with_capacity<i64>(var sr, nvars);
+        var map_var_idx = array::new<i64>(var sr);
+        var map_has_init = array::new<bool>(var sr);
+        var map_partial = array::new<bool>(var sr);
+        var map_default = array::new<i64>(var sr);
+        var map_k_has = array::new<bool>(var sr);
+        var map_k_lo = array::new<i64>(var sr);
+        var map_k_hi = array::new<i64>(var sr);
+        var map_v_has = array::new<bool>(var sr);
+        var map_v_lo = array::new<i64>(var sr);
+        var map_v_hi = array::new<i64>(var sr);
+
+        var set_has_global = false;
+        var set_g_lo: i64 = 0;
+        var set_g_hi: i64 = 0;
+        var set_has_unknown = false;
+        var map_bad = false;
+
+        vi = 0;
+        while spec.vars.at(vi) |vd| {
+            init_has.push(var sr, false);
+            init_lo.push(var sr, 0);
+            init_hi.push(var sr, 0);
+            rhs_closed.push(var sr, false);
+            rhs_lo.push(var sr, 0);
+            rhs_hi.push(var sr, 0);
+            inv_has_lo.push(var sr, false);
+            inv_lo.push(var sr, 0);
+            inv_has_hi.push(var sr, false);
+            inv_hi.push(var sr, 0);
+            set_var_has.push(var sr, false);
+            set_var_lo.push(var sr, 0);
+            set_var_hi.push(var sr, 0);
+            set_var_wide.push(var sr, false);
+            if vd.ty == ast::ValType::MapInt {
+                let ms_id = map_var_idx.len();
+                var_map_schema.push(var sr, ms_id);
+                map_var_idx.push(var sr, vi);
+                map_has_init.push(var sr, false);
+                map_partial.push(var sr, true);
+                map_default.push(var sr, 0);
+                map_k_has.push(var sr, false);
+                map_k_lo.push(var sr, 0);
+                map_k_hi.push(var sr, 0);
+                map_v_has.push(var sr, false);
+                map_v_lo.push(var sr, 0);
+                map_v_hi.push(var sr, 0);
+            } else {
+                var_map_schema.push(var sr, -1);
+            }
+            vi = vi + 1;
+        }
+
+        var si: i64 = 0;
+        while init_states.at(si) |st| {
+            var off: i64 = 0;
+            vi = 0;
+            while spec.vars.at(vi) |vd| {
+                let cnt = ast::var_slot_count(vd);
+                var k: i64 = 0;
+                while k < cnt {
+                    var v: i64 = 0;
+                    if st.get(off + k) |vv| { v = vv; }
+                    if vd.ty == ast::ValType::Int or vd.ty == ast::ValType::Bool or vd.ty == ast::ValType::Enum {
+                        var h = false;
+                        var lo: i64 = 0;
+                        var hi: i64 = 0;
+                        if init_has.get(vi) |ih| { h = ih; }
+                        if init_lo.get(vi) |il| { lo = il; }
+                        if init_hi.get(vi) |ihv| { hi = ihv; }
+                        range_merge_into(var h, var lo, var hi, v, v);
+                        if init_has.at_mut(vi) |var s| { s = h; }
+                        if init_lo.at_mut(vi) |var s| { s = lo; }
+                        if init_hi.at_mut(vi) |var s| { s = hi; }
+                    } else if vd.ty == ast::ValType::SetInt {
+                        if v >= 0 and v < init_heap.kinds.len() {
+                            if init_heap.sub_idx.get(v) |ssub| {
+                                if init_heap.sets.at(ssub) |sv| {
+                                    var ei2: i64 = 0;
+                                    while sv.elems.get(ei2) |ev| {
+                                        range_merge_into(var set_has_global, var set_g_lo, var set_g_hi, ev, ev);
+                                        var sh = false;
+                                        var slo: i64 = 0;
+                                        var shi: i64 = 0;
+                                        if set_var_has.get(vi) |h| { sh = h; }
+                                        if set_var_lo.get(vi) |l| { slo = l; }
+                                        if set_var_hi.get(vi) |h2| { shi = h2; }
+                                        range_merge_into(var sh, var slo, var shi, ev, ev);
+                                        if set_var_has.at_mut(vi) |var s| { s = sh; }
+                                        if set_var_lo.at_mut(vi) |var s| { s = slo; }
+                                        if set_var_hi.at_mut(vi) |var s| { s = shi; }
+                                        ei2 = ei2 + 1;
+                                    }
+                                }
+                            }
+                        } else {
+                            layout_ok = false;
+                        }
+                    } else if vd.ty == ast::ValType::MapInt {
+                        var ms: i64 = -1;
+                        if var_map_schema.get(vi) |m| { ms = m; }
+                        if ms >= 0 and v >= 0 and v < init_heap.kinds.len() {
+                            if init_heap.sub_idx.get(v) |msub| {
+                                if init_heap.maps.at(msub) |mv| {
+                                    var mhi = false;
+                                    if map_has_init.get(ms) |h| { mhi = h; }
+                                    if !mhi {
+                                        if map_has_init.at_mut(ms) |var s| { s = true; }
+                                        if map_partial.at_mut(ms) |var s| { s = mv.partial; }
+                                        if map_default.at_mut(ms) |var s| { s = mv.default_val; }
+                                    } else {
+                                        var prev_p = true;
+                                        var prev_d: i64 = 0;
+                                        if map_partial.get(ms) |p| { prev_p = p; }
+                                        if map_default.get(ms) |d| { prev_d = d; }
+                                        if prev_p != mv.partial or (!mv.partial and prev_d != mv.default_val) {
+                                            map_bad = true;
+                                        }
+                                    }
+                                    if !mv.partial {
+                                        var vh = false;
+                                        var vlo: i64 = 0;
+                                        var vhi: i64 = 0;
+                                        if map_v_has.get(ms) |h| { vh = h; }
+                                        if map_v_lo.get(ms) |l| { vlo = l; }
+                                        if map_v_hi.get(ms) |h2| { vhi = h2; }
+                                        range_merge_into(var vh, var vlo, var vhi, mv.default_val, mv.default_val);
+                                        if map_v_has.at_mut(ms) |var s| { s = vh; }
+                                        if map_v_lo.at_mut(ms) |var s| { s = vlo; }
+                                        if map_v_hi.at_mut(ms) |var s| { s = vhi; }
+                                    }
+                                    var me_i: i64 = 0;
+                                    while mv.entries.get(me_i) |ent| {
+                                        var kh = false;
+                                        var klo: i64 = 0;
+                                        var khi: i64 = 0;
+                                        if map_k_has.get(ms) |h| { kh = h; }
+                                        if map_k_lo.get(ms) |l| { klo = l; }
+                                        if map_k_hi.get(ms) |h2| { khi = h2; }
+                                        range_merge_into(var kh, var klo, var khi, ent.key, ent.key);
+                                        if map_k_has.at_mut(ms) |var s| { s = kh; }
+                                        if map_k_lo.at_mut(ms) |var s| { s = klo; }
+                                        if map_k_hi.at_mut(ms) |var s| { s = khi; }
+
+                                        var vh = false;
+                                        var vlo: i64 = 0;
+                                        var vhi: i64 = 0;
+                                        if map_v_has.get(ms) |h| { vh = h; }
+                                        if map_v_lo.get(ms) |l| { vlo = l; }
+                                        if map_v_hi.get(ms) |h2| { vhi = h2; }
+                                        range_merge_into(var vh, var vlo, var vhi, ent.val, ent.val);
+                                        if map_v_has.at_mut(ms) |var s| { s = vh; }
+                                        if map_v_lo.at_mut(ms) |var s| { s = vlo; }
+                                        if map_v_hi.at_mut(ms) |var s| { s = vhi; }
+                                        me_i = me_i + 1;
+                                    }
+                                }
+                            }
+                        } else {
+                            map_bad = true;
+                        }
+                    }
+                    k = k + 1;
+                }
+                off = off + cnt;
+                vi = vi + 1;
+            }
+            si = si + 1;
+        }
+
+        vi = 0;
+        while spec.vars.at(vi) |vd| {
+            if vd.ty == ast::ValType::Bool {
+                if rhs_closed.at_mut(vi) |var s| { s = true; }
+                if rhs_lo.at_mut(vi) |var s| { s = 0; }
+                if rhs_hi.at_mut(vi) |var s| { s = 1; }
+            } else if vd.ty == ast::ValType::Enum {
+                var nv: i64 = 1;
+                if spec.enums.at(vd.enum_idx) |ed| { nv = ed.variants.len(); }
+                if rhs_closed.at_mut(vi) |var s| { s = true; }
+                if rhs_lo.at_mut(vi) |var s| { s = 0; }
+                if rhs_hi.at_mut(vi) |var s| { s = if nv > 0 { nv - 1 } else { 0 }; }
+            } else if vd.ty == ast::ValType::Int {
+                var ih = false;
+                var il: i64 = 0;
+                var ihi: i64 = 0;
+                if init_has.get(vi) |h| { ih = h; }
+                if init_lo.get(vi) |l| { il = l; }
+                if init_hi.get(vi) |h| { ihi = h; }
+                if rhs_closed.at_mut(vi) |var s| { s = ih; }
+                if rhs_lo.at_mut(vi) |var s| { s = il; }
+                if rhs_hi.at_mut(vi) |var s| { s = ihi; }
+            }
+            vi = vi + 1;
+        }
+
+        var iter: i64 = 0;
+        var changed = true;
+        while changed and iter < 8 {
+            changed = false;
+            ai = 0;
+            while spec.actions.at(ai) |act| {
+                let ov_pos = find_mutant_action_override(spec, mutant_idx, act.name.as_bytes());
+                var locals = array::new<LocalRange>(var sr);
+                if ov_pos >= 0 and mutant_idx >= 0 {
+                    if spec.mutants.at(mutant_idx) |mut_decl| {
+                        if mut_decl.override_actions.at(ov_pos) |oa| {
+                            var pi: i64 = 0;
+                            while oa.params.at(pi) |pm| {
+                                let pr = param_domain_range(spec, pm, const_vals);
+                                let lr = LocalRange { name: string::from_bytes(var sr, pm.name.as_bytes()), known: pr.known, lo: pr.lo, hi: pr.hi, map_schema: -1 };
+                                locals.push(var sr, move lr);
+                                pi = pi + 1;
+                            }
+                            var sti: i64 = 0;
+                            while oa.stmt_ids.get(sti) |sid| {
+                                propagate_stmt_rhs_bounds(var sr, spec, sid, const_vals, var rhs_closed, var rhs_lo, var rhs_hi, var locals, var changed, 0);
+                                sti = sti + 1;
+                            }
+                        }
+                    }
+                } else {
+                    var pi: i64 = 0;
+                    while act.params.at(pi) |pm| {
+                        let pr = param_domain_range(spec, pm, const_vals);
+                        let lr = LocalRange { name: string::from_bytes(var sr, pm.name.as_bytes()), known: pr.known, lo: pr.lo, hi: pr.hi, map_schema: -1 };
+                        locals.push(var sr, move lr);
+                        pi = pi + 1;
+                    }
+                    var sti: i64 = 0;
+                    while act.stmt_ids.get(sti) |sid| {
+                        propagate_stmt_rhs_bounds(var sr, spec, sid, const_vals, var rhs_closed, var rhs_lo, var rhs_hi, var locals, var changed, 0);
+                        sti = sti + 1;
+                    }
+                }
+                ai = ai + 1;
+            }
+            iter = iter + 1;
+        }
+
+        ii = 0;
+        while spec.invariants.at(ii) |inv| {
+            if !inv.has_prime {
+                scan_invariant_bounds_rec(spec, inv.expr_id, const_vals, var inv_has_lo, var inv_lo, var inv_has_hi, var inv_hi, 0);
+            }
+            ii = ii + 1;
+        }
+
+        var eff_closed = array::with_capacity<bool>(var sr, nvars);
+        var eff_lo = array::with_capacity<i64>(var sr, nvars);
+        var eff_hi = array::with_capacity<i64>(var sr, nvars);
+        vi = 0;
+        while spec.vars.at(vi) |vd| {
+            if vd.ty == ast::ValType::Int {
+                var rc = false;
+                var rlo: i64 = 0;
+                var rhi: i64 = 0;
+                if rhs_closed.get(vi) |c| { rc = c; }
+                if rhs_lo.get(vi) |v| { rlo = v; }
+                if rhs_hi.get(vi) |v| { rhi = v; }
+                var ih = false;
+                var ilo: i64 = 0;
+                var ihi: i64 = 0;
+                if init_has.get(vi) |h| { ih = h; }
+                if init_lo.get(vi) |v| { ilo = v; }
+                if init_hi.get(vi) |v| { ihi = v; }
+                if rc {
+                    var lo = rlo;
+                    var hi = rhi;
+                    if ih {
+                        if ilo < lo { lo = ilo; }
+                        if ihi > hi { hi = ihi; }
+                    }
+                    eff_closed.push(var sr, true);
+                    eff_lo.push(var sr, lo);
+                    eff_hi.push(var sr, hi);
+                } else {
+                    var hl = false;
+                    var hh = false;
+                    var vlo: i64 = 0;
+                    var vhi: i64 = 0;
+                    if inv_has_lo.get(vi) |b| { hl = b; }
+                    if inv_has_hi.get(vi) |b| { hh = b; }
+                    if inv_lo.get(vi) |v| { vlo = v; }
+                    if inv_hi.get(vi) |v| { vhi = v; }
+                    if hl and hh and vlo <= vhi {
+                        if ih {
+                            if ilo < vlo { vlo = ilo; }
+                            if ihi > vhi { vhi = ihi; }
+                        }
+                        eff_closed.push(var sr, true);
+                        eff_lo.push(var sr, vlo);
+                        eff_hi.push(var sr, vhi);
+                    } else {
+                        eff_closed.push(var sr, false);
+                        eff_lo.push(var sr, 0);
+                        eff_hi.push(var sr, 0);
+                    }
+                }
+            } else {
+                var rc = false;
+                var rlo: i64 = 0;
+                var rhi: i64 = 0;
+                if rhs_closed.get(vi) |c| { rc = c; }
+                if rhs_lo.get(vi) |v| { rlo = v; }
+                if rhs_hi.get(vi) |v| { rhi = v; }
+                eff_closed.push(var sr, rc);
+                eff_lo.push(var sr, rlo);
+                eff_hi.push(var sr, rhi);
+            }
+            vi = vi + 1;
+        }
+
+        var empty_locals = array::new<LocalRange>(var sr);
+        var visited_expr = array::with_capacity<bool>(var sr, nexprs);
+        var vei: i64 = 0;
+        while vei < nexprs {
+            visited_expr.push(var sr, false);
+            vei = vei + 1;
+        }
+        var iei: i64 = 0;
+        while spec.init_exprs.get(iei) |eid| {
+            let _ = scan_expr_set_and_map(var sr, spec, eid, const_vals, eff_closed, eff_lo, eff_hi, var_map_schema, var empty_locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var sr_expr_map_schema, var visited_expr, 0);
+            iei = iei + 1;
+        }
+        ii = 0;
+        while spec.invariants.at(ii) |inv| {
+            let _ = scan_expr_set_and_map(var sr, spec, inv.expr_id, const_vals, eff_closed, eff_lo, eff_hi, var_map_schema, var empty_locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var sr_expr_map_schema, var visited_expr, 0);
+            ii = ii + 1;
+        }
+        ri = 0;
+        while spec.reaches.at(ri) |rc| {
+            let _ = scan_expr_set_and_map(var sr, spec, rc.expr_id, const_vals, eff_closed, eff_lo, eff_hi, var_map_schema, var empty_locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var sr_expr_map_schema, var visited_expr, 0);
+            ri = ri + 1;
+        }
+        li = 0;
+        while spec.liveness.at(li) |lv| {
+            if lv.kind != ast::LivenessKind::NoDeadlock {
+                let _ = scan_expr_set_and_map(var sr, spec, lv.cond_a, const_vals, eff_closed, eff_lo, eff_hi, var_map_schema, var empty_locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var sr_expr_map_schema, var visited_expr, 0);
+                if lv.kind == ast::LivenessKind::LeadsTo {
+                    let _ = scan_expr_set_and_map(var sr, spec, lv.cond_b, const_vals, eff_closed, eff_lo, eff_hi, var_map_schema, var empty_locals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var sr_expr_map_schema, var visited_expr, 0);
+                }
+            }
+            li = li + 1;
+        }
+        di = 0;
+        while spec.defs.at(di) |dd| {
+            var dlocals = array::new<LocalRange>(var sr);
+            var pi: i64 = 0;
+            while dd.params.at(pi) |pm| {
+                let lr = LocalRange { name: string::from_bytes(var sr, pm.name.as_bytes()), known: false, lo: 0, hi: 0, map_schema: -1 };
+                dlocals.push(var sr, move lr);
+                pi = pi + 1;
+            }
+            let _ = scan_expr_set_and_map(var sr, spec, dd.body_expr, const_vals, eff_closed, eff_lo, eff_hi, var_map_schema, var dlocals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var sr_expr_map_schema, var visited_expr, 0);
+            di = di + 1;
+        }
+        ai = 0;
+        while spec.actions.at(ai) |act| {
+            let ov_pos = find_mutant_action_override(spec, mutant_idx, act.name.as_bytes());
+            var alocals = array::new<LocalRange>(var sr);
+            if ov_pos >= 0 and mutant_idx >= 0 {
+                if spec.mutants.at(mutant_idx) |mut_decl| {
+                    if mut_decl.override_actions.at(ov_pos) |oa| {
+                        var pi: i64 = 0;
+                        while oa.params.at(pi) |pm| {
+                            let pr = param_domain_range(spec, pm, const_vals);
+                            let lr = LocalRange { name: string::from_bytes(var sr, pm.name.as_bytes()), known: pr.known, lo: pr.lo, hi: pr.hi, map_schema: -1 };
+                            alocals.push(var sr, move lr);
+                            pi = pi + 1;
+                        }
+                        var sti: i64 = 0;
+                        while oa.stmt_ids.get(sti) |sid| {
+                            scan_stmt_set_and_map(var sr, spec, sid, const_vals, eff_closed, eff_lo, eff_hi, var_map_schema, var alocals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var sr_expr_map_schema, var visited_expr, 0);
+                            sti = sti + 1;
+                        }
+                    }
+                }
+            } else {
+                var pi: i64 = 0;
+                while act.params.at(pi) |pm| {
+                    let pr = param_domain_range(spec, pm, const_vals);
+                    let lr = LocalRange { name: string::from_bytes(var sr, pm.name.as_bytes()), known: pr.known, lo: pr.lo, hi: pr.hi, map_schema: -1 };
+                    alocals.push(var sr, move lr);
+                    pi = pi + 1;
+                }
+                var sti: i64 = 0;
+                while act.stmt_ids.get(sti) |sid| {
+                    scan_stmt_set_and_map(var sr, spec, sid, const_vals, eff_closed, eff_lo, eff_hi, var_map_schema, var alocals, var set_has_global, var set_g_lo, var set_g_hi, var set_has_unknown, var set_var_has, var set_var_lo, var set_var_hi, var set_var_wide, var map_k_has, var map_k_lo, var map_k_hi, var map_v_has, var map_v_lo, var map_v_hi, var map_bad, var sr_expr_map_schema, var visited_expr, 0);
+                    sti = sti + 1;
+                }
+            }
+            ai = ai + 1;
+        }
+
+        if map_bad {
+            layout_ok = false;
+        }
+
+        if layout_ok and has_maps {
+            var mi: i64 = 0;
+            while map_var_idx.get(mi) |mvi| {
+                if spec.vars.at(mvi) |vd| {
+                    let kt = ast::map_key_type(spec, vd.enum_idx);
+                    let vt = ast::map_val_type(spec, vd.enum_idx);
+                    var m_partial = true;
+                    var m_def: i64 = 0;
+                    if map_partial.get(mi) |p| { m_partial = p; }
+                    if map_default.get(mi) |d| { m_def = d; }
+
+                    var klo: i64 = 0;
+                    var khi: i64 = 0;
+                    var kh = false;
+                    if map_k_has.get(mi) |h| { kh = h; }
+                    if map_k_lo.get(mi) |l| { klo = l; }
+                    if map_k_hi.get(mi) |h| { khi = h; }
+                    if kt.ty == ast::ValType::Bool {
+                        klo = 0;
+                        khi = 1;
+                        kh = true;
+                    } else if kt.ty == ast::ValType::Enum {
+                        var nv: i64 = 1;
+                        if spec.enums.at(kt.type_idx) |ed| { nv = ed.variants.len(); }
+                        klo = 0;
+                        khi = if nv > 0 { nv - 1 } else { 0 };
+                        kh = true;
+                    } else if !kh {
+                        layout_ok = false;
+                    }
+
+                    var vlo: i64 = 0;
+                    var vhi: i64 = 0;
+                    var vh = false;
+                    if map_v_has.get(mi) |h| { vh = h; }
+                    if map_v_lo.get(mi) |l| { vlo = l; }
+                    if map_v_hi.get(mi) |h| { vhi = h; }
+                    if vt.ty == ast::ValType::Bool {
+                        vlo = 0;
+                        vhi = 1;
+                        vh = true;
+                    } else if vt.ty == ast::ValType::Enum {
+                        var nv: i64 = 1;
+                        if spec.enums.at(vt.type_idx) |ed| { nv = ed.variants.len(); }
+                        vlo = 0;
+                        vhi = if nv > 0 { nv - 1 } else { 0 };
+                        vh = true;
+                    } else if !vh {
+                        layout_ok = false;
+                    }
+
+                    if layout_ok {
+                        if khi < klo or ast::range_too_wide(klo, khi, 63) {
+                            layout_ok = false;
+                        } else if vhi < vlo {
+                            layout_ok = false;
+                        } else {
+                            let nkeys = khi - klo + 1;
+                            let vspan = cast<u64>(vhi) - cast<u64>(vlo);
+                            let vbits = bits_for_span_u64(vspan);
+                            let entry_bits = if m_partial { 1 + vbits } else { vbits };
+                            let tbits = nkeys * entry_bits;
+                            if vbits <= 0 or vbits >= 64 or tbits <= 0 or tbits > 64 {
+                                layout_ok = false;
+                            } else {
+                                let vmask = mask_for_bits(vbits);
+                                let tmask = mask_for_bits(tbits);
+                                var empty_p: u64 = 0;
+                                if !m_partial {
+                                    if m_def < vlo or (cast<u64>(m_def) - cast<u64>(vlo)) > vmask {
+                                        layout_ok = false;
+                                    } else {
+                                        let enc_def = cast<u64>(m_def) - cast<u64>(vlo);
+                                        var ki: i64 = 0;
+                                        while ki < nkeys {
+                                            empty_p = empty_p | (enc_def << cast<u64>(ki * vbits));
+                                            ki = ki + 1;
+                                        }
+                                    }
+                                }
+                                map_schemas.push(var r, MapSchema {
+                                    partial: m_partial,
+                                    default_val: m_def,
+                                    key_lo: klo,
+                                    key_hi: khi,
+                                    num_keys: nkeys,
+                                    val_lo: vlo,
+                                    val_bits: vbits,
+                                    val_mask: vmask,
+                                    total_bits: tbits,
+                                    total_mask: tmask,
+                                    empty_packed: empty_p,
+                                });
+                            }
+                        }
+                    }
+                }
+                mi = mi + 1;
+            }
+        }
+
+        if layout_ok {
+            var ei3: i64 = 0;
+            while spec.exprs.at(ei3) |nd| {
+                var was_vis = false;
+                if visited_expr.get(ei3) |vv| { was_vis = vv; }
+                if was_vis and (nd.kind == ast::ExprKind::MapEmpty
+                    or nd.kind == ast::ExprKind::MapPartialEmpty
+                    or nd.kind == ast::ExprKind::MapOf
+                    or nd.kind == ast::ExprKind::MapGet
+                    or nd.kind == ast::ExprKind::MapSet
+                    or nd.kind == ast::ExprKind::MapHas
+                    or nd.kind == ast::ExprKind::MapKeys)
+                {
+                    var ms: i64 = -1;
+                    if sr_expr_map_schema.get(ei3) |m| { ms = m; }
+                    if ms < 0 or ms >= map_schemas.len() {
+                        layout_ok = false;
+                    }
+                }
+                ei3 = ei3 + 1;
+            }
+        }
+
+        if layout_ok {
+            if !set_has_global {
+                final_set_base = 0;
+            } else if set_has_unknown {
+                if set_g_lo >= 0 and set_g_hi <= 63 {
+                    final_set_base = 0;
+                } else if !has_enum_sets and !ast::range_too_wide(set_g_lo, set_g_hi, 63) {
+                    final_set_base = set_g_lo;
+                } else {
+                    layout_ok = false;
+                }
+            } else if set_g_lo >= 0 and set_g_hi <= 63 {
+                final_set_base = 0;
+            } else if !has_enum_sets and !ast::range_too_wide(set_g_lo, set_g_hi, 63) {
+                final_set_base = set_g_lo;
+            } else {
+                layout_ok = false;
+            }
+        }
+
+        if layout_ok {
+            var word_bits = array::new<i64>(var sr);
+            vi = 0;
+            while spec.vars.at(vi) |vd| {
+                let cnt = ast::var_slot_count(vd);
+                var kind = SlotKind::FullInt;
+                var bwidth: i64 = 64;
+                var smin: i64 = 0;
+                var smax: i64 = 0;
+                var sshift: i64 = 0;
+                var sallowed: u64 = 0xffffffffffffffff;
+                var ms_idx: i64 = -1;
+
+                match vd.ty {
+                    Bool => {
+                        kind = SlotKind::Bool;
+                        bwidth = 1;
+                        smin = 0;
+                        smax = 1;
+                    },
+                    Enum => {
+                        var nv: i64 = 1;
+                        if spec.enums.at(vd.enum_idx) |ed| { nv = ed.variants.len(); }
+                        kind = SlotKind::Enum;
+                        smin = 0;
+                        smax = if nv > 0 { nv - 1 } else { 0 };
+                        bwidth = bits_for_span_u64(cast<u64>(smax));
+                    },
+                    Int => {
+                        var cl = false;
+                        var lo: i64 = 0;
+                        var hi: i64 = 0;
+                        if eff_closed.get(vi) |c| { cl = c; }
+                        if eff_lo.get(vi) |l| { lo = l; }
+                        if eff_hi.get(vi) |h| { hi = h; }
+                        if cl and lo <= hi {
+                            let span = cast<u64>(hi) - cast<u64>(lo);
+                            let bw = bits_for_span_u64(span);
+                            if bw >= 1 and bw <= 63 {
+                                kind = SlotKind::BoundedInt;
+                                bwidth = bw;
+                                smin = lo;
+                                smax = hi;
+                            } else {
+                                kind = SlotKind::FullInt;
+                                bwidth = 64;
+                            }
+                        } else {
+                            kind = SlotKind::FullInt;
+                            bwidth = 64;
+                        }
+                    },
+                    SetInt => {
+                        kind = SlotKind::BitSet;
+                        let et = ast::set_elem_type(spec, vd.enum_idx);
+                        if et.ty == ast::ValType::Enum {
+                            var nv: i64 = 1;
+                            if spec.enums.at(et.type_idx) |ed| { nv = ed.variants.len(); }
+                            smin = 0;
+                            smax = if nv > 0 { nv - 1 } else { 0 };
+                            if smin < final_set_base or smax > final_set_base + 63 {
+                                layout_ok = false;
+                            } else {
+                                bwidth = smax - smin + 1;
+                                sshift = smin - final_set_base;
+                                sallowed = mask_for_bits(bwidth) << cast<u64>(sshift);
+                            }
+                        } else {
+                            var wide = false;
+                            var svh = false;
+                            var svlo: i64 = 0;
+                            var svhi: i64 = 0;
+                            if set_var_wide.get(vi) |w| { wide = w; }
+                            if set_var_has.get(vi) |h| { svh = h; }
+                            if set_var_lo.get(vi) |l| { svlo = l; }
+                            if set_var_hi.get(vi) |h| { svhi = h; }
+                            if wide or !svh {
+                                if !set_has_unknown and set_has_global and !ast::range_too_wide(set_g_lo, set_g_hi, 63) {
+                                    smin = set_g_lo;
+                                    smax = set_g_hi;
+                                } else {
+                                    smin = final_set_base;
+                                    smax = final_set_base + 63;
+                                }
+                            } else {
+                                smin = svlo;
+                                smax = svhi;
+                            }
+                            if smin < final_set_base or smax < smin or ast::range_too_wide(final_set_base, smax, 63) {
+                                layout_ok = false;
+                            } else {
+                                bwidth = smax - smin + 1;
+                                sshift = smin - final_set_base;
+                                sallowed = mask_for_bits(bwidth) << cast<u64>(sshift);
+                            }
+                        }
+                    },
+                    MapInt => {
+                        kind = SlotKind::PackedMap;
+                        if var_map_schema.get(vi) |m| { ms_idx = m; }
+                        if map_schemas.get(ms_idx) |ms| {
+                            bwidth = ms.total_bits;
+                        } else {
+                            layout_ok = false;
+                        }
+                    },
+                    _ => {
+                        layout_ok = false;
+                    },
+                }
+
+                let smask = mask_for_bits(bwidth);
+                var k: i64 = 0;
+                while k < cnt {
+                    var target_w: i64 = -1;
+                    var bit_off: i64 = 0;
+                    var wi: i64 = 0;
+                    while word_bits.get(wi) |used| {
+                        if used + bwidth <= 64 {
+                            target_w = wi;
+                            bit_off = used;
+                            if word_bits.at_mut(wi) |var slot| {
+                                slot = used + bwidth;
+                            }
+                            break;
+                        }
+                        wi = wi + 1;
+                    }
+                    if target_w < 0 {
+                        target_w = word_bits.len();
+                        bit_off = 0;
+                        word_bits.push(var sr, bwidth);
+                    }
+                    total_bits = total_bits + bwidth;
+                    slots.push(var r, SlotLayout {
+                        kind: kind,
+                        var_idx: vi,
+                        elem_idx: k,
+                        word_idx: target_w,
+                        bit_offset: bit_off,
+                        bit_width: bwidth,
+                        mask: smask,
+                        min_val: smin,
+                        max_val: smax,
+                        set_shift: sshift,
+                        set_allowed_mask: sallowed,
+                        map_schema_idx: ms_idx,
+                    });
+                    k = k + 1;
+                }
+                vi = vi + 1;
+            }
+            words_used = word_bits.len();
+            var cpi: i64 = 0;
+            while sr_expr_map_schema.get(cpi) |ms| {
+                expr_map_schema.push(var r, ms);
+                cpi = cpi + 1;
+            }
+        }
+    }
+
+    if !layout_ok or words_used <= 0 {
+        return unsupported_layout(var r);
+    }
+
+    return StateLayout {
+        supported: true,
+        total_slots: total_slots,
+        words: words_used,
+        total_bits: total_bits,
+        set_base: final_set_base,
+        has_sets: has_sets,
+        has_maps: has_maps,
+        slots: move slots,
+        map_schemas: move map_schemas,
+        expr_map_schema: move expr_map_schema,
+    };
+}
+
+pub fn pack_state_u64(layout: StateLayout, vals: []i64, var ok: bool) -> u64 {
+    ok = true;
+    var word: u64 = 0;
+    let slots = layout.slots.as_slice();
+    let n = layout.total_slots;
+    var i: i64 = 0;
+    while i < n {
+        let sl = slots[i];
+        let v = vals[i];
+        var enc: u64 = 0;
+        match sl.kind {
+            Bool => {
+                if v != 0 and v != 1 {
+                    ok = false;
+                    return 0;
+                }
+                enc = cast<u64>(v);
+            },
+            Enum => {
+                if v < 0 or v > sl.max_val {
+                    ok = false;
+                    return 0;
+                }
+                enc = cast<u64>(v);
+            },
+            BoundedInt => {
+                if v < sl.min_val {
+                    ok = false;
+                    return 0;
+                }
+                let delta = cast<u64>(v) - cast<u64>(sl.min_val);
+                if delta > sl.mask {
+                    ok = false;
+                    return 0;
+                }
+                enc = delta;
+            },
+            FullInt => {
+                enc = cast<u64>(v);
+            },
+            BitSet => {
+                let raw = cast<u64>(v);
+                if (raw & (sl.set_allowed_mask ^ 0xffffffffffffffff)) != 0 {
+                    ok = false;
+                    return 0;
+                }
+                enc = (raw >> cast<u64>(sl.set_shift)) & sl.mask;
+            },
+            PackedMap => {
+                let raw = cast<u64>(v);
+                if (raw & (sl.mask ^ 0xffffffffffffffff)) != 0 {
+                    ok = false;
+                    return 0;
+                }
+                enc = raw;
+            },
+        }
+        word = word | (enc << cast<u64>(sl.bit_offset));
+        i = i + 1;
+    }
+    return word;
+}
+
+pub fn unpack_state_u64(layout: StateLayout, packed: u64, var out_vals: []i64) -> void {
+    let slots = layout.slots.as_slice();
+    let n = layout.total_slots;
+    var i: i64 = 0;
+    while i < n {
+        let sl = slots[i];
+        let raw = (packed >> cast<u64>(sl.bit_offset)) & sl.mask;
+        match sl.kind {
+            Bool => {
+                out_vals[i] = cast<i64>(raw);
+            },
+            Enum => {
+                out_vals[i] = cast<i64>(raw);
+            },
+            BoundedInt => {
+                out_vals[i] = cast<i64>(cast<u64>(sl.min_val) + raw);
+            },
+            FullInt => {
+                out_vals[i] = cast<i64>(raw);
+            },
+            BitSet => {
+                out_vals[i] = cast<i64>(raw << cast<u64>(sl.set_shift));
+            },
+            PackedMap => {
+                out_vals[i] = cast<i64>(raw);
+            },
+        }
+        i = i + 1;
+    }
+}
+
+pub fn pack_state_words(layout: StateLayout, vals: []i64, var out_words: []u64, var ok: bool) -> void {
+    ok = true;
+    let w = layout.words;
+    var wi: i64 = 0;
+    while wi < w {
+        out_words[wi] = 0;
+        wi = wi + 1;
+    }
+    let slots = layout.slots.as_slice();
+    let n = layout.total_slots;
+    var i: i64 = 0;
+    while i < n {
+        let sl = slots[i];
+        let v = vals[i];
+        var enc: u64 = 0;
+        match sl.kind {
+            Bool => {
+                if v != 0 and v != 1 {
+                    ok = false;
+                    return;
+                }
+                enc = cast<u64>(v);
+            },
+            Enum => {
+                if v < 0 or v > sl.max_val {
+                    ok = false;
+                    return;
+                }
+                enc = cast<u64>(v);
+            },
+            BoundedInt => {
+                if v < sl.min_val {
+                    ok = false;
+                    return;
+                }
+                let delta = cast<u64>(v) - cast<u64>(sl.min_val);
+                if delta > sl.mask {
+                    ok = false;
+                    return;
+                }
+                enc = delta;
+            },
+            FullInt => {
+                enc = cast<u64>(v);
+            },
+            BitSet => {
+                let raw = cast<u64>(v);
+                if (raw & (sl.set_allowed_mask ^ 0xffffffffffffffff)) != 0 {
+                    ok = false;
+                    return;
+                }
+                enc = (raw >> cast<u64>(sl.set_shift)) & sl.mask;
+            },
+            PackedMap => {
+                let raw = cast<u64>(v);
+                if (raw & (sl.mask ^ 0xffffffffffffffff)) != 0 {
+                    ok = false;
+                    return;
+                }
+                enc = raw;
+            },
+        }
+        out_words[sl.word_idx] = out_words[sl.word_idx] | (enc << cast<u64>(sl.bit_offset));
+        i = i + 1;
+    }
+}
+
+pub fn unpack_state_words(layout: StateLayout, words: []u64, off: i64, var out_vals: []i64) -> void {
+    let slots = layout.slots.as_slice();
+    let n = layout.total_slots;
+    var i: i64 = 0;
+    while i < n {
+        let sl = slots[i];
+        let raw = (words[off + sl.word_idx] >> cast<u64>(sl.bit_offset)) & sl.mask;
+        match sl.kind {
+            Bool => {
+                out_vals[i] = cast<i64>(raw);
+            },
+            Enum => {
+                out_vals[i] = cast<i64>(raw);
+            },
+            BoundedInt => {
+                out_vals[i] = cast<i64>(cast<u64>(sl.min_val) + raw);
+            },
+            FullInt => {
+                out_vals[i] = cast<i64>(raw);
+            },
+            BitSet => {
+                out_vals[i] = cast<i64>(raw << cast<u64>(sl.set_shift));
+            },
+            PackedMap => {
+                out_vals[i] = cast<i64>(raw);
+            },
+        }
+        i = i + 1;
+    }
+}
+
+pub fn packed_set_has(set_base: i64, raw: i64, elem: i64) -> i64 {
+    if elem < set_base or ast::range_too_wide(set_base, elem, 63) {
+        return 0;
+    }
+    let bit = cast<u64>(elem - set_base);
+    return if ((cast<u64>(raw) >> bit) & 1) != 0 { 1 } else { 0 };
+}
+
+pub fn packed_set_add(set_base: i64, raw: i64, elem: i64, var overflow: bool) -> i64 {
+    if elem < set_base or ast::range_too_wide(set_base, elem, 63) {
+        overflow = true;
+        return 0;
+    }
+    let bit = cast<u64>(elem - set_base);
+    return cast<i64>(cast<u64>(raw) | (cast<u64>(1) << bit));
+}
+
+pub fn packed_set_remove(set_base: i64, raw: i64, elem: i64) -> i64 {
+    if elem < set_base or ast::range_too_wide(set_base, elem, 63) {
+        return raw;
+    }
+    let bit = cast<u64>(elem - set_base);
+    return cast<i64>(cast<u64>(raw) & ((cast<u64>(1) << bit) ^ 0xffffffffffffffff));
+}
+
+pub fn packed_set_size(raw: i64) -> i64 {
+    return cast<i64>(math::count_ones<u64>(cast<u64>(raw)));
+}
+
+pub fn packed_set_subset(a: i64, b: i64) -> i64 {
+    return if (cast<u64>(a) & (cast<u64>(b) ^ 0xffffffffffffffff)) == 0 { 1 } else { 0 };
+}
+
+pub fn packed_set_union(a: i64, b: i64) -> i64 {
+    return cast<i64>(cast<u64>(a) | cast<u64>(b));
+}
+
+pub fn packed_set_diff(a: i64, b: i64) -> i64 {
+    return cast<i64>(cast<u64>(a) & (cast<u64>(b) ^ 0xffffffffffffffff));
+}
+
+pub fn packed_set_inter(a: i64, b: i64) -> i64 {
+    return cast<i64>(cast<u64>(a) & cast<u64>(b));
+}
+
+pub fn packed_set_range(set_base: i64, lo: i64, hi: i64, var overflow: bool) -> i64 {
+    if lo > hi {
+        return 0;
+    }
+    if lo < set_base or ast::range_too_wide(set_base, hi, 63) {
+        overflow = true;
+        return 0;
+    }
+    let cnt = hi - lo + 1;
+    let m = mask_for_bits(cnt) << cast<u64>(lo - set_base);
+    return cast<i64>(m);
+}
+
+pub fn packed_map_get(schema: MapSchema, raw: i64, key: i64) -> i64 {
+    if key < schema.key_lo or key > schema.key_hi {
+        return if schema.partial { 0 } else { schema.default_val };
+    }
+    let idx = key - schema.key_lo;
+    let u = cast<u64>(raw);
+    if schema.partial {
+        if ((u >> cast<u64>(idx)) & 1) == 0 {
+            return 0;
+        }
+        let shift = cast<u64>(schema.num_keys + idx * schema.val_bits);
+        let enc = (u >> shift) & schema.val_mask;
+        return cast<i64>(cast<u64>(schema.val_lo) + enc);
+    }
+    let shift = cast<u64>(idx * schema.val_bits);
+    let enc = (u >> shift) & schema.val_mask;
+    return cast<i64>(cast<u64>(schema.val_lo) + enc);
+}
+
+pub fn packed_map_has(schema: MapSchema, raw: i64, key: i64) -> i64 {
+    if !schema.partial {
+        return 1;
+    }
+    if key < schema.key_lo or key > schema.key_hi {
+        return 0;
+    }
+    let idx = key - schema.key_lo;
+    return if ((cast<u64>(raw) >> cast<u64>(idx)) & 1) != 0 { 1 } else { 0 };
+}
+
+pub fn packed_map_set(schema: MapSchema, raw: i64, key: i64, val: i64, var overflow: bool) -> i64 {
+    if key < schema.key_lo or key > schema.key_hi {
+        overflow = true;
+        return 0;
+    }
+    if val < schema.val_lo {
+        overflow = true;
+        return 0;
+    }
+    let enc = cast<u64>(val) - cast<u64>(schema.val_lo);
+    if enc > schema.val_mask {
+        overflow = true;
+        return 0;
+    }
+    let idx = key - schema.key_lo;
+    var u = cast<u64>(raw);
+    if schema.partial {
+        u = u | (cast<u64>(1) << cast<u64>(idx));
+        let shift = cast<u64>(schema.num_keys + idx * schema.val_bits);
+        u = (u & ((schema.val_mask << shift) ^ 0xffffffffffffffff)) | (enc << shift);
+        return cast<i64>(u);
+    }
+    let shift = cast<u64>(idx * schema.val_bits);
+    u = (u & ((schema.val_mask << shift) ^ 0xffffffffffffffff)) | (enc << shift);
+    return cast<i64>(u);
+}
+
+pub fn packed_map_keys(schema: MapSchema, set_base: i64, raw: i64, var overflow: bool) -> i64 {
+    if schema.key_lo < set_base or ast::range_too_wide(set_base, schema.key_hi, 63) {
+        overflow = true;
+        return 0;
+    }
+    let u = cast<u64>(raw);
+    let kshift = cast<u64>(schema.key_lo - set_base);
+    if schema.partial {
+        let pmask = mask_for_bits(schema.num_keys);
+        return cast<i64>((u & pmask) << kshift);
+    }
+    var out: u64 = 0;
+    var idx: i64 = 0;
+    while idx < schema.num_keys {
+        let shift = cast<u64>(idx * schema.val_bits);
+        let enc = (u >> shift) & schema.val_mask;
+        let v = cast<i64>(cast<u64>(schema.val_lo) + enc);
+        if v != schema.default_val {
+            out = out | (cast<u64>(1) << (kshift + cast<u64>(idx)));
+        }
+        idx = idx + 1;
+    }
+    return cast<i64>(out);
+}
+
+pub fn convert_heap_state_to_packed(
+    layout: StateLayout,
+    heap: ValHeap,
+    vals: array::Array<i64>,
+    var out_vals: []i64,
+    var ok: bool,
+) -> void {
+    ok = true;
+    let slots = layout.slots.as_slice();
+    let schemas = layout.map_schemas.as_slice();
+    let n = layout.total_slots;
+    var i: i64 = 0;
+    while i < n {
+        let sl = slots[i];
+        var v: i64 = 0;
+        if vals.get(i) |vv| { v = vv; }
+        match sl.kind {
+            Bool => {
+                out_vals[i] = v;
+            },
+            Enum => {
+                out_vals[i] = v;
+            },
+            BoundedInt => {
+                out_vals[i] = v;
+            },
+            FullInt => {
+                out_vals[i] = v;
+            },
+            BitSet => {
+                var bits: u64 = 0;
+                if v >= 0 and v < heap.kinds.len() {
+                    if heap.sub_idx.get(v) |ssub| {
+                        if heap.sets.at(ssub) |sv| {
+                            var ei: i64 = 0;
+                            while sv.elems.get(ei) |ev| {
+                                if ev < layout.set_base or ast::range_too_wide(layout.set_base, ev, 63) {
+                                    ok = false;
+                                    return;
+                                }
+                                bits = bits | (cast<u64>(1) << cast<u64>(ev - layout.set_base));
+                                ei = ei + 1;
+                            }
+                        } else {
+                            ok = false;
+                            return;
+                        }
+                    } else {
+                        ok = false;
+                        return;
+                    }
+                } else {
+                    ok = false;
+                    return;
+                }
+                if (bits & (sl.set_allowed_mask ^ 0xffffffffffffffff)) != 0 {
+                    ok = false;
+                    return;
+                }
+                out_vals[i] = cast<i64>(bits);
+            },
+            PackedMap => {
+                let schema = schemas[sl.map_schema_idx];
+                var mval = cast<i64>(schema.empty_packed);
+                if v >= 0 and v < heap.kinds.len() {
+                    if heap.sub_idx.get(v) |msub| {
+                        if heap.maps.at(msub) |mv| {
+                            if mv.partial != schema.partial or (!mv.partial and mv.default_val != schema.default_val) {
+                                ok = false;
+                                return;
+                            }
+                            var ei: i64 = 0;
+                            while mv.entries.get(ei) |ent| {
+                                var ov = false;
+                                mval = packed_map_set(schema, mval, ent.key, ent.val, var ov);
+                                if ov {
+                                    ok = false;
+                                    return;
+                                }
+                                ei = ei + 1;
+                            }
+                        } else {
+                            ok = false;
+                            return;
+                        }
+                    } else {
+                        ok = false;
+                        return;
+                    }
+                } else {
+                    ok = false;
+                    return;
+                }
+                out_vals[i] = mval;
+            },
+        }
+        i = i + 1;
+    }
+}
+
+pub fn materialize_packed_state_to_heap(
+    var out_r: mem::Region,
+    var sr: mem::Region,
+    layout: StateLayout,
+    packed_vals: []i64,
+    var heap: ValHeap in out_r,
+) -> array::Array<i64> in out_r {
+    let n = layout.total_slots;
+    let slots = layout.slots.as_slice();
+    let schemas = layout.map_schemas.as_slice();
+    var out = array::with_capacity<i64>(var out_r, n);
+    var i: i64 = 0;
+    while i < n {
+        let sl = slots[i];
+        let v = packed_vals[i];
+        match sl.kind {
+            BitSet => {
+                var elems = array::new<i64>(var sr);
+                var bits = cast<u64>(v);
+                while bits != 0 {
+                    let tz = cast<i64>(math::trailing_zeros<u64>(bits));
+                    elems.push(var sr, layout.set_base + tz);
+                    bits = bits & (bits - 1);
+                }
+                let sid = heap_intern_set(var out_r, var sr, var heap, elems);
+                out.push(var out_r, sid);
+            },
+            PackedMap => {
+                let schema = schemas[sl.map_schema_idx];
+                var entries = array::new<MapEntry>(var sr);
+                let u = cast<u64>(v);
+                var idx: i64 = 0;
+                while idx < schema.num_keys {
+                    if schema.partial {
+                        if ((u >> cast<u64>(idx)) & 1) != 0 {
+                            let shift = cast<u64>(schema.num_keys + idx * schema.val_bits);
+                            let enc = (u >> shift) & schema.val_mask;
+                            let mv = cast<i64>(cast<u64>(schema.val_lo) + enc);
+                            entries.push(var sr, MapEntry { key: schema.key_lo + idx, val: mv });
+                        }
+                    } else {
+                        let shift = cast<u64>(idx * schema.val_bits);
+                        let enc = (u >> shift) & schema.val_mask;
+                        let mv = cast<i64>(cast<u64>(schema.val_lo) + enc);
+                        if mv != schema.default_val {
+                            entries.push(var sr, MapEntry { key: schema.key_lo + idx, val: mv });
+                        }
+                    }
+                    idx = idx + 1;
+                }
+                let mid = heap_intern_map_ex(var out_r, var sr, var heap, schema.partial, schema.default_val, entries);
+                out.push(var out_r, mid);
+            },
+            _ => {
+                out.push(var out_r, v);
+            },
+        }
+        i = i + 1;
+    }
+    return move out;
+}

@@ -1,3 +1,4 @@
+import koto::ast;
 import koto::bigint;
 import koto::cache;
 import koto::check;
@@ -54,7 +55,7 @@ test "4-account Ledger.lean port: explore, unbounded inductive proof, SMT2, and 
             testing::expect(checked.ok);
 
             let exp = eval::explore(var r, parsed.spec);
-            testing::expect(exp.nodes.len() > 10);
+            testing::expect(exp.distinct_states > 10);
             var i: i64 = 0;
             while exp.inv_results.at(i) |ir| {
                 testing::expect(ir.passed);
@@ -986,7 +987,7 @@ test "Phase A: dynamic liveness edges, raised array and recursion limits, and co
         testing::expect(check::check_spec(var r, var p_dyn.spec).ok);
         let e_dyn = eval::explore(var r, p_dyn.spec);
         testing::expect(!e_dyn.truncated);
-        testing::expect_equal<i64>(4, e_dyn.nodes.len());
+        testing::expect_equal<i64>(4, e_dyn.distinct_states);
         testing::expect_equal<i64>(4, e_dyn.total_edges);
         if e_dyn.liveness_results.at(0) |lr| {
             testing::expect(lr.passed);
@@ -1029,7 +1030,7 @@ test "Phase A: dynamic liveness edges, raised array and recursion limits, and co
         testing::expect(check::check_spec(var r, var p_lim.spec).ok);
         let e_lim = eval::explore(var r, p_lim.spec);
         testing::expect(!e_lim.eval_error);
-        testing::expect_equal<i64>(2, e_lim.nodes.len());
+        testing::expect_equal<i64>(2, e_lim.distinct_states);
         var i: i64 = 0;
         while e_lim.inv_results.at(i) |ir| {
             testing::expect(ir.passed);
@@ -1082,7 +1083,7 @@ test "Phase A: multi-table import-machine parsing, completeness validation, and 
             testing::expect(check::check_spec(var r, var p.spec).ok);
             let exp = eval::explore(var r, p.spec);
             testing::expect(!exp.eval_error);
-            testing::expect(exp.nodes.len() >= 2);
+            testing::expect(exp.distinct_states >= 2);
             let prv = prover::prove_inductive(var r, p.spec);
             testing::expect_equal<i64>(1, prv.summaries.len());
             if prv.summaries.at(0) |sm| {
@@ -1248,7 +1249,7 @@ test "Phase A: multi-expect_fail, set_subset, and count aggregation without vari
         testing::expect(check::check_spec(var r, var pm.spec).ok);
         let em = eval::explore(var r, pm.spec);
         testing::expect(!em.eval_error);
-        testing::expect_equal<i64>(4, em.nodes.len());
+        testing::expect_equal<i64>(4, em.distinct_states);
         var i: i64 = 0;
         while em.inv_results.at(i) |ir| {
             testing::expect(ir.passed);
@@ -1359,7 +1360,7 @@ test "phase b: no_deadlock 1-bit fast path" {
         let e1 = eval::explore(var r, p1.spec);
         testing::expect(!e1.eval_error);
         testing::expect(!e1.truncated);
-        testing::expect_equal<i64>(4, e1.nodes.len());
+        testing::expect_equal<i64>(4, e1.distinct_states);
         testing::expect(e1.total_edges >= 8);
         testing::expect_equal<i64>(1, e1.liveness_results.len());
         if e1.liveness_results.at(0) |lr| {
@@ -2635,7 +2636,7 @@ test "edge: singleton ranges at i64 max, forward constants and short-circuit gua
         testing::expect(check::check_spec(var r, var parsed.spec).ok);
         let report = eval::explore(var r, parsed.spec);
         testing::expect(!report.eval_error);
-        testing::expect_equal<i64>(1, report.nodes.len());
+        testing::expect_equal<i64>(1, report.distinct_states);
         testing::expect_equal<i64>(1, report.total_edges);
         testing::expect_equal<i64>(5, report.inv_results.len());
         var i: i64 = 0;
@@ -2657,7 +2658,7 @@ test "edge: no initial state leaves liveness unverified" {
         var parsed = parser::parse(var r, "spec S init { false } liveness live { no_deadlock } invariant ok { true } prove inductive { ok }");
         testing::expect(parsed.ok and check::check_spec(var r, var parsed.spec).ok);
         let result = eval::explore(var r, parsed.spec);
-        testing::expect_equal<i64>(0, result.nodes.len());
+        testing::expect_equal<i64>(0, result.distinct_states);
         testing::expect_equal<i64>(1, result.liveness_results.len());
         if result.liveness_results.at(0) |lr| {
             testing::expect(!lr.passed and lr.incomplete);
@@ -2798,5 +2799,639 @@ test "edge: ITF traces preserve integer limits and escaped strings" {
             testing::expect(mem::contains(itf.as_bytes(), "\"#bigint\":\"9223372036854775807\""));
             testing::expect(mem::contains(itf.as_bytes(), "\"s\":\"a\\nb\\t\\\"c\\\\\""));
         }
+    }
+}
+
+fn format_state_for_diff(
+    var r: mem::Region,
+    spec: ast::Spec,
+    heap: eval::ValHeap,
+    vals: array::Array<i64>,
+) -> string::String {
+    var out = string::new(var r);
+    var vi: i64 = 0;
+    while spec.vars.at(vi) |vd| {
+        if vi > 0 {
+            out.append_bytes(var r, ";");
+        }
+        out.append_bytes(var r, vd.name.as_bytes());
+        out.append_bytes(var r, "=");
+        let fv = eval::format_var_value_with_heap(var r, spec, heap, vi, vals);
+        out.append_bytes(var r, fv.as_bytes());
+        vi = vi + 1;
+    }
+    return move out;
+}
+
+fn expect_trace_equal(
+    var r: mem::Region,
+    spec: ast::Spec,
+    heap_a: eval::ValHeap,
+    tr_a: array::Array<eval::TraceStep>,
+    heap_b: eval::ValHeap,
+    tr_b: array::Array<eval::TraceStep>,
+) -> void {
+    testing::expect_equal<i64>(tr_b.len(), tr_a.len());
+    var i: i64 = 0;
+    while i < tr_a.len() {
+        if tr_a.at(i) |sa| {
+            if tr_b.at(i) |sb| {
+                testing::expect(mem::equal_bytes(sa.action_label.as_bytes(), sb.action_label.as_bytes()));
+                let fa = format_state_for_diff(var r, spec, heap_a, sa.vals);
+                let fb = format_state_for_diff(var r, spec, heap_b, sb.vals);
+                testing::expect(mem::equal_bytes(fa.as_bytes(), fb.as_bytes()));
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn expect_explore_equivalent(var r: mem::Region, source: []u8) -> eval::ExploreDiag {
+    var parsed = parser::parse(var r, source);
+    testing::expect(parsed.ok);
+    let checked = check::check_spec(var r, var parsed.spec);
+    testing::expect(checked.ok);
+
+    let opts = eval::default_explore_options();
+    let diag = eval::explore_base_diag(var r, parsed.spec, opts);
+    let packed = eval::explore_with_options(var r, parsed.spec, opts);
+    let generic = eval::explore_generic(var r, parsed.spec);
+
+    testing::expect_equal<i64>(0, packed.nodes.len());
+    testing::expect_equal<i64>(0, packed.edges.len());
+    testing::expect_equal<i64>(generic.distinct_states, packed.distinct_states);
+    testing::expect_equal<i64>(generic.total_edges, packed.total_edges);
+    testing::expect(packed.truncated == generic.truncated);
+    testing::expect(packed.eval_error == generic.eval_error);
+    testing::expect(mem::equal_bytes(packed.eval_error_msg.as_bytes(), generic.eval_error_msg.as_bytes()));
+
+    testing::expect_equal<i64>(generic.inv_results.len(), packed.inv_results.len());
+    var ii: i64 = 0;
+    while ii < packed.inv_results.len() {
+        if packed.inv_results.at(ii) |pa| {
+            if generic.inv_results.at(ii) |ga| {
+                testing::expect(mem::equal_bytes(pa.name.as_bytes(), ga.name.as_bytes()));
+                testing::expect(pa.passed == ga.passed);
+                testing::expect(mem::equal_bytes(pa.violated_action.as_bytes(), ga.violated_action.as_bytes()));
+                expect_trace_equal(var r, parsed.spec, packed.heap, pa.trace, generic.heap, ga.trace);
+                if !pa.passed and pa.violated_post.len() > 0 {
+                    let fp = format_state_for_diff(var r, parsed.spec, packed.heap, pa.violated_post);
+                    let fg = format_state_for_diff(var r, parsed.spec, generic.heap, ga.violated_post);
+                    testing::expect(mem::equal_bytes(fp.as_bytes(), fg.as_bytes()));
+                }
+            }
+        }
+        ii = ii + 1;
+    }
+
+    testing::expect_equal<i64>(generic.reach_results.len(), packed.reach_results.len());
+    var ri: i64 = 0;
+    while ri < packed.reach_results.len() {
+        if packed.reach_results.at(ri) |pr| {
+            if generic.reach_results.at(ri) |gr| {
+                testing::expect(mem::equal_bytes(pr.name.as_bytes(), gr.name.as_bytes()));
+                testing::expect(pr.reached == gr.reached);
+                testing::expect_equal<i64>(gr.depth, pr.depth);
+                expect_trace_equal(var r, parsed.spec, packed.heap, pr.trace, generic.heap, gr.trace);
+            }
+        }
+        ri = ri + 1;
+    }
+
+    testing::expect_equal<i64>(generic.liveness_results.len(), packed.liveness_results.len());
+    var li: i64 = 0;
+    while li < packed.liveness_results.len() {
+        if packed.liveness_results.at(li) |pl| {
+            if generic.liveness_results.at(li) |gl| {
+                testing::expect(mem::equal_bytes(pl.name.as_bytes(), gl.name.as_bytes()));
+                testing::expect(pl.passed == gl.passed);
+                testing::expect(pl.incomplete == gl.incomplete);
+                testing::expect(pl.is_deadlock == gl.is_deadlock);
+                testing::expect_equal<i64>(gl.loop_start, pl.loop_start);
+                testing::expect(mem::equal_bytes(pl.reason.as_bytes(), gl.reason.as_bytes()));
+                expect_trace_equal(var r, parsed.spec, packed.heap, pl.trace, generic.heap, gl.trace);
+            }
+        }
+        li = li + 1;
+    }
+
+    testing::expect_equal<i64>(generic.mutant_results.len(), packed.mutant_results.len());
+    var mi: i64 = 0;
+    while mi < packed.mutant_results.len() {
+        if packed.mutant_results.at(mi) |pm| {
+            if generic.mutant_results.at(mi) |gm| {
+                testing::expect(mem::equal_bytes(pm.name.as_bytes(), gm.name.as_bytes()));
+                testing::expect(pm.passed == gm.passed);
+                testing::expect(mem::equal_bytes(pm.killed_by.as_bytes(), gm.killed_by.as_bytes()));
+                testing::expect_equal<i64>(gm.states_explored, pm.states_explored);
+                testing::expect_equal<i64>(gm.depth, pm.depth);
+                testing::expect_equal<i64>(gm.loop_start, pm.loop_start);
+                expect_trace_equal(var r, parsed.spec, packed.heap, pm.trace, generic.heap, gm.trace);
+            }
+        }
+        mi = mi + 1;
+    }
+
+    return move diag;
+}
+
+test "phase1: differential 1-word packed models match generic engine" {
+    region r(mem::page_backing()) {
+        let diehard =
+            \\spec DieHard
+            \\var small: int
+            \\var big: int
+            \\init { small == 0 big == 0 }
+            \\action fill_small { small' = 3 }
+            \\action fill_big { big' = 5 }
+            \\action empty_small { small' = 0 }
+            \\action empty_big { big' = 0 }
+            \\action pour_s_to_b {
+            \\    if small + big <= 5 { small' = 0 big' = small + big }
+            \\    else { small' = small - (5 - big) big' = 5 }
+            \\}
+            \\action pour_b_to_s {
+            \\    if small + big <= 3 { small' = small + big big' = 0 }
+            \\    else { small' = 3 big' = big - (3 - small) }
+            \\}
+            \\invariant bounds { small >= 0 and small <= 3 and big >= 0 and big <= 5 }
+            \\reach solved { big == 4 }
+            \\liveness live { no_deadlock }
+        ;
+        let d1 = expect_explore_equivalent(var r, diehard);
+        testing::expect(d1.used_packed and !d1.fell_back);
+        testing::expect_equal<i64>(1, d1.layout_words);
+        testing::expect_equal<i64>(16, d1.report.distinct_states);
+        testing::expect_equal<i64>(96, d1.report.total_edges);
+
+        let twophase =
+            \\spec TwoPhaseSmall
+            \\enum TmState { Init, Committed, Aborted }
+            \\var rm: map<int, int>
+            \\var tm: TmState
+            \\var prep: set<int>
+            \\var msgs: set<int>
+            \\init {
+            \\    rm == map_empty(0)
+            \\    tm == TmState::Init
+            \\    prep == set_empty()
+            \\    msgs == set_empty()
+            \\}
+            \\action rm_prepare(i: int) {
+            \\    require map_get(rm, i) == 0
+            \\    rm' = map_set(rm, i, 1)
+            \\    msgs' = set_add(msgs, i)
+            \\}
+            \\action tm_recv(i: int) {
+            \\    require tm == TmState::Init
+            \\    require set_has(msgs, i)
+            \\    prep' = set_add(prep, i)
+            \\}
+            \\action tm_commit {
+            \\    require tm == TmState::Init
+            \\    require set_size(prep) == 3
+            \\    tm' = TmState::Committed
+            \\    msgs' = set_add(msgs, 3)
+            \\}
+            \\action tm_abort {
+            \\    require tm == TmState::Init
+            \\    tm' = TmState::Aborted
+            \\    msgs' = set_add(msgs, 4)
+            \\}
+            \\action rm_commit(i: int) {
+            \\    require set_has(msgs, 3)
+            \\    rm' = map_set(rm, i, 2)
+            \\}
+            \\action rm_abort(i: int) {
+            \\    require set_has(msgs, 4)
+            \\    rm' = map_set(rm, i, 3)
+            \\    prep' = set_remove(prep, i)
+            \\}
+            \\explore { i in 0..2 }
+            \\invariant consistent {
+            \\    forall x in 0..2: forall y in 0..2:
+            \\        !(map_get(rm, x) == 2 and map_get(rm, y) == 3)
+            \\}
+            \\invariant set_ops {
+            \\    set_size(set_inter(prep, msgs)) <= 3
+            \\    and set_size(set_union(prep, set_of(3))) <= 4
+            \\    and set_size(set_diff(prep, set_of(0, 1, 2))) == 0
+            \\    and (forall x in prep: x >= 0 and x <= 2)
+            \\    and fold(prep, 0, (acc, x) => acc + x) <= 3
+            \\    and set_size(filter(prep, x => x != 1)) <= 2
+            \\    and set_size(map(prep, x => x + 1)) == set_size(prep)
+            \\    and map_has(rm, 0)
+            \\    and set_size(map_keys(rm)) <= 3
+            \\}
+            \\reach all_committed { forall x in 0..2: map_get(rm, x) == 2 }
+        ;
+        let d2 = expect_explore_equivalent(var r, twophase);
+        testing::expect(d2.used_packed and !d2.fell_back);
+        testing::expect_equal<i64>(1, d2.layout_words);
+
+        let arr_def =
+            \\spec ArrDef
+            \\enum Mode { Idle, Wait, Crit }
+            \\var mode: [3]Mode
+            \\var flag: [3]bool
+            \\var tick: [3]int
+            \\def next_tick(cur: int, k: int) -> int {
+            \\    (cur + k + 1) % 3
+            \\}
+            \\init {
+            \\    forall i in 0..2: mode[i] == Mode::Idle and !flag[i] and tick[i] == 0
+            \\}
+            \\action enter(p: int, k: int) {
+            \\    require mode[p] == Mode::Idle
+            \\    require (count i in 0..2: mode[i] != Mode::Idle) < 2
+            \\    mode'[p] = if k == 0 then Mode::Wait else Mode::Crit
+            \\    flag'[p] = true
+            \\    tick'[p] = next_tick(tick[p], k)
+            \\}
+            \\action leave(p: int) {
+            \\    require mode[p] != Mode::Idle
+            \\    mode'[p] = Mode::Idle
+            \\    flag'[p] = false
+            \\}
+            \\explore { p in 0..2 k in 0..1 }
+            \\invariant ok {
+            \\    sum(tick) <= 6
+            \\    and (forall i in 0..2: tick[i] >= 0 and tick[i] <= 2)
+            \\    and (forall i in 0..2: match mode[i] { Mode::Idle => !flag[i], _ => flag[i] })
+            \\}
+            \\liveness live { no_deadlock }
+        ;
+        let d3 = expect_explore_equivalent(var r, arr_def);
+        testing::expect(d3.used_packed and !d3.fell_back);
+        testing::expect_equal<i64>(1, d3.layout_words);
+
+        let three_params =
+            \\spec ThreeParams
+            \\var v: [3]int
+            \\init { v[0] == 0 v[1] == 0 v[2] == 0 }
+            \\action step(a: int, b: int, c: int) {
+            \\    require a != b
+            \\    v'[a] = (v[a] + c) % 3
+            \\    v'[b] = (v[b] + 1) % 3
+            \\}
+            \\explore { a in 0..2 b in 0..2 c in 0..1 }
+            \\invariant ok { v[0] >= 0 and v[1] >= 0 and v[2] >= 0 }
+            \\liveness live { no_deadlock }
+        ;
+        let d4 = expect_explore_equivalent(var r, three_params);
+        testing::expect(d4.used_packed and !d4.fell_back);
+        testing::expect_equal<i64>(1, d4.layout_words);
+    }
+}
+
+test "phase1: differential multi-word packed, unbounded ints, and table resize" {
+    region r(mem::page_backing()) {
+        let multi =
+            \\spec MultiWord
+            \\var a: int
+            \\var b: int
+            \\var c: int
+            \\var arr: [4]int
+            \\var s: set<int>
+            \\var pm: map<int, int>
+            \\init {
+            \\    a == -1000000000000
+            \\    b == 1000000000000
+            \\    c == 0
+            \\    forall i in 0..3: arr[i] == 0
+            \\    s == set_empty()
+            \\    pm == map_empty<int, int>()
+            \\}
+            \\action inc_a {
+            \\    require a < -999999999997
+            \\    a' = a + 1
+            \\    b' = b - 1
+            \\    c' = c + 100000
+            \\}
+            \\action touch(i: int) {
+            \\    require arr[i] < 2
+            \\    arr'[i] = arr[i] + 1
+            \\    s' = set_add(s, i)
+            \\    pm' = map_set(pm, i, arr[i] + 1)
+            \\}
+            \\explore { i in 0..3 max_states = 500 }
+            \\invariant sum_ab { a + b == 0 }
+            \\invariant arr_bounds { forall i in 0..3: arr[i] >= 0 and arr[i] <= 2 }
+            \\invariant pm_ok { forall i in 0..3: !map_has(pm, i) or map_get(pm, i) == arr[i] }
+            \\reach hit { c == 300000 and set_size(s) >= 2 }
+        ;
+        let dm = expect_explore_equivalent(var r, multi);
+        testing::expect(dm.used_packed and !dm.fell_back);
+        testing::expect(dm.layout_words > 1);
+        testing::expect(dm.report.distinct_states > 100);
+
+        var t1 = eval::table1_new(4096);
+        defer eval::table1_deinit(move t1);
+        var is_new = false;
+        var trunc = false;
+        var k: i64 = 0;
+        while k < 1500 {
+            let id = eval::table1_find_or_insert(var t1, cast<u64>(k * 37 + 11), cast<u32>(k), eval::encode_step_code(1, k), 4096, var is_new, var trunc);
+            testing::expect(is_new and !trunc);
+            testing::expect_equal<i64>(k, id);
+            k = k + 1;
+        }
+        k = 0;
+        while k < 1500 {
+            let id = eval::table1_find_or_insert(var t1, cast<u64>(k * 37 + 11), 0, 0, 4096, var is_new, var trunc);
+            testing::expect(!is_new and !trunc);
+            testing::expect_equal<i64>(k, id);
+            k = k + 1;
+        }
+
+        var tw = eval::tablew_new(3, 4096);
+        defer eval::tablew_deinit(move tw);
+        var wbuf = array::with_capacity<u64>(var r, 3);
+        wbuf.push(var r, 0);
+        wbuf.push(var r, 0);
+        wbuf.push(var r, 0);
+        k = 0;
+        while k < 600 {
+            {
+                let wm = wbuf.as_mut_slice();
+                wm[0] = cast<u64>(k);
+                wm[1] = cast<u64>(k * 7 + 3);
+                wm[2] = cast<u64>(k * 13 + 5);
+            }
+            let id = eval::tablew_find_or_insert(var tw, wbuf.as_slice(), cast<u32>(k), eval::encode_step_code(2, k), 4096, var is_new, var trunc);
+            testing::expect(is_new and !trunc);
+            testing::expect_equal<i64>(k, id);
+            k = k + 1;
+        }
+        k = 0;
+        while k < 600 {
+            {
+                let wm = wbuf.as_mut_slice();
+                wm[0] = cast<u64>(k);
+                wm[1] = cast<u64>(k * 7 + 3);
+                wm[2] = cast<u64>(k * 13 + 5);
+            }
+            let id = eval::tablew_find_or_insert(var tw, wbuf.as_slice(), 0, 0, 4096, var is_new, var trunc);
+            testing::expect(!is_new and !trunc);
+            testing::expect_equal<i64>(k, id);
+            k = k + 1;
+        }
+
+        var bf = eval::bitflags_new();
+        defer eval::bitflags_deinit(move bf);
+        eval::bitflags_set(var bf, 0);
+        eval::bitflags_set(var bf, 63);
+        eval::bitflags_set(var bf, 64);
+        eval::bitflags_set(var bf, 200);
+        testing::expect(eval::bitflags_get(bf, 0));
+        testing::expect(!eval::bitflags_get(bf, 1));
+        testing::expect(eval::bitflags_get(bf, 63));
+        testing::expect(eval::bitflags_get(bf, 64));
+        testing::expect(!eval::bitflags_get(bf, 65));
+        testing::expect(eval::bitflags_get(bf, 200));
+        testing::expect(!eval::bitflags_get(bf, 500));
+    }
+}
+
+test "phase1: runtime domain overflow and unsupported types fall back cleanly" {
+    region r(mem::page_backing()) {
+        let int_overflow =
+            \\spec IntOverflow
+            \\var x: int
+            \\init { x == 0 }
+            \\action step {
+            \\    require x < 100
+            \\    x' = if x < 2 then x + 1 else 100
+            \\}
+            \\invariant tight { x >= 0 and x <= 3 }
+        ;
+        let d_int = expect_explore_equivalent(var r, int_overflow);
+        testing::expect(d_int.fell_back);
+        if d_int.report.inv_results.at(0) |ir| {
+            testing::expect(!ir.passed);
+            testing::expect_equal<i64>(4, ir.trace.len());
+        }
+
+        let set_overflow =
+            \\spec SetOverflow
+            \\var s: set<int>
+            \\var n: int
+            \\init { s == set_empty() n == 0 }
+            \\action add_hi {
+            \\    require n < 3
+            \\    n' = n + 1
+            \\    s' = set_add(s, n * 40)
+            \\}
+            \\invariant small_set { set_size(s) <= 2 }
+        ;
+        let d_set = expect_explore_equivalent(var r, set_overflow);
+        testing::expect(d_set.fell_back);
+        if d_set.report.inv_results.at(0) |ir| {
+            testing::expect(!ir.passed);
+        }
+
+        let map_overflow =
+            \\spec MapOverflow
+            \\var m: map<int, int>
+            \\var step_n: int
+            \\init { m == map_empty(0) step_n == 0 }
+            \\action put_k(k: int) {
+            \\    require step_n == 0
+            \\    step_n' = 1
+            \\    m' = map_set(m, k, 1)
+            \\}
+            \\action put_dyn {
+            \\    require step_n == 1
+            \\    step_n' = 2
+            \\    m' = map_set(m, step_n * 50, 1)
+            \\}
+            \\explore { k in 0..1 }
+            \\invariant ok { map_get(m, 50) == 0 }
+        ;
+        let d_map = expect_explore_equivalent(var r, map_overflow);
+        testing::expect(d_map.fell_back);
+        if d_map.report.inv_results.at(0) |ir| {
+            testing::expect(!ir.passed);
+        }
+
+        let unsupported_str =
+            \\spec WithStr
+            \\var name: str
+            \\var c: int
+            \\init { name == "a" c == 0 }
+            \\action flip {
+            \\    require c < 2
+            \\    c' = c + 1
+            \\    name' = if name == "a" then "b" else "a"
+            \\}
+            \\invariant ok { c <= 2 }
+        ;
+        let d_str = expect_explore_equivalent(var r, unsupported_str);
+        testing::expect(!d_str.used_packed and !d_str.fell_back);
+    }
+}
+
+test "phase1: differential counterexamples, primed invariants, deadlock, reach, and truncation" {
+    region r(mem::page_backing()) {
+        let cex_and_primed =
+            \\spec CexAndPrimed
+            \\enum Color { Red, Blue }
+            \\var x: int
+            \\var c: Color
+            \\init { x == 0 c == Color::Red }
+            \\action bump(d: int, col: Color) {
+            \\    require x < 4
+            \\    x' = x + d
+            \\    c' = col
+            \\}
+            \\action drop {
+            \\    require x == 2
+            \\    x' = 0
+            \\}
+            \\explore { d in 1..2 }
+            \\invariant max_three { x <= 3 }
+            \\invariant monotonic { x' >= x }
+            \\reach reached_two { x == 2 and c == Color::Blue }
+            \\reach unreachable { x == 99 }
+            \\liveness no_dl { no_deadlock }
+        ;
+        let dc = expect_explore_equivalent(var r, cex_and_primed);
+        testing::expect(dc.used_packed and !dc.fell_back);
+        if dc.report.inv_results.at(0) |ir0| {
+            testing::expect(!ir0.passed and ir0.trace.len() >= 2);
+        }
+        if dc.report.inv_results.at(1) |ir1| {
+            testing::expect(!ir1.passed and ir1.violated_action.len() > 0 and ir1.violated_post.len() > 0);
+        }
+        if dc.report.reach_results.at(0) |rr0| {
+            testing::expect(rr0.reached and rr0.depth >= 1);
+        }
+        if dc.report.reach_results.at(1) |rr1| {
+            testing::expect(!rr1.reached);
+        }
+        if dc.report.liveness_results.at(0) |lr0| {
+            testing::expect(!lr0.passed and lr0.is_deadlock and lr0.trace.len() >= 2);
+        }
+
+        let trunc_spec =
+            \\spec TruncSpec
+            \\var x: int
+            \\init { x == 0 }
+            \\action inc { x' = x + 1 }
+            \\explore { max_states = 12 }
+            \\invariant ok { x >= 0 }
+            \\liveness live { no_deadlock }
+        ;
+        let dt = expect_explore_equivalent(var r, trunc_spec);
+        testing::expect(dt.used_packed and !dt.fell_back);
+        testing::expect(dt.report.truncated);
+        testing::expect_equal<i64>(12, dt.report.distinct_states);
+    }
+}
+
+test "phase1: differential liveness, fair actions, Tarjan SCC lasso, and mutants" {
+    region r(mem::page_backing()) {
+        let fair_spec =
+            \\spec FairLiveness
+            \\var pc: int
+            \\var done: bool
+            \\init { pc == 0 done == false }
+            \\action stutter {
+            \\    require pc < 2
+            \\    pc' = pc
+            \\}
+            \\fair action advance(k: int) {
+            \\    require pc == k and pc < 2
+            \\    pc' = pc + 1
+            \\    done' = pc + 1 == 2
+            \\}
+            \\fair action reset {
+            \\    require pc == 2
+            \\    pc' = 0
+            \\    done' = false
+            \\}
+            \\explore { k in 0..1 }
+            \\invariant bounds { pc >= 0 and pc <= 2 }
+            \\liveness live_done { eventually done }
+            \\liveness live_leads { pc == 1 ~> done }
+            \\liveness no_dl { no_deadlock }
+            \\mutant broken_safety {
+            \\    override action advance(k: int) {
+            \\        require pc == k and pc < 2
+            \\        pc' = 5
+            \\    }
+            \\    expect_fail bounds
+            \\}
+            \\mutant broken_liveness {
+            \\    override action advance(k: int) {
+            \\        require pc == k and pc < 2
+            \\        pc' = pc
+            \\    }
+            \\    expect_fail live_done
+            \\}
+        ;
+        let df = expect_explore_equivalent(var r, fair_spec);
+        testing::expect(df.used_packed and !df.fell_back);
+
+        let unfair_lasso =
+            \\spec UnfairLasso
+            \\var x: int
+            \\init { x == 0 }
+            \\action loop0 { require x == 0; x' = 0 }
+            \\action go1 { require x == 0; x' = 1 }
+            \\action back0 { require x == 1; x' = 0 }
+            \\liveness ev1 { eventually x == 1 }
+            \\liveness lt { x == 0 ~> x == 1 }
+        ;
+        let du = expect_explore_equivalent(var r, unfair_lasso);
+        testing::expect(du.used_packed and !du.fell_back);
+        if du.report.liveness_results.at(0) |lr| {
+            testing::expect(!lr.passed and lr.loop_start >= 0 and lr.trace.len() >= 2);
+        }
+
+        let live_edge_cap =
+            \\spec LiveEdgeCap
+            \\var x: int
+            \\init { x == 0 }
+            \\action step(d: int) { x' = (x + d) % 8 }
+            \\explore { d in 1..3 max_liveness_edges = 6 }
+            \\liveness ev { eventually x == 7 }
+        ;
+        let dl = expect_explore_equivalent(var r, live_edge_cap);
+        testing::expect(dl.used_packed and !dl.fell_back);
+        testing::expect(dl.report.truncated);
+    }
+}
+
+test "phase1: lazy graph preview populates html and mermaid while default keeps nodes empty" {
+    region r(mem::page_backing()) {
+        let src =
+            \\spec GraphPreview
+            \\var x: int
+            \\init { x == 0 }
+            \\action inc { require x < 3; x' = x + 1 }
+            \\action dec { require x > 0; x' = x - 1 }
+            \\invariant ok { x >= 0 and x <= 3 }
+        ;
+        var parsed = parser::parse(var r, src);
+        testing::expect(parsed.ok and check::check_spec(var r, var parsed.spec).ok);
+        let fast_rep = eval::explore_with_options(var r, parsed.spec, eval::default_explore_options());
+        testing::expect_equal<i64>(4, fast_rep.distinct_states);
+        testing::expect_equal<i64>(0, fast_rep.nodes.len());
+        testing::expect_equal<i64>(0, fast_rep.edges.len());
+
+        let graph_rep = eval::explore_with_options(var r, parsed.spec, eval::graph_explore_options());
+        testing::expect_equal<i64>(4, graph_rep.distinct_states);
+        testing::expect_equal<i64>(4, graph_rep.nodes.len());
+        testing::expect_equal<i64>(6, graph_rep.edges.len());
+
+        let prv = prover::prove_inductive(var r, parsed.spec);
+        let thm = theorem::prove_theorems(var r, parsed.spec);
+        let html = report::format_html(var r, parsed.spec, graph_rep, prv, thm, 1, 0, 0);
+        testing::expect(mem::contains(html.as_bytes(), "totalNodes"));
+        testing::expect(mem::contains(html.as_bytes(), "GraphPreview"));
+        let mmd = report::format_mermaid(var r, parsed.spec, graph_rep);
+        testing::expect(mem::contains(mmd.as_bytes(), "flowchart LR"));
+        testing::expect(mem::contains(mmd.as_bytes(), "-->"));
     }
 }

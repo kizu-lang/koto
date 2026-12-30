@@ -33,7 +33,7 @@ fn all_passed(
     if exp.eval_error {
         return false;
     }
-    if ast::needs_exploration(spec) and exp.nodes.len() == 0 {
+    if ast::needs_exploration(spec) and exp.distinct_states == 0 {
         return false;
     }
     if exp.truncated and !allow_truncated {
@@ -75,6 +75,7 @@ fn all_passed(
 fn empty_explore(var r: mem::Region) -> eval::ExploreReport {
     return eval::ExploreReport {
         const_vals: array::new<i64>(var r),
+        distinct_states: 0,
         nodes: array::new<eval::StateNode>(var r),
         edges: array::new<eval::StateEdge>(var r),
         total_edges: 0,
@@ -1646,7 +1647,12 @@ fn main() -> io::Error!process::ExitStatus {
 
         let t0 = time::monotonic_millis(handle);
         let exp = if ast::needs_exploration(parsed.spec) {
-            eval::explore(var r, parsed.spec)
+            let exp_opts = if emit_mermaid or html_path.len() > 0 {
+                eval::graph_explore_options()
+            } else {
+                eval::default_explore_options()
+            };
+            eval::explore_with_options(var r, parsed.spec, exp_opts)
         } else {
             empty_explore(var r)
         };
@@ -1705,7 +1711,7 @@ fn main() -> io::Error!process::ExitStatus {
         if all_passed(parsed.spec, exp, prv, thm, allow_truncated) {
             if cache_active {
                 var sdet = string::from_bytes(var r, "spec ");
-                fmt::append_i64(var r, var sdet, exp.nodes.len());
+                fmt::append_i64(var r, var sdet, exp.distinct_states);
                 sdet.append_bytes(var r, " states, ");
                 fmt::append_i64(var r, var sdet, exp.total_edges);
                 sdet.append_bytes(var r, " edges");

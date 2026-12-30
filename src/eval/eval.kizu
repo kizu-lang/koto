@@ -155,10 +155,10 @@ pub struct MutantResult {
     pub heap: ValHeap,
 }
 
-/// Full explicit-state BFS exploration, liveness, and mutant report.
 pub struct ExploreReport {
     pub heap: ValHeap,
     pub const_vals: array::Array<i64>,
+    pub distinct_states: i64,
     pub nodes: array::Array<StateNode>,
     pub edges: array::Array<StateEdge>,
     pub total_edges: i64,
@@ -169,6 +169,13 @@ pub struct ExploreReport {
     pub reach_results: array::Array<ReachResult>,
     pub liveness_results: array::Array<LivenessResult>,
     pub mutant_results: array::Array<MutantResult>,
+}
+
+pub struct ExploreDiag {
+    pub report: ExploreReport,
+    pub used_packed: bool,
+    pub fell_back: bool,
+    pub layout_words: i64,
 }
 
 struct LocalVal {
@@ -4591,6 +4598,7 @@ pub struct StepCandidate {
 }
 
 struct BfsStep {
+    combo: i64,
     param_vals: array::Array<i64>,
     post: array::Array<i64>,
 }
@@ -4621,12 +4629,15 @@ fn collect_bfs_param_steps_rec(
     var locals: array::Array<LocalVal> in sr,
     var heap: ValHeap in heap_r,
     var out: array::Array<BfsStep> in sr,
+    var combo_counter: i64,
     var eval_err: bool,
 ) -> void {
     if eval_err {
         return;
     }
     if pidx >= act.params.len() {
+        let cur_combo = combo_counter;
+        combo_counter = cur_combo + 1;
         if post_dirty {
             copy_into_vals(pre, var post_buf);
             post_dirty = false;
@@ -4642,6 +4653,7 @@ fn collect_bfs_param_steps_rec(
         let enabled = exec_stmt_slice(var heap_r, var sr, spec, cache, act.stmt_ids, const_vals, pre, var post_buf, var post_dirty, var locals, var locals_len, var heap, var eval_err);
         if enabled and !eval_err {
             let cand = BfsStep {
+                combo: cur_combo,
                 param_vals: copy_vals(var sr, param_vals),
                 post: copy_vals(var sr, post_buf),
             };
@@ -4660,7 +4672,7 @@ fn collect_bfs_param_steps_rec(
             }
             collect_bfs_param_steps_rec(
                 var heap_r, var sr, spec, cache, act, const_vals, pre, param_domains, pidx + 1,
-                var param_vals, var post_buf, var post_dirty, var locals, var heap, var out, var eval_err,
+                var param_vals, var post_buf, var post_dirty, var locals, var heap, var out, var combo_counter, var eval_err,
             );
             i = i + 1;
         }
@@ -4693,9 +4705,10 @@ fn collect_action_steps_core(
         var post_dirty = false;
         var locals = array::new<LocalVal>(var sr);
         var raw = array::new<BfsStep>(var sr);
+        var combo_counter: i64 = 0;
         collect_bfs_param_steps_rec(
             var heap_r, var sr, spec, cache, act, const_vals, pre, pdoms, 0,
-            var pvals, var post_buf, var post_dirty, var locals, var heap, var raw, var eval_err,
+            var pvals, var post_buf, var post_dirty, var locals, var heap, var raw, var combo_counter, var eval_err,
         );
         var ri: i64 = 0;
         while raw.at(ri) |bs| {
@@ -4753,30 +4766,150 @@ pub fn collect_action_steps(
     return collect_action_steps_in_heap(var r, spec, act, const_vals, pre, var heap);
 }
 
-fn build_trace(var r: mem::Region, nodes: array::Array<StateNode>, target_id: i64) -> array::Array<TraceStep> {
-    var rev = array::new<i64>(var r);
-    var cur = target_id;
-    while cur >= 0 {
-        rev.push(var r, cur);
-        if nodes.at(cur) |nd| {
-            cur = nd.parent_id;
-        } else {
-            cur = -1;
-        }
+fn copy_state_from_pool(
+    var r: mem::Region,
+    state_pool: array::Array<i64>,
+    total_slots: i64,
+    id: i64,
+) -> array::Array<i64> {
+    var out = array::with_capacity<i64>(var r, total_slots);
+    let base = id * total_slots;
+    var k: i64 = 0;
+    while k < total_slots {
+        var v: i64 = 0;
+        if state_pool.get(base + k) |vv| { v = vv; }
+        out.push(var r, v);
+        k = k + 1;
     }
-    var trace = array::new<TraceStep>(var r);
-    var i = rev.len() - 1;
-    while i >= 0 {
-        if rev.get(i) |nid| {
-            if nodes.at(nid) |nd| {
-                let ts = TraceStep {
-                    action_label: string::from_bytes(var r, nd.action_label.as_bytes()),
-                    vals: copy_vals(var r, nd.vals),
-                };
-                trace.push(var r, move ts);
+    return move out;
+}
+
+fn push_state_to_pool(
+    var r: mem::Region,
+    var state_pool: array::Array<i64> in r,
+    vals: array::Array<i64>,
+) -> void {
+    var k: i64 = 0;
+    while vals.get(k) |v| {
+        state_pool.push(var r, v);
+        k = k + 1;
+    }
+}
+
+fn reexec_find_step_label_generic(
+    var out_r: mem::Region,
+    var sr: mem::Region,
+    spec: ast::Spec,
+    cache: EvalCache,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    const_vals: array::Array<i64>,
+    var heap: ValHeap in out_r,
+    parent_vals: array::Array<i64>,
+    child_vals: array::Array<i64>,
+) -> string::String in out_r {
+    var post_buf = copy_vals(var sr, parent_vals);
+    var locals = array::new<LocalVal>(var sr);
+    var ai: i64 = 0;
+    while ai < spec.actions.len() {
+        var ov_pos: i64 = -1;
+        if action_ov_idx.get(ai) |op| { ov_pos = op; }
+        if action_pdoms.at(ai) |apd| {
+            var pvals = array::with_capacity<i64>(var sr, apd.doms.len());
+            var pki: i64 = 0;
+            while pki < apd.doms.len() {
+                pvals.push(var sr, 0);
+                pki = pki + 1;
+            }
+            var steps = array::new<BfsStep>(var sr);
+            var post_dirty = true;
+            var combo_c: i64 = 0;
+            var dummy_err = false;
+            if ov_pos >= 0 and mutant_idx >= 0 {
+                if spec.mutants.at(mutant_idx) |mut_decl| {
+                    if mut_decl.override_actions.at(ov_pos) |oa| {
+                        collect_bfs_param_steps_rec(
+                            var out_r, var sr, spec, cache, oa, const_vals, parent_vals, apd.doms, 0,
+                            var pvals, var post_buf, var post_dirty, var locals, var heap, var steps, var combo_c, var dummy_err,
+                        );
+                    }
+                }
+            } else if spec.actions.at(ai) |act| {
+                collect_bfs_param_steps_rec(
+                    var out_r, var sr, spec, cache, act, const_vals, parent_vals, apd.doms, 0,
+                    var pvals, var post_buf, var post_dirty, var locals, var heap, var steps, var combo_c, var dummy_err,
+                );
+            }
+            var si: i64 = 0;
+            while steps.at(si) |cand| {
+                if vals_equal(cand.post, child_vals) {
+                    return format_step_label_for_action(var out_r, spec, mutant_idx, action_ov_idx, heap, ai, cand.param_vals);
+                }
+                si = si + 1;
             }
         }
-        i = i - 1;
+        ai = ai + 1;
+    }
+    return string::new(var out_r);
+}
+
+fn build_trace_generic(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    cache: EvalCache,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    const_vals: array::Array<i64>,
+    var heap: ValHeap in out_r,
+    state_pool: array::Array<i64>,
+    total_slots: i64,
+    parent_id: array::Array<u32>,
+    parent_step: array::Array<u32>,
+    target_id: i64,
+) -> array::Array<TraceStep> in out_r {
+    var trace = array::new<TraceStep>(var out_r);
+    region tr_r(mem::page_backing()) {
+        var rev = array::new<i64>(var tr_r);
+        var cur = target_id;
+        while cur >= 0 {
+            rev.push(var tr_r, cur);
+            var pid = empty_u32;
+            if parent_id.get(cur) |p| { pid = p; }
+            if pid == empty_u32 {
+                cur = -1;
+            } else {
+                cur = cast<i64>(pid);
+            }
+        }
+        var i = rev.len() - 1;
+        while i >= 0 {
+            if rev.get(i) |nid| {
+                let vals = copy_state_from_pool(var out_r, state_pool, total_slots, nid);
+                var pid = empty_u32;
+                if parent_id.get(nid) |p| { pid = p; }
+                var lbl = string::new(var out_r);
+                if pid == empty_u32 {
+                    lbl.append_bytes(var out_r, "init");
+                } else {
+                    var code = step_reexec_u32;
+                    if parent_step.get(nid) |c| { code = c; }
+                    if code != step_reexec_u32 {
+                        lbl = format_step_label_from_code(var out_r, var tr_r, spec, mutant_idx, action_ov_idx, action_pdoms, heap, code);
+                    } else {
+                        let pvals_st = copy_state_from_pool(var tr_r, state_pool, total_slots, cast<i64>(pid));
+                        lbl = reexec_find_step_label_generic(var out_r, var tr_r, spec, cache, mutant_idx, action_ov_idx, action_pdoms, const_vals, var heap, pvals_st, vals);
+                    }
+                }
+                let ts = TraceStep {
+                    action_label: move lbl,
+                    vals: move vals,
+                };
+                trace.push(var out_r, move ts);
+            }
+            i = i - 1;
+        }
     }
     return move trace;
 }
@@ -4953,34 +5086,44 @@ fn append_scc_shortest_path(
 }
 
 fn build_liveness_lasso_trace(
-    var r: mem::Region,
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    cache: EvalCache,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    const_vals: array::Array<i64>,
+    var heap: ValHeap in out_r,
     lv: ast::LivenessDecl,
-    nodes: array::Array<StateNode>,
+    state_pool: array::Array<i64>,
+    total_slots: i64,
+    parent_id: array::Array<u32>,
+    parent_step: array::Array<u32>,
     p_parent: array::Array<i64>,
     p_label: array::Array<string::String>,
     anchor_u: i64,
     cyc_nodes: array::Array<i64>,
     cyc_labels: array::Array<string::String>,
     var out_loop_start: i64,
-) -> array::Array<TraceStep> {
-    var tr = array::new<TraceStep>(var r);
+) -> array::Array<TraceStep> in out_r {
+    var tr = array::new<TraceStep>(var out_r);
     if lv.kind == ast::LivenessKind::AlwaysEventually {
-        tr = build_trace(var r, nodes, anchor_u);
+        tr = build_trace_generic(var out_r, spec, cache, mutant_idx, action_ov_idx, action_pdoms, const_vals, var heap, state_pool, total_slots, parent_id, parent_step, anchor_u);
     } else {
-        var rev_seg_n = array::new<i64>(var r);
-        var rev_seg_l = array::new<string::String>(var r);
+        var rev_seg_n = array::new<i64>(var out_r);
+        var rev_seg_l = array::new<string::String>(var out_r);
         var cur = anchor_u;
         while cur >= 0 {
             var pp: i64 = -1;
             if p_parent.get(cur) |pv| { pp = pv; }
             if pp < 0 {
-                tr = build_trace(var r, nodes, cur);
+                tr = build_trace_generic(var out_r, spec, cache, mutant_idx, action_ov_idx, action_pdoms, const_vals, var heap, state_pool, total_slots, parent_id, parent_step, cur);
                 cur = -1;
             } else {
-                rev_seg_n.push(var r, cur);
+                rev_seg_n.push(var out_r, cur);
                 if p_label.at(cur) |pl| {
-                    let ls = string::from_bytes(var r, pl.as_bytes());
-                    rev_seg_l.push(var r, move ls);
+                    let ls = string::from_bytes(var out_r, pl.as_bytes());
+                    rev_seg_l.push(var out_r, move ls);
                 }
                 cur = pp;
             }
@@ -4988,12 +5131,11 @@ fn build_liveness_lasso_trace(
         var sk = rev_seg_n.len() - 1;
         while sk >= 0 {
             if rev_seg_n.get(sk) |sn| {
-                if nodes.at(sn) |nd| {
-                    var lbl_s = string::new(var r);
-                    if rev_seg_l.at(sk) |rl| { lbl_s.append_bytes(var r, rl.as_bytes()); }
-                    let ts = TraceStep { action_label: move lbl_s, vals: copy_vals(var r, nd.vals) };
-                    tr.push(var r, move ts);
-                }
+                var lbl_s = string::new(var out_r);
+                if rev_seg_l.at(sk) |rl| { lbl_s.append_bytes(var out_r, rl.as_bytes()); }
+                let vals = copy_state_from_pool(var out_r, state_pool, total_slots, sn);
+                let ts = TraceStep { action_label: move lbl_s, vals: move vals };
+                tr.push(var out_r, move ts);
             }
             sk = sk - 1;
         }
@@ -5001,12 +5143,11 @@ fn build_liveness_lasso_trace(
     out_loop_start = tr.len() - 1;
     var ci: i64 = 0;
     while cyc_nodes.get(ci) |cn| {
-        if nodes.at(cn) |nd| {
-            var lbl_s = string::new(var r);
-            if cyc_labels.at(ci) |cl| { lbl_s.append_bytes(var r, cl.as_bytes()); }
-            let ts = TraceStep { action_label: move lbl_s, vals: copy_vals(var r, nd.vals) };
-            tr.push(var r, move ts);
-        }
+        var lbl_s = string::new(var out_r);
+        if cyc_labels.at(ci) |cl| { lbl_s.append_bytes(var out_r, cl.as_bytes()); }
+        let vals = copy_state_from_pool(var out_r, state_pool, total_slots, cn);
+        let ts = TraceStep { action_label: move lbl_s, vals: move vals };
+        tr.push(var out_r, move ts);
         ci = ci + 1;
     }
     return move tr;
@@ -5015,7 +5156,7 @@ fn build_liveness_lasso_trace(
 fn find_fair_bad_lasso(
     var r: mem::Region,
     g: AdjGraph,
-    nodes: array::Array<StateNode>,
+    node_depths: array::Array<i64>,
     reachable: array::Array<i64>,
     fair_actions: array::Array<i64>,
     node_fair_en: array::Array<i64>,
@@ -5150,9 +5291,9 @@ fn find_fair_bad_lasso(
                         var best_depth: i64 = 1000000000000;
                         var si: i64 = 0;
                         while scc_nodes.get(si) |x| {
-                            if nodes.at(x) |nd| {
-                                if nd.depth < best_depth or (nd.depth == best_depth and (anchor < 0 or x < anchor)) {
-                                    best_depth = nd.depth;
+                            if node_depths.get(x) |xd| {
+                                if xd < best_depth or (xd == best_depth and (anchor < 0 or x < anchor)) {
+                                    best_depth = xd;
                                     anchor = x;
                                 }
                             }
@@ -5357,8 +5498,15 @@ fn check_single_liveness(
     var lv_r: mem::Region,
     spec: ast::Spec,
     cache: EvalCache,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
     const_vals: array::Array<i64>,
-    nodes: array::Array<StateNode>,
+    state_pool: array::Array<i64>,
+    total_slots: i64,
+    parent_id: array::Array<u32>,
+    parent_step: array::Array<u32>,
+    node_depths: array::Array<i64>,
     g: AdjGraph,
     has_any_enabled_step: array::Array<bool>,
     fair_actions: array::Array<i64>,
@@ -5376,7 +5524,7 @@ fn check_single_liveness(
             var has_step = false;
             if has_any_enabled_step.get(u) |hs| { has_step = hs; }
             if !has_step {
-                let tr = build_trace(var out_r, nodes, u);
+                let tr = build_trace_generic(var out_r, spec, cache, mutant_idx, action_ov_idx, action_pdoms, const_vals, var heap, state_pool, total_slots, parent_id, parent_step, u);
                 return LivenessResult {
                     name: string::from_bytes(var out_r, lv.name.as_bytes()),
                     passed: false,
@@ -5419,8 +5567,7 @@ fn check_single_liveness(
             var locals = array::new<LocalVal>(var sr);
             var batch: i64 = 0;
             while u < n and batch < 256 and sr.bytes_reserved() < 1024 * 1024 {
-                var vals = array::new<i64>(var sr);
-                if nodes.at(u) |nd| { vals = copy_vals(var sr, nd.vals); }
+                let vals = copy_state_from_pool(var sr, state_pool, total_slots, u);
                 var locals_len: i64 = 0;
                 if lv.kind == ast::LivenessKind::AlwaysEventually {
                     let holds_p = eval_expr_rec(var out_r, var sr, spec, cache, lv.cond_a, const_vals, vals, vals, var locals, 0, var locals_len, var heap, 0, var eval_err) != 0;
@@ -5521,7 +5668,7 @@ fn check_single_liveness(
                 var dead_loop: i64 = -1;
                 let empty_cn = array::new<i64>(var lv_r);
                 let empty_cl = array::new<string::String>(var lv_r);
-                dead_tr = build_liveness_lasso_trace(var out_r, lv, nodes, p_parent, p_label, u, empty_cn, empty_cl, var dead_loop);
+                dead_tr = build_liveness_lasso_trace(var out_r, spec, cache, mutant_idx, action_ov_idx, action_pdoms, const_vals, var heap, lv, state_pool, total_slots, parent_id, parent_step, p_parent, p_label, u, empty_cn, empty_cl, var dead_loop);
                 return LivenessResult {
                     name: string::from_bytes(var out_r, lv.name.as_bytes()),
                     passed: false,
@@ -5540,12 +5687,13 @@ fn check_single_liveness(
     var fair_cyc_nodes = array::new<i64>(var lv_r);
     var fair_cyc_labels = array::new<string::String>(var lv_r);
     if find_fair_bad_lasso(
-        var lv_r, g, nodes, reachable, fair_actions, node_fair_en,
+        var lv_r, g, node_depths, reachable, fair_actions, node_fair_en,
         var fair_anchor, var fair_cyc_nodes, var fair_cyc_labels,
     ) {
         var loop_start: i64 = -1;
         let tr = build_liveness_lasso_trace(
-            var out_r, lv, nodes, p_parent, p_label, fair_anchor, fair_cyc_nodes, fair_cyc_labels, var loop_start,
+            var out_r, spec, cache, mutant_idx, action_ov_idx, action_pdoms, const_vals, var heap,
+            lv, state_pool, total_slots, parent_id, parent_step, p_parent, p_label, fair_anchor, fair_cyc_nodes, fair_cyc_labels, var loop_start,
         );
         return LivenessResult {
             name: string::from_bytes(var out_r, lv.name.as_bytes()),
@@ -5633,18 +5781,29 @@ fn all_stop_invs_failed(
 
 fn check_no_deadlock_fast(
     var out_r: mem::Region,
-    nodes: array::Array<StateNode>,
+    spec: ast::Spec,
+    cache: EvalCache,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    const_vals: array::Array<i64>,
+    var heap: ValHeap in out_r,
+    distinct_states: i64,
+    state_pool: array::Array<i64>,
+    total_slots: i64,
+    parent_id: array::Array<u32>,
+    parent_step: array::Array<u32>,
     has_any_enabled_step: array::Array<bool>,
     truncated: bool,
     lv: ast::LivenessDecl,
 ) -> LivenessResult in out_r {
-    let n = nodes.len();
+    let n = distinct_states;
     var u: i64 = 0;
     while u < n {
         var has_step = false;
         if has_any_enabled_step.get(u) |hs| { has_step = hs; }
         if !has_step {
-            let tr = build_trace(var out_r, nodes, u);
+            let tr = build_trace_generic(var out_r, spec, cache, mutant_idx, action_ov_idx, action_pdoms, const_vals, var heap, state_pool, total_slots, parent_id, parent_step, u);
             return LivenessResult {
                 name: string::from_bytes(var out_r, lv.name.as_bytes()),
                 passed: false,
@@ -5679,11 +5838,11 @@ fn check_no_deadlock_fast(
     };
 }
 
-fn run_bfs_core(
+fn run_bfs_generic(
     var r: mem::Region,
     spec: ast::Spec,
     mutant_idx: i64,
-    record_edges: bool,
+    opts: ExploreOptions,
     stop_on_fail_invs: array::Array<string::String>,
 ) -> ExploreReport {
     var heap = new_val_heap(var r);
@@ -5692,6 +5851,7 @@ fn run_bfs_core(
     var eval_err = heap.fault.len() > 0;
     let total_slots = ast::total_state_slots(spec);
 
+    var distinct_states: i64 = 0;
     var nodes = array::new<StateNode>(var r);
     var edges = array::new<StateEdge>(var r);
     var total_edges: i64 = 0;
@@ -5775,14 +5935,17 @@ fn run_bfs_core(
             fai = fai + 1;
         }
 
+        var state_pool = array::new<i64>(var bfs_tmp);
+        var parent_id = array::new<u32>(var bfs_tmp);
+        var parent_step = array::new<u32>(var bfs_tmp);
+        var node_depths = array::new<i64>(var bfs_tmp);
+
         var fair_inst_map = map::new<[]u8, i64>(var bfs_tmp);
         var num_fair_inst: i64 = 0;
         var node_en_lists = array::new<array::Array<i64>>(var bfs_tmp);
         var has_any_enabled_step = array::new<bool>(var bfs_tmp);
 
         var seen = map::new<[]u8, i64>(var bfs_tmp);
-        var queue = array::new<i64>(var bfs_tmp);
-
         var all_from = array::new<i64>(var bfs_tmp);
         var all_to = array::new<i64>(var bfs_tmp);
         var all_act = array::new<i64>(var bfs_tmp);
@@ -5797,18 +5960,25 @@ fn run_bfs_core(
         while init_states.at(si) |st| {
             encode_state_key(var bfs_tmp, st, var init_key_buf);
             if !seen.contains(init_key_buf.as_bytes()) {
-                if nodes.len() < spec.explore_max_states {
-                    let nid = nodes.len();
+                if distinct_states < spec.explore_max_states {
+                    let nid = distinct_states;
+                    distinct_states = distinct_states + 1;
                     let _ = seen.put(var bfs_tmp, init_key_buf.as_bytes(), nid);
-                    let sn = StateNode {
-                        id: nid,
-                        vals: copy_vals(var r, st),
-                        parent_id: -1,
-                        action_label: string::from_bytes(var r, "init"),
-                        depth: 0,
-                        is_init: true,
-                    };
-                    nodes.push(var r, move sn);
+                    push_state_to_pool(var bfs_tmp, var state_pool, st);
+                    parent_id.push(var bfs_tmp, empty_u32);
+                    parent_step.push(var bfs_tmp, empty_u32);
+                    node_depths.push(var bfs_tmp, 0);
+                    if opts.record_graph and nid < opts.max_graph_nodes {
+                        let sn = StateNode {
+                            id: nid,
+                            vals: copy_vals(var r, st),
+                            parent_id: -1,
+                            action_label: string::from_bytes(var r, "init"),
+                            depth: 0,
+                            is_init: true,
+                        };
+                        nodes.push(var r, move sn);
+                    }
                     if need_deadlock_check {
                         has_any_enabled_step.push(var bfs_tmp, false);
                     }
@@ -5816,7 +5986,6 @@ fn run_bfs_core(
                         let empty_en = array::new<i64>(var bfs_tmp);
                         node_en_lists.push(var bfs_tmp, move empty_en);
                     }
-                    queue.push(var bfs_tmp, nid);
                 } else {
                     truncated = true;
                 }
@@ -5827,7 +5996,7 @@ fn run_bfs_core(
         eval_err = eval_err or heap.fault.len() > 0;
         var stop_now = eval_err;
         var qhead: i64 = 0;
-        while qhead < queue.len() and !stop_now {
+        while qhead < distinct_states and !stop_now {
             region sr(mem::page_backing()) {
                 var key_buf = string::new(var sr);
                 var locals = array::new<LocalVal>(var sr);
@@ -5838,17 +6007,13 @@ fn run_bfs_core(
                     pti = pti + 1;
                 }
                 var batch: i64 = 0;
-                while qhead < queue.len() and !stop_now and batch < 64 and sr.bytes_reserved() < 2 * 1024 * 1024 {
-                    var cur_id: i64 = -1;
-                    if queue.get(qhead) |id| { cur_id = id; }
+                while qhead < distinct_states and !stop_now and batch < 64 and sr.bytes_reserved() < 2 * 1024 * 1024 {
+                    let cur_id = qhead;
                     qhead = qhead + 1;
 
-                    var cur_vals = array::new<i64>(var sr);
+                    let cur_vals = copy_state_from_pool(var sr, state_pool, total_slots, cur_id);
                     var cur_depth: i64 = 0;
-                    if nodes.at(cur_id) |nd| {
-                        cur_vals = copy_vals(var sr, nd.vals);
-                        cur_depth = nd.depth;
-                    }
+                    if node_depths.get(cur_id) |cd| { cur_depth = cd; }
 
                     ii = 0;
                     while spec.invariants.at(ii) |inv| {
@@ -5863,7 +6028,7 @@ fn run_bfs_core(
                                     eval_err = true;
                                     stop_now = true;
                                 } else if !holds {
-                                    let tr = build_trace(var r, nodes, cur_id);
+                                    let tr = build_trace_generic(var r, spec, cache, mutant_idx, action_ov_idx, action_pdoms, const_vals, var heap, state_pool, total_slots, parent_id, parent_step, cur_id);
                                     if inv_results.at_mut(ii) |var ir| {
                                         ir.passed = false;
                                         ir.trace = move tr;
@@ -5890,7 +6055,7 @@ fn run_bfs_core(
                                     eval_err = true;
                                     stop_now = true;
                                 } else if reached_now {
-                                    let tr = build_trace(var r, nodes, cur_id);
+                                    let tr = build_trace_generic(var r, spec, cache, mutant_idx, action_ov_idx, action_pdoms, const_vals, var heap, state_pool, total_slots, parent_id, parent_step, cur_id);
                                     if reach_results.at_mut(ri) |var rr| {
                                         rr.reached = true;
                                         rr.depth = cur_depth;
@@ -5906,6 +6071,7 @@ fn run_bfs_core(
                     var ai: i64 = 0;
                     while ai < spec.actions.len() and !stop_now {
                         var steps = array::new<BfsStep>(var sr);
+                        var combo_c: i64 = 0;
                         var ov_pos: i64 = -1;
                         if action_ov_idx.get(ai) |op| { ov_pos = op; }
                         if action_pdoms.at(ai) |apd| {
@@ -5920,7 +6086,7 @@ fn run_bfs_core(
                                     if mut_decl.override_actions.at(ov_pos) |oa| {
                                         collect_bfs_param_steps_rec(
                                             var r, var sr, spec, cache, oa, const_vals, cur_vals, apd.doms, 0,
-                                            var pvals, var post_buf, var post_dirty, var locals, var heap, var steps, var eval_err,
+                                            var pvals, var post_buf, var post_dirty, var locals, var heap, var steps, var combo_c, var eval_err,
                                         );
                                     }
                                 }
@@ -5928,7 +6094,7 @@ fn run_bfs_core(
                                 if spec.actions.at(ai) |act| {
                                     collect_bfs_param_steps_rec(
                                         var r, var sr, spec, cache, act, const_vals, cur_vals, apd.doms, 0,
-                                        var pvals, var post_buf, var post_dirty, var locals, var heap, var steps, var eval_err,
+                                        var pvals, var post_buf, var post_dirty, var locals, var heap, var steps, var combo_c, var eval_err,
                                     );
                                 }
                             }
@@ -5983,18 +6149,10 @@ fn run_bfs_core(
                                                 stop_now = true;
                                             } else if !holds {
                                                 if !has_label {
-                                                    if ov_pos >= 0 and mutant_idx >= 0 {
-                                                        if spec.mutants.at(mutant_idx) |mut_decl| {
-                                                            if mut_decl.override_actions.at(ov_pos) |oa| {
-                                                                cached_label = format_action_label_with_heap(var sr, spec, heap, oa, cand.param_vals);
-                                                            }
-                                                        }
-                                                    } else if spec.actions.at(ai) |act| {
-                                                        cached_label = format_action_label_with_heap(var sr, spec, heap, act, cand.param_vals);
-                                                    }
+                                                    cached_label = format_step_label_for_action(var sr, spec, mutant_idx, action_ov_idx, heap, ai, cand.param_vals);
                                                     has_label = true;
                                                 }
-                                                var tr = build_trace(var r, nodes, cur_id);
+                                                var tr = build_trace_generic(var r, spec, cache, mutant_idx, action_ov_idx, action_pdoms, const_vals, var heap, state_pool, total_slots, parent_id, parent_step, cur_id);
                                                 let step_last = TraceStep {
                                                     action_label: string::from_bytes(var r, cached_label.as_bytes()),
                                                     vals: copy_vals(var r, cand.post),
@@ -6020,30 +6178,29 @@ fn run_bfs_core(
                                 if seen.get(key_buf.as_bytes()) |existing| {
                                     to_id = existing;
                                 } else {
-                                    if nodes.len() < spec.explore_max_states {
-                                        if !has_label {
-                                            if ov_pos >= 0 and mutant_idx >= 0 {
-                                                if spec.mutants.at(mutant_idx) |mut_decl| {
-                                                    if mut_decl.override_actions.at(ov_pos) |oa| {
-                                                        cached_label = format_action_label_with_heap(var sr, spec, heap, oa, cand.param_vals);
-                                                    }
-                                                }
-                                            } else if spec.actions.at(ai) |act| {
-                                                cached_label = format_action_label_with_heap(var sr, spec, heap, act, cand.param_vals);
-                                            }
-                                            has_label = true;
-                                        }
-                                        to_id = nodes.len();
+                                    if distinct_states < spec.explore_max_states {
+                                        to_id = distinct_states;
+                                        distinct_states = distinct_states + 1;
                                         let _ = seen.put(var bfs_tmp, key_buf.as_bytes(), to_id);
-                                        let sn = StateNode {
-                                            id: to_id,
-                                            vals: copy_vals(var r, cand.post),
-                                            parent_id: cur_id,
-                                            action_label: string::from_bytes(var r, cached_label.as_bytes()),
-                                            depth: cur_depth + 1,
-                                            is_init: false,
-                                        };
-                                        nodes.push(var r, move sn);
+                                        push_state_to_pool(var bfs_tmp, var state_pool, cand.post);
+                                        parent_id.push(var bfs_tmp, cast<u32>(cur_id));
+                                        parent_step.push(var bfs_tmp, encode_step_code(ai, cand.combo));
+                                        node_depths.push(var bfs_tmp, cur_depth + 1);
+                                        if opts.record_graph and to_id < opts.max_graph_nodes {
+                                            if !has_label {
+                                                cached_label = format_step_label_for_action(var sr, spec, mutant_idx, action_ov_idx, heap, ai, cand.param_vals);
+                                                has_label = true;
+                                            }
+                                            let sn = StateNode {
+                                                id: to_id,
+                                                vals: copy_vals(var r, cand.post),
+                                                parent_id: cur_id,
+                                                action_label: string::from_bytes(var r, cached_label.as_bytes()),
+                                                depth: cur_depth + 1,
+                                                is_init: false,
+                                            };
+                                            nodes.push(var r, move sn);
+                                        }
                                         if need_deadlock_check {
                                             has_any_enabled_step.push(var bfs_tmp, false);
                                         }
@@ -6051,27 +6208,18 @@ fn run_bfs_core(
                                             let empty_en = array::new<i64>(var bfs_tmp);
                                             node_en_lists.push(var bfs_tmp, move empty_en);
                                         }
-                                        queue.push(var bfs_tmp, to_id);
                                     } else {
                                         truncated = true;
                                     }
                                 }
                                 if to_id >= 0 {
                                     total_edges = total_edges + 1;
-                                    let want_vis_edge = record_edges and edges.len() < 4000;
+                                    let want_vis_edge = opts.record_graph and cur_id < opts.max_graph_nodes and to_id < opts.max_graph_nodes and edges.len() < opts.max_graph_edges;
                                     let can_add_live_edge = need_liveness_graph
                                         and all_from.len() < liveness_edge_cap
                                         and (spec.explore_max_liveness_edges > 0 or bfs_tmp.bytes_reserved() < liveness_mem_cap);
                                     if (want_vis_edge or can_add_live_edge) and !has_label {
-                                        if ov_pos >= 0 and mutant_idx >= 0 {
-                                            if spec.mutants.at(mutant_idx) |mut_decl| {
-                                                if mut_decl.override_actions.at(ov_pos) |oa| {
-                                                    cached_label = format_action_label_with_heap(var sr, spec, heap, oa, cand.param_vals);
-                                                }
-                                            }
-                                        } else if spec.actions.at(ai) |act| {
-                                            cached_label = format_action_label_with_heap(var sr, spec, heap, act, cand.param_vals);
-                                        }
+                                        cached_label = format_step_label_for_action(var sr, spec, mutant_idx, action_ov_idx, heap, ai, cand.param_vals);
                                         has_label = true;
                                     }
                                     if want_vis_edge {
@@ -6112,7 +6260,7 @@ fn run_bfs_core(
             }
         }
 
-        if nodes.len() == 0 or eval_err {
+        if distinct_states == 0 or eval_err {
             var li: i64 = 0;
             while spec.liveness.at(li) |lv| {
                 let reason = if eval_err { "evaluation failed" } else { "no initial states" };
@@ -6131,7 +6279,10 @@ fn run_bfs_core(
         } else if need_deadlock_check and !need_liveness_graph and !stop_now {
             var li: i64 = 0;
             while spec.liveness.at(li) |lv| {
-                let lres = check_no_deadlock_fast(var r, nodes, has_any_enabled_step, truncated, lv);
+                let lres = check_no_deadlock_fast(
+                    var r, spec, cache, mutant_idx, action_ov_idx, action_pdoms, const_vals, var heap,
+                    distinct_states, state_pool, total_slots, parent_id, parent_step, has_any_enabled_step, truncated, lv,
+                );
                 liveness_results.push(var r, move lres);
                 li = li + 1;
             }
@@ -6142,7 +6293,7 @@ fn run_bfs_core(
                 fair_actions.push(var bfs_tmp, fidx);
                 fidx = fidx + 1;
             }
-            let total_fair_cells = nodes.len() * num_fair_inst;
+            let total_fair_cells = distinct_states * num_fair_inst;
             var node_fair_en = array::with_capacity<i64>(var bfs_tmp, total_fair_cells);
             var fc: i64 = 0;
             while fc < total_fair_cells {
@@ -6150,7 +6301,7 @@ fn run_bfs_core(
                 fc = fc + 1;
             }
             var nu: i64 = 0;
-            while nu < nodes.len() {
+            while nu < distinct_states {
                 if node_en_lists.at(nu) |elist| {
                     var ek: i64 = 0;
                     while elist.get(ek) |fid| {
@@ -6166,14 +6317,15 @@ fn run_bfs_core(
             }
 
             let adj = build_adj_graph(
-                var bfs_tmp, nodes.len(), all_from, move all_to, move all_act, move all_lbl_id, move edge_label_pool,
+                var bfs_tmp, distinct_states, all_from, move all_to, move all_act, move all_lbl_id, move edge_label_pool,
             );
             var li: i64 = 0;
             while spec.liveness.at(li) |lv| {
                 if !eval_err {
                     region lv_r(mem::page_backing()) {
                         let lres = check_single_liveness(
-                            var r, var lv_r, spec, cache, const_vals, nodes, adj, has_any_enabled_step,
+                            var r, var lv_r, spec, cache, mutant_idx, action_ov_idx, action_pdoms, const_vals,
+                            state_pool, total_slots, parent_id, parent_step, node_depths, adj, has_any_enabled_step,
                             fair_actions, node_fair_en, truncated, lv, var heap, var eval_err,
                         );
                         liveness_results.push(var r, move lres);
@@ -6196,6 +6348,7 @@ fn run_bfs_core(
     return ExploreReport {
         heap: move heap,
         const_vals: move const_vals,
+        distinct_states: distinct_states,
         nodes: move nodes,
         edges: move edges,
         total_edges: total_edges,
@@ -6209,10 +6362,56 @@ fn run_bfs_core(
     };
 }
 
+fn run_bfs_core_diag(
+    var r: mem::Region,
+    spec: ast::Spec,
+    mutant_idx: i64,
+    opts: ExploreOptions,
+    stop_on_fail_invs: array::Array<string::String>,
+) -> ExploreDiag {
+    if !opts.force_generic {
+        let out = run_bfs_packed(var r, spec, mutant_idx, opts, stop_on_fail_invs);
+        if !out.fell_back {
+            return ExploreDiag {
+                report: move out.report,
+                used_packed: true,
+                fell_back: false,
+                layout_words: out.layout_words,
+            };
+        }
+        let rep = run_bfs_generic(var r, spec, mutant_idx, opts, stop_on_fail_invs);
+        return ExploreDiag {
+            report: move rep,
+            used_packed: false,
+            fell_back: out.layout_supported,
+            layout_words: 0,
+        };
+    }
+    let rep = run_bfs_generic(var r, spec, mutant_idx, opts, stop_on_fail_invs);
+    return ExploreDiag {
+        report: move rep,
+        used_packed: false,
+        fell_back: false,
+        layout_words: 0,
+    };
+}
+
+fn run_bfs_core(
+    var r: mem::Region,
+    spec: ast::Spec,
+    mutant_idx: i64,
+    opts: ExploreOptions,
+    stop_on_fail_invs: array::Array<string::String>,
+) -> ExploreReport {
+    let diag = run_bfs_core_diag(var r, spec, mutant_idx, opts, stop_on_fail_invs);
+    return move diag.report;
+}
+
 fn run_single_mutant_core(
     var r: mem::Region,
     spec: ast::Spec,
     mi: i64,
+    force_generic: bool,
     var out_eval_err: bool,
     var out_eval_err_msg: string::String in r,
 ) -> MutantResult in r {
@@ -6249,8 +6448,14 @@ fn run_single_mutant_core(
                 }
             }
 
-            let mrep = run_bfs_core(var mut_r, spec, mi, false, stop_invs);
-            states_explored = mrep.nodes.len();
+            let mopts = ExploreOptions {
+                record_graph: false,
+                max_graph_nodes: 0,
+                max_graph_edges: 0,
+                force_generic: force_generic,
+            };
+            let mrep = run_bfs_core(var mut_r, spec, mi, mopts, stop_invs);
+            states_explored = mrep.distinct_states;
             if mrep.eval_error and !out_eval_err {
                 out_eval_err = true;
                 out_eval_err_msg = string::from_bytes(var r, mrep.eval_error_msg.as_bytes());
@@ -6349,25 +6554,62 @@ fn run_single_mutant_core(
     };
 }
 
+pub fn analyze_spec_layout(var r: mem::Region, spec: ast::Spec) -> StateLayout {
+    var out = unsupported_layout(var r);
+    region heap_r(mem::page_backing()) {
+        var heap = new_val_heap(var heap_r);
+        let const_vals = resolve_consts_for_mutant_in_heap(var heap_r, spec, -1, var heap);
+        var init_trunc = false;
+        var eval_err = heap.fault.len() > 0;
+        region tmp(mem::page_backing()) {
+            let cache = build_eval_cache(var tmp, spec);
+            let init_states = enumerate_init_states_core(var tmp, var heap_r, spec, cache, const_vals, var heap, var init_trunc, var eval_err);
+            if !eval_err and heap.fault.len() == 0 and init_states.len() > 0 {
+                out = analyze_state_layout(var r, spec, -1, const_vals, init_states, heap);
+            }
+        }
+    }
+    return move out;
+}
+
+pub fn explore_base_diag(var r: mem::Region, spec: ast::Spec, opts: ExploreOptions) -> ExploreDiag {
+    let empty_stops = array::new<string::String>(var r);
+    return run_bfs_core_diag(var r, spec, -1, opts, empty_stops);
+}
+
 pub fn explore_base(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
     let empty_stops = array::new<string::String>(var r);
-    return run_bfs_core(var r, spec, -1, true, empty_stops);
+    return run_bfs_core(var r, spec, -1, default_explore_options(), empty_stops);
 }
 
 pub fn explore_single_mutant(var r: mem::Region, spec: ast::Spec, mutant_idx: i64) -> MutantResult {
     var dummy_err = false;
     var dummy_msg = string::new(var r);
-    return run_single_mutant_core(var r, spec, mutant_idx, var dummy_err, var dummy_msg);
+    return run_single_mutant_core(var r, spec, mutant_idx, false, var dummy_err, var dummy_msg);
 }
 
-pub fn explore(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
+pub fn explore_with_options(var r: mem::Region, spec: ast::Spec, opts: ExploreOptions) -> ExploreReport {
     let empty_stops = array::new<string::String>(var r);
-    var report = run_bfs_core(var r, spec, -1, true, empty_stops);
+    var report = run_bfs_core(var r, spec, -1, opts, empty_stops);
     var mi: i64 = 0;
     while mi < spec.mutants.len() {
-        let mres = run_single_mutant_core(var r, spec, mi, var report.eval_error, var report.eval_error_msg);
+        let mres = run_single_mutant_core(var r, spec, mi, opts.force_generic, var report.eval_error, var report.eval_error_msg);
         report.mutant_results.push(var r, move mres);
         mi = mi + 1;
     }
     return move report;
+}
+
+pub fn explore_generic(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
+    let opts = ExploreOptions {
+        record_graph: false,
+        max_graph_nodes: 0,
+        max_graph_edges: 0,
+        force_generic: true,
+    };
+    return explore_with_options(var r, spec, opts);
+}
+
+pub fn explore(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
+    return explore_with_options(var r, spec, default_explore_options());
 }

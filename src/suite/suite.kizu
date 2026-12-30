@@ -289,7 +289,7 @@ fn check_holds_summary(
         out_detail.append_bytes(var r, exp.eval_error_msg.as_bytes());
         return false;
     }
-    if ast::needs_exploration(spec) and exp.nodes.len() == 0 {
+    if ast::needs_exploration(spec) and exp.distinct_states == 0 {
         out_detail.append_bytes(var r, "0 initial states");
         return false;
     }
@@ -304,7 +304,7 @@ fn check_holds_summary(
                 if ir.passed {
                     out_detail.append_bytes(var r, prop_name);
                     out_detail.append_bytes(var r, " (");
-                    fmt::append_i64(var r, var out_detail, exp.nodes.len());
+                    fmt::append_i64(var r, var out_detail, exp.distinct_states);
                     out_detail.append_bytes(var r, " states)");
                     return true;
                 }
@@ -376,7 +376,7 @@ fn check_holds_summary(
         }
         i = i + 1;
     }
-    fmt::append_i64(var r, var out_detail, exp.nodes.len());
+    fmt::append_i64(var r, var out_detail, exp.distinct_states);
     out_detail.append_bytes(var r, " states, ");
     fmt::append_i64(var r, var out_detail, exp.total_edges);
     out_detail.append_bytes(var r, " edges");
@@ -838,6 +838,7 @@ pub fn run_suite_from_source_cached(
                                 eval::ExploreReport {
                                     heap: eval::new_val_heap(var file_r),
                                     const_vals: array::new<i64>(var file_r),
+                                    distinct_states: 0,
                                     nodes: array::new<eval::StateNode>(var file_r),
                                     edges: array::new<eval::StateEdge>(var file_r),
                                     total_edges: 0,
@@ -902,7 +903,7 @@ pub fn run_suite_from_source_cached(
                                     if parsed_m.entries.at(orig_idx) |ent| {
                                         var row_pass = false;
                                         var row_detail = string::new(var r);
-                                        var row_states: i64 = base_exp.nodes.len();
+                                        var row_states: i64 = base_exp.distinct_states;
                                         var row_edges: i64 = base_exp.total_edges;
                                         var row_ms: i64 = base_ms;
 

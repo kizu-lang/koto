@@ -1,0 +1,459 @@
+import std::array;
+import std::mem;
+
+pub const empty_u32: u32 = 4294967295;
+pub const step_reexec_u32: u32 = 4294967294;
+const max_state_id_u32: i64 = 4294967293;
+
+pub fn mix64(x: u64) -> u64 {
+    var z = x + 11400714819323198485;
+    z = (z ^ (z >> 30)) * 13787848793156543929;
+    z = (z ^ (z >> 27)) * 10723151780598845931;
+    return z ^ (z >> 31);
+}
+
+pub fn hash_words_slice(words: []u64, off: i64, w: i64) -> u64 {
+    var h: u64 = 5871781006564002453;
+    var i: i64 = 0;
+    while i < w {
+        h = mix64(h ^ words[off + i]);
+        i = i + 1;
+    }
+    return h;
+}
+
+pub fn encode_step_code(action_idx: i64, combo_idx: i64) -> u32 {
+    if action_idx >= 0 and action_idx < 1023 and combo_idx >= 0 and combo_idx < 4194304 {
+        return (cast<u32>(action_idx) << 22) | cast<u32>(combo_idx);
+    }
+    return step_reexec_u32;
+}
+
+pub fn step_code_action(code: u32) -> i64 {
+    return cast<i64>(code >> 22);
+}
+
+pub fn step_code_combo(code: u32) -> i64 {
+    return cast<i64>(code & 4194303);
+}
+
+fn next_pow2_cap(min_cap: i64) -> i64 {
+    var c: i64 = 256;
+    while c < min_cap and c < 1073741824 {
+        c = c * 2;
+    }
+    return c;
+}
+
+fn initial_table_cap(max_states: i64) -> i64 {
+    if max_states <= 64 {
+        return 256;
+    }
+    if max_states <= 512 {
+        return 1024;
+    }
+    return 4096;
+}
+
+fn oom_trap() -> void {
+    var empty = array::new_alloc<u8>(mem::page_allocator());
+    defer empty.deinit(mem::page_allocator());
+    let _ = empty.pop_or_panic();
+}
+
+fn alloc_push_u64(var arr: array::Array<u64>, val: u64) -> void {
+    if arr.push_alloc(mem::page_allocator(), val) {
+        return;
+    } else |_| {
+        oom_trap();
+        return;
+    }
+}
+
+fn alloc_push_u32(var arr: array::Array<u32>, val: u32) -> void {
+    if arr.push_alloc(mem::page_allocator(), val) {
+        return;
+    } else |_| {
+        oom_trap();
+        return;
+    }
+}
+
+fn alloc_reserve_u64(var arr: array::Array<u64>, n: i64) -> void {
+    if n <= 0 {
+        return;
+    }
+    if arr.reserve_alloc(mem::page_allocator(), n) {
+        return;
+    } else |_| {
+        oom_trap();
+        return;
+    }
+}
+
+fn alloc_reserve_u32(var arr: array::Array<u32>, n: i64) -> void {
+    if n <= 0 {
+        return;
+    }
+    if arr.reserve_alloc(mem::page_allocator(), n) {
+        return;
+    } else |_| {
+        oom_trap();
+        return;
+    }
+}
+
+pub struct PackedStateTable1 {
+    pub states: array::Array<u64>,
+    pub buckets: array::Array<u32>,
+    pub parent_id: array::Array<u32>,
+    pub parent_step: array::Array<u32>,
+    pub cap: i64,
+    pub grow_at: i64,
+    pub mask: u64,
+}
+
+pub fn table1_new(max_states: i64) -> PackedStateTable1 {
+    let alloc = mem::page_allocator();
+    let cap = next_pow2_cap(initial_table_cap(max_states));
+    var buckets = array::new_alloc<u32>(alloc);
+    alloc_reserve_u32(var buckets, cap);
+    var i: i64 = 0;
+    while i < cap {
+        alloc_push_u32(var buckets, empty_u32);
+        i = i + 1;
+    }
+    var states = array::new_alloc<u64>(alloc);
+    var parent_id = array::new_alloc<u32>(alloc);
+    var parent_step = array::new_alloc<u32>(alloc);
+    let init_nodes = if max_states < 256 and max_states > 0 { max_states } else { 256 };
+    alloc_reserve_u64(var states, init_nodes);
+    alloc_reserve_u32(var parent_id, init_nodes);
+    alloc_reserve_u32(var parent_step, init_nodes);
+    return PackedStateTable1 {
+        states: move states,
+        buckets: move buckets,
+        parent_id: move parent_id,
+        parent_step: move parent_step,
+        cap: cap,
+        grow_at: (cap * 5) / 8,
+        mask: cast<u64>(cap - 1),
+    };
+}
+
+pub fn table1_deinit(move tbl: PackedStateTable1) -> void {
+    let alloc = mem::page_allocator();
+    tbl.states.deinit(alloc);
+    tbl.buckets.deinit(alloc);
+    tbl.parent_id.deinit(alloc);
+    tbl.parent_step.deinit(alloc);
+}
+
+fn table1_grow(var tbl: PackedStateTable1) -> void {
+    let alloc = mem::page_allocator();
+    let new_cap = tbl.cap * 2;
+    let new_mask = cast<u64>(new_cap - 1);
+    tbl.buckets.clear(alloc);
+    alloc_reserve_u32(var tbl.buckets, new_cap);
+    var i: i64 = 0;
+    while i < new_cap {
+        alloc_push_u32(var tbl.buckets, empty_u32);
+        i = i + 1;
+    }
+    let n = tbl.states.len();
+    let sslice = tbl.states.as_slice();
+    let bmut = tbl.buckets.as_mut_slice();
+    var id: i64 = 0;
+    while id < n {
+        var pos = cast<i64>(mix64(sslice[id]) & new_mask);
+        while bmut[pos] != empty_u32 {
+            pos = cast<i64>((cast<u64>(pos) + 1) & new_mask);
+        }
+        bmut[pos] = cast<u32>(id);
+        id = id + 1;
+    }
+    tbl.cap = new_cap;
+    tbl.grow_at = (new_cap * 5) / 8;
+    tbl.mask = new_mask;
+}
+
+pub fn table1_find_or_insert(
+    var tbl: PackedStateTable1,
+    key: u64,
+    parent: u32,
+    step: u32,
+    max_states: i64,
+    var is_new: bool,
+    var truncated: bool,
+) -> i64 {
+    let h = mix64(key);
+    var pos = cast<i64>(h & tbl.mask);
+    {
+        let bslice = tbl.buckets.as_slice();
+        let sslice = tbl.states.as_slice();
+        let m = tbl.mask;
+        while true {
+            let sid = bslice[pos];
+            if sid == empty_u32 {
+                break;
+            }
+            if sslice[cast<i64>(sid)] == key {
+                is_new = false;
+                return cast<i64>(sid);
+            }
+            pos = cast<i64>((cast<u64>(pos) + 1) & m);
+        }
+    }
+
+    let nid = tbl.states.len();
+    if nid >= max_states or nid >= max_state_id_u32 {
+        is_new = false;
+        truncated = true;
+        return -1;
+    }
+
+    if nid >= tbl.grow_at {
+        table1_grow(var tbl);
+        let m = tbl.mask;
+        pos = cast<i64>(h & m);
+        let bslice = tbl.buckets.as_slice();
+        while bslice[pos] != empty_u32 {
+            pos = cast<i64>((cast<u64>(pos) + 1) & m);
+        }
+    }
+
+    alloc_push_u64(var tbl.states, key);
+    alloc_push_u32(var tbl.parent_id, parent);
+    alloc_push_u32(var tbl.parent_step, step);
+    {
+        let bmut = tbl.buckets.as_mut_slice();
+        bmut[pos] = cast<u32>(nid);
+    }
+    is_new = true;
+    return nid;
+}
+
+pub struct SlotW {
+    pub hash32: u32,
+    pub id: u32,
+}
+
+fn alloc_push_slotw(var arr: array::Array<SlotW>, val: SlotW) -> void {
+    if arr.push_alloc(mem::page_allocator(), val) {
+        return;
+    } else |_| {
+        oom_trap();
+        return;
+    }
+}
+
+fn alloc_reserve_slotw(var arr: array::Array<SlotW>, n: i64) -> void {
+    if n <= 0 {
+        return;
+    }
+    if arr.reserve_alloc(mem::page_allocator(), n) {
+        return;
+    } else |_| {
+        oom_trap();
+        return;
+    }
+}
+
+pub struct PackedStateTableW {
+    pub words: i64,
+    pub count: i64,
+    pub pool: array::Array<u64>,
+    pub buckets: array::Array<SlotW>,
+    pub parent_id: array::Array<u32>,
+    pub parent_step: array::Array<u32>,
+    pub cap: i64,
+    pub grow_at: i64,
+    pub mask: u64,
+}
+
+pub fn tablew_new(words: i64, max_states: i64) -> PackedStateTableW {
+    let alloc = mem::page_allocator();
+    let cap = next_pow2_cap(initial_table_cap(max_states));
+    var buckets = array::new_alloc<SlotW>(alloc);
+    alloc_reserve_slotw(var buckets, cap);
+    let empty = SlotW { hash32: 0, id: empty_u32 };
+    var i: i64 = 0;
+    while i < cap {
+        alloc_push_slotw(var buckets, empty);
+        i = i + 1;
+    }
+    var pool = array::new_alloc<u64>(alloc);
+    var parent_id = array::new_alloc<u32>(alloc);
+    var parent_step = array::new_alloc<u32>(alloc);
+    let init_nodes = if max_states < 256 and max_states > 0 { max_states } else { 256 };
+    alloc_reserve_u64(var pool, init_nodes * words);
+    alloc_reserve_u32(var parent_id, init_nodes);
+    alloc_reserve_u32(var parent_step, init_nodes);
+    return PackedStateTableW {
+        words: words,
+        count: 0,
+        pool: move pool,
+        buckets: move buckets,
+        parent_id: move parent_id,
+        parent_step: move parent_step,
+        cap: cap,
+        grow_at: (cap * 5) / 8,
+        mask: cast<u64>(cap - 1),
+    };
+}
+
+pub fn tablew_deinit(move tbl: PackedStateTableW) -> void {
+    let alloc = mem::page_allocator();
+    tbl.pool.deinit(alloc);
+    tbl.buckets.deinit(alloc);
+    tbl.parent_id.deinit(alloc);
+    tbl.parent_step.deinit(alloc);
+}
+
+fn tablew_grow(var tbl: PackedStateTableW) -> void {
+    let alloc = mem::page_allocator();
+    let new_cap = tbl.cap * 2;
+    let new_mask = cast<u64>(new_cap - 1);
+    tbl.buckets.clear(alloc);
+    alloc_reserve_slotw(var tbl.buckets, new_cap);
+    let empty = SlotW { hash32: 0, id: empty_u32 };
+    var i: i64 = 0;
+    while i < new_cap {
+        alloc_push_slotw(var tbl.buckets, empty);
+        i = i + 1;
+    }
+    let n = tbl.count;
+    let w = tbl.words;
+    let pslice = tbl.pool.as_slice();
+    let bmut = tbl.buckets.as_mut_slice();
+    var id: i64 = 0;
+    while id < n {
+        let h = hash_words_slice(pslice, id * w, w);
+        let h32 = cast<u32>(h >> 32);
+        var pos = cast<i64>(h & new_mask);
+        while bmut[pos].id != empty_u32 {
+            pos = cast<i64>((cast<u64>(pos) + 1) & new_mask);
+        }
+        bmut[pos] = SlotW { hash32: h32, id: cast<u32>(id) };
+        id = id + 1;
+    }
+    tbl.cap = new_cap;
+    tbl.grow_at = (new_cap * 5) / 8;
+    tbl.mask = new_mask;
+}
+
+pub fn tablew_find_or_insert(
+    var tbl: PackedStateTableW,
+    key_words: []u64,
+    parent: u32,
+    step: u32,
+    max_states: i64,
+    var is_new: bool,
+    var truncated: bool,
+) -> i64 {
+    let w = tbl.words;
+    let h = hash_words_slice(key_words, 0, w);
+    let h32 = cast<u32>(h >> 32);
+    var pos = cast<i64>(h & tbl.mask);
+    {
+        let bslice = tbl.buckets.as_slice();
+        let pslice = tbl.pool.as_slice();
+        let m = tbl.mask;
+        while true {
+            let sl = bslice[pos];
+            if sl.id == empty_u32 {
+                break;
+            }
+            if sl.hash32 == h32 {
+                let base = cast<i64>(sl.id) * w;
+                var same = true;
+                var k: i64 = 0;
+                while k < w {
+                    if pslice[base + k] != key_words[k] {
+                        same = false;
+                        break;
+                    }
+                    k = k + 1;
+                }
+                if same {
+                    is_new = false;
+                    return cast<i64>(sl.id);
+                }
+            }
+            pos = cast<i64>((cast<u64>(pos) + 1) & m);
+        }
+    }
+
+    let nid = tbl.count;
+    if nid >= max_states or nid >= max_state_id_u32 {
+        is_new = false;
+        truncated = true;
+        return -1;
+    }
+
+    if nid >= tbl.grow_at {
+        tablew_grow(var tbl);
+        let m = tbl.mask;
+        pos = cast<i64>(h & m);
+        let bslice = tbl.buckets.as_slice();
+        while bslice[pos].id != empty_u32 {
+            pos = cast<i64>((cast<u64>(pos) + 1) & m);
+        }
+    }
+
+    var k: i64 = 0;
+    while k < w {
+        alloc_push_u64(var tbl.pool, key_words[k]);
+        k = k + 1;
+    }
+    alloc_push_u32(var tbl.parent_id, parent);
+    alloc_push_u32(var tbl.parent_step, step);
+    tbl.count = nid + 1;
+    {
+        let bmut = tbl.buckets.as_mut_slice();
+        bmut[pos] = SlotW { hash32: h32, id: cast<u32>(nid) };
+    }
+    is_new = true;
+    return nid;
+}
+
+pub struct BitFlags {
+    pub words: array::Array<u64>,
+}
+
+pub fn bitflags_new() -> BitFlags {
+    return BitFlags {
+        words: array::new_alloc<u64>(mem::page_allocator()),
+    };
+}
+
+pub fn bitflags_deinit(move bf: BitFlags) -> void {
+    bf.words.deinit(mem::page_allocator());
+}
+
+pub fn bitflags_ensure(var bf: BitFlags, idx: i64) -> void {
+    let need = (idx / 64) + 1;
+    while bf.words.len() < need {
+        alloc_push_u64(var bf.words, 0);
+    }
+}
+
+pub fn bitflags_set(var bf: BitFlags, idx: i64) -> void {
+    let wi = idx / 64;
+    if wi >= bf.words.len() {
+        bitflags_ensure(var bf, idx);
+    }
+    let bit = cast<u64>(1) << cast<u64>(idx & 63);
+    let wmut = bf.words.as_mut_slice();
+    wmut[wi] = wmut[wi] | bit;
+}
+
+pub fn bitflags_get(bf: BitFlags, idx: i64) -> bool {
+    let wi = idx / 64;
+    if wi < 0 or wi >= bf.words.len() {
+        return false;
+    }
+    let bit = cast<u64>(1) << cast<u64>(idx & 63);
+    let wslice = bf.words.as_slice();
+    return (wslice[wi] & bit) != 0;
+}
