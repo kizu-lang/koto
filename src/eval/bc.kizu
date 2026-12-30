@@ -658,7 +658,7 @@ fn bc_expr_uses_name(spec: ast::Spec, eid: i64, name: []u8, depth: i64) -> bool 
                 if mem::equal_bytes(nd.name.as_bytes(), name) {
                     return false;
                 }
-                return bc_expr_uses_name(spec, nd.b, name, depth + 1);
+                return bc_expr_uses_name(spec, nd.c, name, depth + 1);
             },
             ExistsColl => {
                 if bc_expr_uses_name(spec, nd.a, name, depth + 1) {
@@ -667,7 +667,7 @@ fn bc_expr_uses_name(spec: ast::Spec, eid: i64, name: []u8, depth: i64) -> bool 
                 if mem::equal_bytes(nd.name.as_bytes(), name) {
                     return false;
                 }
-                return bc_expr_uses_name(spec, nd.b, name, depth + 1);
+                return bc_expr_uses_name(spec, nd.c, name, depth + 1);
             },
             _ => return true,
         }
@@ -762,7 +762,14 @@ fn bc_is_pow2_pos(v: i64) -> bool {
     return (u & (u - 1)) == 0;
 }
 
-fn bc_try_eval_const_pure(spec: ast::Spec, eid: i64, const_vals: array::Array<i64>, depth: i64) -> ?i64 {
+fn bc_try_eval_const_pure(
+    spec: ast::Spec,
+    eid: i64,
+    const_vals: array::Array<i64>,
+    local_names: array::Array<string::String>,
+    scope_base: i64,
+    depth: i64,
+) -> ?i64 {
     if eid < 0 or depth > 32 {
         return null;
     }
@@ -773,6 +780,9 @@ fn bc_try_eval_const_pure(spec: ast::Spec, eid: i64, const_vals: array::Array<i6
             EnumLit => return nd.int_val,
             SetEmpty => return 0,
             VarRef => {
+                if bc_name_in_slice(local_names, scope_base, nd.name.as_bytes()) {
+                    return null;
+                }
                 if ast::find_var(spec, nd.name.as_bytes()) >= 0 {
                     return null;
                 }
@@ -783,52 +793,52 @@ fn bc_try_eval_const_pure(spec: ast::Spec, eid: i64, const_vals: array::Array<i6
                 return null;
             },
             Not => {
-                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |v| {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, local_names, scope_base, depth + 1) |v| {
                     return if v == 0 { 1 } else { 0 };
                 }
                 return null;
             },
             Neg => {
-                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |v| {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, local_names, scope_base, depth + 1) |v| {
                     return ast::checked_int(ast::ExprKind::Neg, v, 0);
                 }
                 return null;
             },
             Add => {
-                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |a| {
-                    if bc_try_eval_const_pure(spec, nd.b, const_vals, depth + 1) |b| {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, local_names, scope_base, depth + 1) |a| {
+                    if bc_try_eval_const_pure(spec, nd.b, const_vals, local_names, scope_base, depth + 1) |b| {
                         return ast::checked_int(ast::ExprKind::Add, a, b);
                     }
                 }
                 return null;
             },
             Sub => {
-                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |a| {
-                    if bc_try_eval_const_pure(spec, nd.b, const_vals, depth + 1) |b| {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, local_names, scope_base, depth + 1) |a| {
+                    if bc_try_eval_const_pure(spec, nd.b, const_vals, local_names, scope_base, depth + 1) |b| {
                         return ast::checked_int(ast::ExprKind::Sub, a, b);
                     }
                 }
                 return null;
             },
             Mul => {
-                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |a| {
-                    if bc_try_eval_const_pure(spec, nd.b, const_vals, depth + 1) |b| {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, local_names, scope_base, depth + 1) |a| {
+                    if bc_try_eval_const_pure(spec, nd.b, const_vals, local_names, scope_base, depth + 1) |b| {
                         return ast::checked_int(ast::ExprKind::Mul, a, b);
                     }
                 }
                 return null;
             },
             Div => {
-                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |a| {
-                    if bc_try_eval_const_pure(spec, nd.b, const_vals, depth + 1) |b| {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, local_names, scope_base, depth + 1) |a| {
+                    if bc_try_eval_const_pure(spec, nd.b, const_vals, local_names, scope_base, depth + 1) |b| {
                         return ast::checked_int(ast::ExprKind::Div, a, b);
                     }
                 }
                 return null;
             },
             Mod => {
-                if bc_try_eval_const_pure(spec, nd.a, const_vals, depth + 1) |a| {
-                    if bc_try_eval_const_pure(spec, nd.b, const_vals, depth + 1) |b| {
+                if bc_try_eval_const_pure(spec, nd.a, const_vals, local_names, scope_base, depth + 1) |a| {
+                    if bc_try_eval_const_pure(spec, nd.b, const_vals, local_names, scope_base, depth + 1) |b| {
                         return ast::checked_int(ast::ExprKind::Mod, a, b);
                     }
                 }
@@ -1176,19 +1186,13 @@ fn bc_compute_expr_read_mask(
             Index => {
                 let m_idx = bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
                 let vi = ast::find_var(spec, nd.name.as_bytes());
-                var cidx: ?i64 = null;
-                if local_names.len() == scope_base {
-                    cidx = bc_try_eval_const_pure(spec, nd.a, const_vals, 0);
-                }
+                let cidx = bc_try_eval_const_pure(spec, nd.a, const_vals, local_names, scope_base, 0);
                 return m_idx | bc_mask_for_var(mode, var_offsets, var_lens, vi, cidx);
             },
             PrimeIndex => {
                 let m_idx = bc_compute_expr_read_mask(var sr, spec, nd.a, mode, var_offsets, var_lens, const_vals, var local_names, scope_base, depth + 1);
                 let vi = ast::find_var(spec, nd.name.as_bytes());
-                var cidx: ?i64 = null;
-                if local_names.len() == scope_base {
-                    cidx = bc_try_eval_const_pure(spec, nd.a, const_vals, 0);
-                }
+                let cidx = bc_try_eval_const_pure(spec, nd.a, const_vals, local_names, scope_base, 0);
                 return m_idx | bc_mask_for_var(mode, var_offsets, var_lens, vi, cidx);
             },
             Sum => {
@@ -1366,13 +1370,31 @@ fn bc_compute_expr_read_mask(
     return 0;
 }
 
+fn bc_push_param_names(
+    var sr: mem::Region,
+    params: array::Array<ast::VarDecl>,
+    var local_names: array::Array<string::String> in sr,
+) -> void {
+    var pi: i64 = 0;
+    while params.at(pi) |pm| {
+        let nb = pm.name.as_bytes();
+        if mem::len(nb) > 0 and !mem::equal_bytes(nb, "_") {
+            let ps = string::from_bytes(var sr, nb);
+            local_names.push(var sr, move ps);
+        }
+        pi = pi + 1;
+    }
+}
+
 fn bc_compute_stmt_write_mask(
+    var sr: mem::Region,
     spec: ast::Spec,
     sid: i64,
     mode: BcMaskMode,
     var_offsets: array::Array<i64>,
     var_lens: array::Array<i64>,
     const_vals: array::Array<i64>,
+    var local_names: array::Array<string::String> in sr,
     depth: i64,
 ) -> u64 {
     if sid < 0 {
@@ -1389,30 +1411,44 @@ fn bc_compute_stmt_write_mask(
             },
             AssignIndex => {
                 let vi = ast::find_var(spec, st.target_var.as_bytes());
-                let cidx = bc_try_eval_const_pure(spec, st.index_expr, const_vals, 0);
+                let cidx = bc_try_eval_const_pure(spec, st.index_expr, const_vals, local_names, 0, 0);
                 return bc_mask_for_var(mode, var_offsets, var_lens, vi, cidx);
             },
             IfBranch => {
                 var acc: u64 = 0;
+                let saved = local_names.len();
                 var k: i64 = 0;
                 while k < st.then_len {
                     if spec.stmt_lists.get(st.then_start + k) |sub| {
-                        acc = acc | bc_compute_stmt_write_mask(spec, sub, mode, var_offsets, var_lens, const_vals, depth + 1);
+                        acc = acc | bc_compute_stmt_write_mask(var sr, spec, sub, mode, var_offsets, var_lens, const_vals, var local_names, depth + 1);
                     }
                     k = k + 1;
+                }
+                while local_names.len() > saved {
+                    let _ = local_names.pop();
                 }
                 k = 0;
                 while k < st.else_len {
                     if spec.stmt_lists.get(st.else_start + k) |sub| {
-                        acc = acc | bc_compute_stmt_write_mask(spec, sub, mode, var_offsets, var_lens, const_vals, depth + 1);
+                        acc = acc | bc_compute_stmt_write_mask(var sr, spec, sub, mode, var_offsets, var_lens, const_vals, var local_names, depth + 1);
                     }
                     k = k + 1;
+                }
+                while local_names.len() > saved {
+                    let _ = local_names.pop();
                 }
                 return acc;
             },
             Require => return 0,
             Assert => return 0,
-            LetBind => return 0,
+            LetBind => {
+                let nb = st.target_var.as_bytes();
+                if mem::len(nb) > 0 and !mem::equal_bytes(nb, "_") {
+                    let ns = string::from_bytes(var sr, nb);
+                    local_names.push(var sr, move ns);
+                }
+                return 0;
+            },
             _ => return 0xffffffffffffffff,
         }
     }
@@ -1908,6 +1944,8 @@ fn bc_compile_branch(
                     var hoist_cond: i64 = -1;
                     var body_a: i64 = -1;
                     var body_b: i64 = -1;
+                    let hoist_saved_loc = c.locals.len();
+                    bc_push_local_reg_range(var sr, var c, vname, 0, clo, chi);
                     if spec.exprs.at(nd.c) |bnd| {
                         match bnd.kind {
                             Implies => {
@@ -1990,6 +2028,7 @@ fn bc_compile_branch(
                             _ => {},
                         }
                     }
+                    bc_pop_locals(var sr, var c, hoist_saved_loc);
                     var skip_loop = array::new<i64>(var sr);
                     if hoist_kind >= 1 and hoist_kind <= 4 {
                         bc_compile_branch(var sr, spec, layout, var c, hoist_cond, var skip_loop, false, depth + 1);
@@ -3840,9 +3879,11 @@ fn compile_bc_program(
                     if mut_decl.override_actions.at(ov_pos) |oa| {
                         is_fair = oa.is_fair;
                         pcnt = oa.params.len();
+                        var act_locals = array::new<string::String>(var sr);
+                        bc_push_param_names(var sr, oa.params, var act_locals);
                         var si: i64 = 0;
                         while oa.stmt_ids.get(si) |sid| {
-                            wmask = wmask | bc_compute_stmt_write_mask(spec, sid, mask_mode, c.var_offsets, c.var_lens, c.const_vals, 0);
+                            wmask = wmask | bc_compute_stmt_write_mask(var sr, spec, sid, mask_mode, c.var_offsets, c.var_lens, c.const_vals, var act_locals, 0);
                             si = si + 1;
                         }
                         if action_pdoms.at(ai) |apd| {
@@ -3853,9 +3894,11 @@ fn compile_bc_program(
                     }
                 }
             } else {
+                var act_locals = array::new<string::String>(var sr);
+                bc_push_param_names(var sr, act.params, var act_locals);
                 var si: i64 = 0;
                 while act.stmt_ids.get(si) |sid| {
-                    wmask = wmask | bc_compute_stmt_write_mask(spec, sid, mask_mode, c.var_offsets, c.var_lens, c.const_vals, 0);
+                    wmask = wmask | bc_compute_stmt_write_mask(var sr, spec, sid, mask_mode, c.var_offsets, c.var_lens, c.const_vals, var act_locals, 0);
                     si = si + 1;
                 }
                 if action_pdoms.at(ai) |apd| {

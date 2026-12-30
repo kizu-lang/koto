@@ -2354,7 +2354,7 @@ pub fn analyze_state_layout(
                             if spec.enums.at(et.type_idx) |ed| { nv = ed.variants.len(); }
                             smin = 0;
                             smax = if nv > 0 { nv - 1 } else { 0 };
-                            if smin < final_set_base or smax > final_set_base + 63 {
+                            if smin < final_set_base or ast::range_too_wide(final_set_base, smax, 63) {
                                 layout_ok = false;
                             } else {
                                 bwidth = smax - smin + 1;
@@ -2370,10 +2370,13 @@ pub fn analyze_state_layout(
                             if set_var_has.get(vi) |h| { svh = h; }
                             if set_var_lo.get(vi) |l| { svlo = l; }
                             if set_var_hi.get(vi) |h| { svhi = h; }
+                            var set_slot_ok = true;
                             if wide or !svh {
                                 if !set_has_unknown and set_has_global and !ast::range_too_wide(set_g_lo, set_g_hi, 63) {
                                     smin = set_g_lo;
                                     smax = set_g_hi;
+                                } else if final_set_base > 9223372036854775744 {
+                                    set_slot_ok = false;
                                 } else {
                                     smin = final_set_base;
                                     smax = final_set_base + 63;
@@ -2382,7 +2385,7 @@ pub fn analyze_state_layout(
                                 smin = svlo;
                                 smax = svhi;
                             }
-                            if smin < final_set_base or smax < smin or ast::range_too_wide(final_set_base, smax, 63) {
+                            if !set_slot_ok or smin < final_set_base or smax < smin or ast::range_too_wide(final_set_base, smax, 63) {
                                 layout_ok = false;
                             } else {
                                 bwidth = smax - smin + 1;

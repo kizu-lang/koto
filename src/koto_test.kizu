@@ -4673,15 +4673,21 @@ fn expect_trace_shape_valid(
     tr_b: array::Array<eval::TraceStep>,
 ) -> void {
     testing::expect_equal<i64>(tr_b.len(), tr_a.len());
+    var expected_slots: i64 = 0;
+    var vi: i64 = 0;
+    while spec.vars.at(vi) |vd| {
+        expected_slots = expected_slots + ast::var_slot_count(vd);
+        vi = vi + 1;
+    }
     if tr_a.len() > 0 {
         if tr_a.at(0) |s0| {
             testing::expect(mem::equal_bytes(s0.action_label.as_bytes(), "init"));
-            testing::expect_equal<i64>(spec.vars.len(), s0.vals.len());
+            testing::expect_equal<i64>(expected_slots, s0.vals.len());
         }
         var i: i64 = 1;
         while tr_a.at(i) |si| {
             testing::expect(si.action_label.len() > 0);
-            testing::expect_equal<i64>(spec.vars.len(), si.vals.len());
+            testing::expect_equal<i64>(expected_slots, si.vals.len());
             i = i + 1;
         }
     }
@@ -5307,5 +5313,377 @@ test "phase4: small model threshold, jobs=1 zero-thread, and 10x repeatability s
         let first_bc4 = eval::explore_base_diag(var r, p_rep.spec, eval::parallel_bc_explore_options(4, 512));
         testing::expect(first_bc4.used_parallel and !first_bc4.used_jit and first_bc4.parallel_workers == 4);
         expect_par_reports_equivalent(p_rep.spec, first_bc4.report, ref_1t.report);
+    }
+}
+
+fn expect_all_engines_match(
+    var r: mem::Region,
+    source: []u8,
+    expect_par: bool,
+) -> eval::ExploreReport {
+    var parsed = parser::parse(var r, source);
+    testing::expect(parsed.ok);
+    let checked = check::check_spec(var r, var parsed.spec);
+    testing::expect(checked.ok);
+
+    let generic = eval::explore_generic(var r, parsed.spec);
+    let phase1 = eval::explore_packed_v1(var r, parsed.spec);
+    let phase2 = eval::explore_bc_v2(var r, parsed.spec);
+    let phase3_def = eval::explore_with_options(var r, parsed.spec, eval::default_explore_options());
+    let phase3_jit_full = eval::explore_jit_forced(var r, parsed.spec);
+    let phase3_jit = eval::explore_base_diag(var r, parsed.spec, eval::jit_force_explore_options());
+    let phase4_jit = eval::explore_base_diag(var r, parsed.spec, eval::parallel_explore_options(4, 1));
+    let phase4_bc = eval::explore_base_diag(var r, parsed.spec, eval::parallel_bc_explore_options(4, 1));
+
+    expect_reports_equal(var r, parsed.spec, phase1, generic);
+    expect_reports_equal(var r, parsed.spec, phase2, generic);
+    expect_reports_equal(var r, parsed.spec, phase3_def, generic);
+    expect_reports_equal(var r, parsed.spec, phase3_jit_full, generic);
+    expect_par_reports_equivalent(parsed.spec, phase3_jit.report, generic);
+    expect_par_reports_equivalent(parsed.spec, phase4_jit.report, generic);
+    expect_par_reports_equivalent(parsed.spec, phase4_bc.report, generic);
+    if parsed.spec.mutants.len() > 0 {
+        let phase4_full = eval::explore_with_options(var r, parsed.spec, eval::parallel_explore_options(4, 1));
+        expect_par_reports_equivalent(parsed.spec, phase4_full, generic);
+        testing::expect_equal<i64>(generic.mutant_results.len(), phase4_full.mutant_results.len());
+        var mi: i64 = 0;
+        while mi < generic.mutant_results.len() {
+            if phase4_full.mutant_results.at(mi) |pm| {
+                if generic.mutant_results.at(mi) |gm| {
+                    testing::expect(pm.passed == gm.passed);
+                }
+            }
+            mi = mi + 1;
+        }
+    }
+    if expect_par {
+        testing::expect(phase4_jit.used_parallel and phase4_jit.parallel_workers == 4);
+        testing::expect(phase4_bc.used_parallel and !phase4_bc.used_jit and phase4_bc.parallel_workers == 4);
+        if eval::jit_arm64_supported() {
+            testing::expect(phase3_jit.used_jit and !phase3_jit.jit_fell_back);
+            testing::expect(phase4_jit.used_jit and !phase4_jit.jit_fell_back);
+        }
+    }
+    return move generic;
+}
+
+test "audit regressions: const shadowing in write_mask/read_mask and forall hoist error_free" {
+    region r(mem::page_backing()) {
+        let let_shadow_write =
+            \\spec LetShadowWriteMask
+            \\const k: int = 0
+            \\var a: [3]int
+            \\var turn: int
+            \\init {
+            \\    a[0] == 0
+            \\    a[1] == 0
+            \\    a[2] == 0
+            \\    turn == 0
+            \\}
+            \\action advance {
+            \\    require turn < 3
+            \\    turn' = turn + 1
+            \\}
+            \\action write_let {
+            \\    require turn >= 2
+            \\    let k = 2
+            \\    a'[k] = 1
+            \\}
+            \\invariant a2_zero { a[2] == 0 }
+            \\invariant bounds_ok { turn >= 0 and turn <= 3 and a[0] >= 0 and a[0] <= 1 and a[1] >= 0 and a[1] <= 1 and a[2] >= 0 and a[2] <= 1 }
+            \\explore { max_states = 500 }
+        ;
+        let r_lw = expect_all_engines_match(var r, let_shadow_write, true);
+        testing::expect(!r_lw.eval_error);
+        if r_lw.inv_results.at(0) |ir0| { testing::expect(!ir0.passed); } else { testing::expect(false); }
+        if r_lw.inv_results.at(1) |ir1| { testing::expect(ir1.passed); } else { testing::expect(false); }
+
+        let if_let_shadow_write =
+            \\spec IfLetShadowWriteMask
+            \\const k: int = 0
+            \\var a: [3]int
+            \\var mode: int
+            \\init {
+            \\    a[0] == 0
+            \\    a[1] == 0
+            \\    a[2] == 0
+            \\    mode == 0
+            \\}
+            \\action bump_mode {
+            \\    require mode < 3
+            \\    mode' = mode + 1
+            \\}
+            \\action write_branch {
+            \\    if mode == 1 {
+            \\        let k = 1
+            \\        a'[k] = 1
+            \\    } else if mode == 2 {
+            \\        let k = 2
+            \\        a'[k] = 1
+            \\    } else {
+            \\        a'[k] = 1
+            \\    }
+            \\}
+            \\invariant a2_zero { a[2] == 0 }
+            \\invariant bounds_ok { mode >= 0 and mode <= 3 and a[0] >= 0 and a[0] <= 1 and a[1] >= 0 and a[1] <= 1 and a[2] >= 0 and a[2] <= 1 }
+            \\explore { max_states = 500 }
+        ;
+        let r_ifw = expect_all_engines_match(var r, if_let_shadow_write, true);
+        testing::expect(!r_ifw.eval_error);
+        if r_ifw.inv_results.at(0) |ir0| { testing::expect(!ir0.passed); } else { testing::expect(false); }
+
+        let param_shadow_write =
+            \\spec ParamShadowWriteMask
+            \\const k: int = 0
+            \\var a: [3]int
+            \\var turn: int
+            \\init {
+            \\    a[0] == 0
+            \\    a[1] == 0
+            \\    a[2] == 0
+            \\    turn == 0
+            \\}
+            \\action advance {
+            \\    require turn < 2
+            \\    turn' = turn + 1
+            \\}
+            \\action write_param(k: int) {
+            \\    require turn >= 1
+            \\    require k >= 0 and k <= 2
+            \\    a'[k] = 1
+            \\}
+            \\invariant a2_zero { a[2] == 0 }
+            \\invariant bounds_ok { turn >= 0 and turn <= 2 and a[0] >= 0 and a[0] <= 1 and a[1] >= 0 and a[1] <= 1 and a[2] >= 0 and a[2] <= 1 }
+            \\explore { max_states = 500 }
+        ;
+        let r_pw = expect_all_engines_match(var r, param_shadow_write, true);
+        testing::expect(!r_pw.eval_error);
+        if r_pw.inv_results.at(0) |ir0| { testing::expect(!ir0.passed); } else { testing::expect(false); }
+
+        let read_mask_shadow =
+            \\spec ReadMaskConstShadow
+            \\const k: int = 0
+            \\var a: [3]int
+            \\var turn: int
+            \\def idx_of(k: int) -> int { k }
+            \\init {
+            \\    a[0] == 0
+            \\    a[1] == 0
+            \\    a[2] == 0
+            \\    turn == 0
+            \\}
+            \\action advance {
+            \\    require turn < 2
+            \\    turn' = turn + 1
+            \\}
+            \\action set_two(p: int) {
+            \\    require turn >= 1
+            \\    require p == 2
+            \\    a'[2] = 1
+            \\}
+            \\invariant inv_let { let k = 2 in a[k] == 0 }
+            \\invariant inv_def { a[idx_of(2)] == 0 }
+            \\invariant inv_forall { forall k in 0..2: a[k] == 0 }
+            \\invariant bounds_ok { turn >= 0 and turn <= 2 and a[0] >= 0 and a[0] <= 1 and a[1] >= 0 and a[1] <= 1 and a[2] >= 0 and a[2] <= 1 }
+            \\mutant mut_param_shadow {
+            \\    override action set_two(k: int) {
+            \\        require turn >= 1
+            \\        require k >= 0 and k <= 2
+            \\        a'[k] = 1
+            \\    }
+            \\    expect_fail inv_let
+            \\}
+            \\explore { p in 2..2 max_states = 500 }
+        ;
+        let r_rm = expect_all_engines_match(var r, read_mask_shadow, true);
+        testing::expect(!r_rm.eval_error);
+        if r_rm.inv_results.at(0) |ir0| { testing::expect(!ir0.passed); } else { testing::expect(false); }
+        if r_rm.inv_results.at(1) |ir1| { testing::expect(!ir1.passed); } else { testing::expect(false); }
+        if r_rm.inv_results.at(2) |ir2| { testing::expect(!ir2.passed); } else { testing::expect(false); }
+        if r_rm.mutant_results.at(0) |mr0| { testing::expect(mr0.passed); } else { testing::expect(false); }
+
+        let hoist_outer_forall =
+            \\spec HoistOuterForallOob
+            \\var a: [2]int
+            \\var flag: bool
+            \\var turn: int
+            \\init {
+            \\    a[0] == 0
+            \\    a[1] == 0
+            \\    flag == false
+            \\    turn == 0
+            \\}
+            \\action inc {
+            \\    require turn < 3
+            \\    turn' = turn + 1
+            \\}
+            \\invariant oob_shadow {
+            \\    turn == 2 => (forall i in 0..1: forall i in 0..5: !(a[i] == 0 and flag))
+            \\}
+            \\invariant bounds_ok { turn >= 0 and turn <= 3 and a[0] >= 0 and a[0] <= 1 and a[1] >= 0 and a[1] <= 1 }
+            \\explore { max_states = 500 }
+        ;
+        let r_hof = expect_all_engines_match(var r, hoist_outer_forall, false);
+        testing::expect(r_hof.eval_error);
+
+        let hoist_outer_let =
+            \\spec HoistOuterLetOob
+            \\var a: [2]int
+            \\var flag: bool
+            \\var turn: int
+            \\init {
+            \\    a[0] == 0
+            \\    a[1] == 0
+            \\    flag == false
+            \\    turn == 0
+            \\}
+            \\action inc {
+            \\    require turn < 3
+            \\    turn' = turn + 1
+            \\}
+            \\invariant oob_let_implies {
+            \\    turn == 2 => (let i = 0 in forall i in 0..5: (a[i] == 0 and flag) => false)
+            \\}
+            \\invariant bounds_ok { turn >= 0 and turn <= 3 and a[0] >= 0 and a[0] <= 1 and a[1] >= 0 and a[1] <= 1 }
+            \\explore { max_states = 500 }
+        ;
+        let r_hol = expect_all_engines_match(var r, hoist_outer_let, false);
+        testing::expect(r_hol.eval_error);
+
+        let hoist_outer_const =
+            \\spec HoistOuterConstOob
+            \\const i: int = 0
+            \\var a: [2]int
+            \\var flag: bool
+            \\init {
+            \\    a[0] == 0
+            \\    a[1] == 0
+            \\    flag == false
+            \\}
+            \\action noop { flag' = flag }
+            \\invariant oob_const_hoist3 {
+            \\    forall i in 0..5: a[i] == 0 => !(flag and true)
+            \\}
+            \\explore { max_states = 100 }
+        ;
+        let r_hoc = expect_all_engines_match(var r, hoist_outer_const, false);
+        testing::expect(r_hoc.eval_error);
+
+        let nested_let_errfree =
+            \\spec NestedLetErrFreeOob
+            \\var a: [2]int
+            \\var flag: bool
+            \\var turn: int
+            \\init {
+            \\    a[0] == 0
+            \\    a[1] == 0
+            \\    flag == false
+            \\    turn == 0
+            \\}
+            \\action inc {
+            \\    require turn < 2
+            \\    turn' = turn + 1
+            \\}
+            \\invariant oob_inner_let {
+            \\    turn == 1 => (forall i in 0..1: !((a[i] == 0 and (let i = 5 in a[i] == 0)) and flag))
+            \\}
+            \\invariant bounds_ok { turn >= 0 and turn <= 2 and a[0] >= 0 and a[0] <= 1 and a[1] >= 0 and a[1] <= 1 }
+            \\explore { max_states = 500 }
+        ;
+        let r_nl = expect_all_engines_match(var r, nested_let_errfree, false);
+        testing::expect(r_nl.eval_error);
+
+        let nested_forall_errfree =
+            \\spec NestedForallErrFreeOob
+            \\var a: [2]int
+            \\var flag: bool
+            \\var turn: int
+            \\init {
+            \\    a[0] == 0
+            \\    a[1] == 0
+            \\    flag == false
+            \\    turn == 0
+            \\}
+            \\action inc {
+            \\    require turn < 2
+            \\    turn' = turn + 1
+            \\}
+            \\invariant oob_inner_forall {
+            \\    turn == 1 => (forall i in 0..1: !((a[i] == 0 and (forall i in 0..5: a[i] == 0)) and flag))
+            \\}
+            \\invariant bounds_ok { turn >= 0 and turn <= 2 and a[0] >= 0 and a[0] <= 1 and a[1] >= 0 and a[1] <= 1 }
+            \\explore { max_states = 500 }
+        ;
+        let r_nf = expect_all_engines_match(var r, nested_forall_errfree, false);
+        testing::expect(r_nf.eval_error);
+
+        let nested_exists_errfree =
+            \\spec NestedExistsErrFreeOob
+            \\var a: [2]int
+            \\var flag: bool
+            \\var turn: int
+            \\init {
+            \\    a[0] == 0
+            \\    a[1] == 0
+            \\    flag == false
+            \\    turn == 0
+            \\}
+            \\action inc {
+            \\    require turn < 2
+            \\    turn' = turn + 1
+            \\}
+            \\invariant oob_inner_exists {
+            \\    turn == 1 => (forall i in 0..1: !((a[i] == 0 and (exists i in 2..5: a[i] == 0)) and flag))
+            \\}
+            \\invariant bounds_ok { turn >= 0 and turn <= 2 and a[0] >= 0 and a[0] <= 1 and a[1] >= 0 and a[1] <= 1 }
+            \\explore { max_states = 500 }
+        ;
+        let r_ne = expect_all_engines_match(var r, nested_exists_errfree, false);
+        testing::expect(r_ne.eval_error);
+
+        let coll_uses_name =
+            \\spec CollUsesNameHoist
+            \\var s: set<int>
+            \\var x: int
+            \\init {
+            \\    s == set_of(0, 1, 2)
+            \\    x == 0
+            \\}
+            \\action toggle(v: int) {
+            \\    x' = v
+            \\    if set_has(s, v) { s' = set_remove(s, v) } else { s' = set_add(s, v) }
+            \\}
+            \\invariant coll_hoist_ok {
+            \\    (forall i in 0..2: (forall i in s: i >= 0) => x >= 0)
+            \\    and (forall i in 0..2: (exists y in s: y == i) => x >= 0)
+            \\    and (forall i in 0..2: (forall y in s: y == i) => x <= 2)
+            \\}
+            \\explore { v in 0..2 max_states = 200 }
+        ;
+        let r_cu = expect_all_engines_match(var r, coll_uses_name, true);
+        testing::expect(!r_cu.eval_error);
+        if r_cu.inv_results.at(0) |ir0| { testing::expect(ir0.passed); } else { testing::expect(false); }
+
+        let high_set_base =
+            \\spec HighSetBaseNoOverflow
+            \\var s: set<int>
+            \\var x: int
+            \\init {
+            \\    s == set_of(9223372036854775800)
+            \\    x == 0
+            \\}
+            \\action add_unknown {
+            \\    require x < 2
+            \\    x' = x + 1
+            \\    s' = set_add(s, 9223372036854775800 + x)
+            \\}
+            \\invariant ok {
+            \\    set_has(s, 9223372036854775800) and x >= 0 and x <= 2
+            \\}
+            \\explore { max_states = 100 }
+        ;
+        let r_hs = expect_all_engines_match(var r, high_set_base, false);
+        testing::expect(!r_hs.eval_error);
+        if r_hs.inv_results.at(0) |ir0| { testing::expect(ir0.passed); } else { testing::expect(false); }
     }
 }

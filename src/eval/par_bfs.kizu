@@ -959,6 +959,9 @@ fn par_jit_execute_waves_pool(
     var worker_states = array::new_alloc<ParJitWorkerScratch>(alloc);
     defer worker_states.deinit(alloc);
     defer par_jit_scratch_deinit(alloc, var worker_states);
+    if worker_states.reserve_alloc(alloc, pool.threads()) {} else |_| {
+        return thread::Error::OutOfMemory;
+    }
 
     let nslots = prog.layout.total_slots;
     let nregs = prog.max_inv_regs + 1;
@@ -966,25 +969,25 @@ fn par_jit_execute_waves_pool(
     while tid < pool.threads() {
         var isl = array::new_alloc<i64>(alloc);
         var irg = array::new_alloc<i64>(alloc);
-        var ok_alloc = true;
-        var si: i64 = 0;
-        while si < nslots {
-            if isl.push_alloc(alloc, 0) {} else |_| { ok_alloc = false; break; }
-            si = si + 1;
-        }
-        var ri: i64 = 0;
-        while ok_alloc and ri < nregs {
-            if irg.push_alloc(alloc, 0) {} else |_| { ok_alloc = false; break; }
-            ri = ri + 1;
-        }
-        if !ok_alloc {
-            isl.deinit(alloc);
-            irg.deinit(alloc);
-            return thread::Error::OutOfMemory;
-        }
         if worker_states.push_alloc(alloc, ParJitWorkerScratch { inv_slots: move isl, inv_regs: move irg }) {
         } else |_| {
             return thread::Error::OutOfMemory;
+        }
+        if worker_states.at_mut(tid) |var ws| {
+            var si: i64 = 0;
+            while si < nslots {
+                if ws.inv_slots.push_alloc(alloc, 0) {} else |_| {
+                    return thread::Error::OutOfMemory;
+                }
+                si = si + 1;
+            }
+            var ri: i64 = 0;
+            while ri < nregs {
+                if ws.inv_regs.push_alloc(alloc, 0) {} else |_| {
+                    return thread::Error::OutOfMemory;
+                }
+                ri = ri + 1;
+            }
         }
         tid = tid + 1;
     }
@@ -2679,6 +2682,9 @@ fn par_bc_execute_waves_pool(
     var worker_states = array::new_alloc<ParBcWorkerScratch>(alloc);
     defer worker_states.deinit(alloc);
     defer par_bc_scratch_deinit(alloc, var worker_states);
+    if worker_states.reserve_alloc(alloc, pool.threads()) {} else |_| {
+        return thread::Error::OutOfMemory;
+    }
 
     let nslots = prog.layout.total_slots;
     let nregs = prog.max_regs + 1;
@@ -2689,30 +2695,6 @@ fn par_bc_execute_waves_pool(
         var isl_a = array::new_alloc<i64>(alloc);
         var reg_a = array::new_alloc<i64>(alloc);
         var irg_a = array::new_alloc<i64>(alloc);
-        var ok_a = true;
-        var si: i64 = 0;
-        while si < nslots {
-            if pre_a.push_alloc(alloc, 0) {} else |_| { ok_a = false; break; }
-            if isl_a.push_alloc(alloc, 0) {} else |_| { ok_a = false; break; }
-            si = si + 1;
-        }
-        var ri: i64 = 0;
-        while ok_a and ri < nregs {
-            if reg_a.push_alloc(alloc, 0) {} else |_| { ok_a = false; break; }
-            ri = ri + 1;
-        }
-        ri = 0;
-        while ok_a and ri < niregs {
-            if irg_a.push_alloc(alloc, 0) {} else |_| { ok_a = false; break; }
-            ri = ri + 1;
-        }
-        if !ok_a {
-            pre_a.deinit(alloc);
-            isl_a.deinit(alloc);
-            reg_a.deinit(alloc);
-            irg_a.deinit(alloc);
-            return thread::Error::OutOfMemory;
-        }
         if worker_states.push_alloc(alloc, ParBcWorkerScratch {
             pre: move pre_a,
             inv_slots: move isl_a,
@@ -2721,6 +2703,32 @@ fn par_bc_execute_waves_pool(
         }) {
         } else |_| {
             return thread::Error::OutOfMemory;
+        }
+        if worker_states.at_mut(tid) |var ws| {
+            var si: i64 = 0;
+            while si < nslots {
+                if ws.pre.push_alloc(alloc, 0) {} else |_| {
+                    return thread::Error::OutOfMemory;
+                }
+                if ws.inv_slots.push_alloc(alloc, 0) {} else |_| {
+                    return thread::Error::OutOfMemory;
+                }
+                si = si + 1;
+            }
+            var ri: i64 = 0;
+            while ri < nregs {
+                if ws.regs.push_alloc(alloc, 0) {} else |_| {
+                    return thread::Error::OutOfMemory;
+                }
+                ri = ri + 1;
+            }
+            ri = 0;
+            while ri < niregs {
+                if ws.inv_regs.push_alloc(alloc, 0) {} else |_| {
+                    return thread::Error::OutOfMemory;
+                }
+                ri = ri + 1;
+            }
         }
         tid = tid + 1;
     }
@@ -2994,7 +3002,7 @@ fn par_bc_execute_waves_pool(
                     ri = ri + 1;
                 }
                 dl_lids_snap[s] = sh.first_deadlock_lid;
-                if sh.first_deadlock_lid >= 0 {
+                if need_deadlock and global_dl_gid == empty_u32 and sh.first_deadlock_lid >= 0 {
                     dl_words_snap[s] = sh.states.get_or_panic(sh.first_deadlock_lid);
                 }
                 unsafe ptr_write(slot, move sh);
