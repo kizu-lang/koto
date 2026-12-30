@@ -2934,10 +2934,16 @@ fn expect_explore_equivalent(var r: mem::Region, source: []u8) -> eval::ExploreD
 
     let opts = eval::default_explore_options();
     let diag = eval::explore_base_diag(var r, parsed.spec, opts);
-    let phase2 = eval::explore_with_options(var r, parsed.spec, opts);
+    let phase3 = eval::explore_with_options(var r, parsed.spec, opts);
+    let phase3_forced = eval::explore_jit_forced(var r, parsed.spec);
+    let phase2 = eval::explore_bc_v2(var r, parsed.spec);
     let phase1 = eval::explore_packed_v1(var r, parsed.spec);
     let generic = eval::explore_generic(var r, parsed.spec);
 
+    testing::expect_equal<i64>(0, phase3.nodes.len());
+    testing::expect_equal<i64>(0, phase3.edges.len());
+    testing::expect_equal<i64>(0, phase3_forced.nodes.len());
+    testing::expect_equal<i64>(0, phase3_forced.edges.len());
     testing::expect_equal<i64>(0, phase2.nodes.len());
     testing::expect_equal<i64>(0, phase2.edges.len());
     testing::expect_equal<i64>(0, phase1.nodes.len());
@@ -2945,6 +2951,8 @@ fn expect_explore_equivalent(var r: mem::Region, source: []u8) -> eval::ExploreD
 
     expect_reports_equal(var r, parsed.spec, phase1, generic);
     expect_reports_equal(var r, parsed.spec, phase2, generic);
+    expect_reports_equal(var r, parsed.spec, phase3, generic);
+    expect_reports_equal(var r, parsed.spec, phase3_forced, generic);
 
     return move diag;
 }
@@ -4054,5 +4062,607 @@ test "phase2: runtime bailouts, errors, recursive def fallback, sets, maps, and 
         testing::expect(mem::contains(mmd_fp.as_bytes(), "flowchart LR"));
         let cert_fp = kernel::export_certs_json(var r, parsed_fp.spec, thm_fp.certs);
         testing::expect(mem::contains(cert_fp.as_bytes(), "trivial_ok"));
+    }
+}
+
+fn expect_jit_forced_diag(var r: mem::Region, source: []u8) -> eval::ExploreDiag {
+    var parsed = parser::parse(var r, source);
+    testing::expect(parsed.ok);
+    let checked = check::check_spec(var r, var parsed.spec);
+    testing::expect(checked.ok);
+    let diag = eval::explore_base_diag(var r, parsed.spec, eval::jit_force_explore_options());
+    let phase2 = eval::explore_bc_v2(var r, parsed.spec);
+    let phase1 = eval::explore_packed_v1(var r, parsed.spec);
+    let generic = eval::explore_generic(var r, parsed.spec);
+    expect_reports_equal(var r, parsed.spec, diag.report, generic);
+    expect_reports_equal(var r, parsed.spec, phase2, generic);
+    expect_reports_equal(var r, parsed.spec, phase1, generic);
+    return move diag;
+}
+
+test "phase3: jit threshold skips tiny models and runs M2-M5 scale models natively" {
+    region r(mem::page_backing()) {
+        let small_jug =
+            \\spec SmallJug
+            \\var small: int
+            \\var big: int
+            \\init { small == 0 big == 0 }
+            \\action fill_small { small' = 3 }
+            \\action fill_big { big' = 5 }
+            \\action empty_small { small' = 0 }
+            \\action empty_big { big' = 0 }
+            \\action pour_sb {
+            \\    if small + big <= 5 { small' = 0 big' = small + big }
+            \\    else { small' = small - (5 - big) big' = 5 }
+            \\}
+            \\action pour_bs {
+            \\    if small + big <= 3 { small' = small + big big' = 0 }
+            \\    else { small' = 3 big' = big - (3 - small) }
+            \\}
+            \\invariant type_ok { small >= 0 and small <= 3 and big >= 0 and big <= 5 }
+            \\liveness no_dl { no_deadlock }
+        ;
+        let d_small = expect_explore_equivalent(var r, small_jug);
+        testing::expect(!d_small.used_jit and d_small.used_bc and !d_small.jit_fell_back);
+        let d_small_forced = expect_jit_forced_diag(var r, small_jug);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_small_forced.used_jit and !d_small_forced.jit_fell_back);
+        }
+
+        let ring_large =
+            \\spec RingLarge
+            \\var c: [3]int
+            \\init { forall i in 0..2: c[i] == 0 }
+            \\action inc(i: int) { c'[i] = (c[i] + 1) % 6 }
+            \\action dec(i: int) { c'[i] = (c[i] + 5) % 6 }
+            \\action transfer(i: int) {
+            \\    let nxt = (i + 1) % 3
+            \\    require c[i] > 0 and c[nxt] < 5
+            \\    c'[i] = c[i] - 1
+            \\    c'[nxt] = c[nxt] + 1
+            \\}
+            \\invariant bounds_ok { forall i in 0..2: c[i] >= 0 and c[i] < 6 }
+            \\invariant sum_ok { c[0] + c[1] + c[2] <= 15 }
+            \\liveness no_dl { no_deadlock }
+            \\explore { i in 0..2 }
+        ;
+        let d_ring = expect_explore_equivalent(var r, ring_large);
+        testing::expect_equal<i64>(216, d_ring.report.distinct_states);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_ring.used_jit and !d_ring.jit_fell_back);
+        }
+
+        let commit4 =
+            \\spec Commit4
+            \\enum RmState { Working, Prepared, Committed, Aborted }
+            \\enum TmState { Init, Committed, Aborted }
+            \\var rmState: map<int, RmState>
+            \\var tmState: TmState
+            \\var tmPrepared: set<int>
+            \\var msgs: set<int>
+            \\init {
+            \\    rmState == map_of(0 => RmState::Working, 1 => RmState::Working, 2 => RmState::Working, 3 => RmState::Working)
+            \\    tmState == TmState::Init
+            \\    tmPrepared == set_empty()
+            \\    msgs == set_empty()
+            \\}
+            \\action tm_rcv_prepared(p: int) {
+            \\    require tmState == TmState::Init
+            \\    require set_has(msgs, p)
+            \\    require !set_has(tmPrepared, p)
+            \\    tmPrepared' = set_add(tmPrepared, p)
+            \\}
+            \\action tm_commit {
+            \\    require tmState == TmState::Init
+            \\    require set_size(tmPrepared) == 4
+            \\    tmState' = TmState::Committed
+            \\    msgs' = set_add(msgs, 4)
+            \\}
+            \\action tm_abort {
+            \\    require tmState == TmState::Init
+            \\    tmState' = TmState::Aborted
+            \\    msgs' = set_add(msgs, 5)
+            \\}
+            \\action rm_prepare(p: int) {
+            \\    require map_get(rmState, p) == RmState::Working
+            \\    rmState' = map_set(rmState, p, RmState::Prepared)
+            \\    msgs' = set_add(msgs, p)
+            \\}
+            \\action rm_abort_self(p: int) {
+            \\    require map_get(rmState, p) == RmState::Working
+            \\    rmState' = map_set(rmState, p, RmState::Aborted)
+            \\}
+            \\action rm_rcv_commit(p: int) {
+            \\    require set_has(msgs, 4)
+            \\    require map_get(rmState, p) != RmState::Committed
+            \\    rmState' = map_set(rmState, p, RmState::Committed)
+            \\}
+            \\action rm_rcv_abort(p: int) {
+            \\    require set_has(msgs, 5)
+            \\    require map_get(rmState, p) != RmState::Aborted
+            \\    rmState' = map_set(rmState, p, RmState::Aborted)
+            \\}
+            \\invariant consistent_rms {
+            \\    forall a in 0..3: forall b in 0..3:
+            \\        !(map_get(rmState, a) == RmState::Committed and map_get(rmState, b) == RmState::Aborted)
+            \\}
+            \\invariant consistent_tm {
+            \\    forall p in 0..3:
+            \\        (tmState == TmState::Committed => map_get(rmState, p) != RmState::Aborted)
+            \\        and (tmState == TmState::Aborted => map_get(rmState, p) != RmState::Committed)
+            \\}
+            \\explore { p in 0..3 }
+        ;
+        let d_c4 = expect_explore_equivalent(var r, commit4);
+        testing::expect(d_c4.report.distinct_states > 500);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_c4.used_jit and !d_c4.jit_fell_back);
+        }
+    }
+}
+
+test "phase3: repeated JIT_NEED_GROW resizes preserve exact states and edges" {
+    region r(mem::page_backing()) {
+        let grow_10k =
+            \\spec Grow10K
+            \\var c: [3]int
+            \\init { c[0] == 0 c[1] == 0 c[2] == 0 }
+            \\action inc(i: int) { c'[i] = (c[i] + 1) % 22 }
+            \\action dec(i: int) { c'[i] = (c[i] + 21) % 22 }
+            \\invariant ok { forall i in 0..2: c[i] >= 0 and c[i] < 22 }
+            \\liveness no_dl { no_deadlock }
+            \\explore { i in 0..2 max_states = 50000 }
+        ;
+        var parsed = parser::parse(var r, grow_10k);
+        testing::expect(parsed.ok and check::check_spec(var r, var parsed.spec).ok);
+        let d_jit = eval::explore_base_diag(var r, parsed.spec, eval::default_explore_options());
+        let d_bc = eval::explore_base_diag(var r, parsed.spec, eval::bc_v2_explore_options());
+        let r_p1 = eval::explore_packed_v1(var r, parsed.spec);
+        testing::expect_equal<i64>(10648, d_jit.report.distinct_states);
+        testing::expect_equal<i64>(63888, d_jit.report.total_edges);
+        testing::expect(!d_bc.used_jit and d_bc.used_bc);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_jit.used_jit and !d_jit.jit_fell_back);
+        }
+        expect_reports_equal(var r, parsed.spec, d_jit.report, d_bc.report);
+        expect_reports_equal(var r, parsed.spec, d_jit.report, r_p1);
+
+        let grow_5k =
+            \\spec Grow5K
+            \\var a: int
+            \\var b: int
+            \\var c: int
+            \\init { a == 0 b == 0 c == 0 }
+            \\action step_a { a' = (a + 1) % 25 }
+            \\action step_b { b' = (b + 1) % 20 }
+            \\action step_c { c' = (c + 1) % 10 }
+            \\invariant ok { a >= 0 and a < 25 and b >= 0 and b < 20 and c >= 0 and c < 10 }
+            \\liveness no_dl { no_deadlock }
+            \\explore { max_states = 10000 }
+        ;
+        let d_5k = expect_explore_equivalent(var r, grow_5k);
+        testing::expect_equal<i64>(5000, d_5k.report.distinct_states);
+        testing::expect_equal<i64>(15000, d_5k.report.total_edges);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_5k.used_jit and !d_5k.jit_fell_back);
+        }
+    }
+}
+
+test "phase3: jit violations, simultaneous multi-inv fail, deadlock, reach, and truncation" {
+    region r(mem::page_backing()) {
+        let multi_events =
+            \\spec MultiEventsJit
+            \\var x: int
+            \\var y: int
+            \\init { x == 0 y == 0 }
+            \\action inc_x(d: int) {
+            \\    require x < 40
+            \\    x' = x + d
+            \\}
+            \\action inc_y {
+            \\    require y < 4
+            \\    y' = y + 1
+            \\}
+            \\explore { d in 1..2 max_states = 5000 }
+            \\invariant bounds { x >= 0 and x <= 42 and y >= 0 and y <= 4 }
+            \\invariant inv_a { !(x >= 35) }
+            \\invariant inv_b { !(x == 35 and y == 0) }
+            \\invariant inv_c { x + y < 44 }
+            \\reach hit_35 { x == 35 and y == 0 }
+            \\reach hit_end { x == 40 and y == 4 }
+            \\liveness dl1 { no_deadlock }
+            \\liveness dl2 { no_deadlock }
+        ;
+        let d_me = expect_explore_equivalent(var r, multi_events);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_me.used_jit and !d_me.jit_fell_back);
+        }
+        if d_me.report.inv_results.at(0) |ir0| { testing::expect(ir0.passed); }
+        if d_me.report.inv_results.at(1) |ir1| { testing::expect(!ir1.passed and ir1.trace.len() > 2); }
+        if d_me.report.inv_results.at(2) |ir2| { testing::expect(!ir2.passed and ir2.trace.len() > 2); }
+        if d_me.report.inv_results.at(3) |ir3| { testing::expect(!ir3.passed and ir3.trace.len() > 2); }
+        if d_me.report.reach_results.at(0) |rr0| { testing::expect(rr0.reached and rr0.trace.len() > 2); }
+        if d_me.report.reach_results.at(1) |rr1| { testing::expect(rr1.reached and rr1.trace.len() > 2); }
+        if d_me.report.liveness_results.at(0) |lr0| { testing::expect(!lr0.passed and lr0.is_deadlock and lr0.trace.len() > 2); }
+        if d_me.report.liveness_results.at(1) |lr1| { testing::expect(!lr1.passed and lr1.is_deadlock and lr1.trace.len() > 2); }
+
+        let init_fail =
+            \\spec InitFailJit
+            \\var x: int
+            \\init { x >= 0 and x <= 70 }
+            \\action step {
+            \\    require x < 70
+            \\    x' = x + 1
+            \\}
+            \\explore { x in 0..70 }
+            \\invariant small_x { !(x >= 10) }
+            \\invariant all_ok { x >= 0 and x <= 70 }
+        ;
+        let d_if = expect_explore_equivalent(var r, init_fail);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_if.used_jit and !d_if.jit_fell_back);
+        }
+        if d_if.report.inv_results.at(0) |ir0| { testing::expect(!ir0.passed and ir0.trace.len() == 1); }
+
+        let trunc_jit =
+            \\spec TruncJit
+            \\var x: int
+            \\var y: int
+            \\init { x == 0 y == 0 }
+            \\action step_x { x' = (x + 1) % 50 }
+            \\action step_y { y' = (y + 1) % 50 }
+            \\explore { max_states = 120 }
+            \\invariant ok { x >= 0 and y >= 0 }
+            \\liveness no_dl { no_deadlock }
+        ;
+        let d_tr = expect_explore_equivalent(var r, trunc_jit);
+        testing::expect(d_tr.report.truncated);
+        testing::expect_equal<i64>(120, d_tr.report.distinct_states);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_tr.used_jit and !d_tr.jit_fell_back);
+        }
+    }
+}
+
+test "phase3: JIT_BAILOUT on overflow, div0, INT64_MIN/-1, OOB, and domain overflow" {
+    region r(mem::page_backing()) {
+        let add_ov =
+            \\spec JitAddOv
+            \\var x: int
+            \\init { x == 9223372036854775806 }
+            \\action step { x' = x + 2 }
+            \\invariant ok { x > 0 }
+        ;
+        let d_add = expect_jit_forced_diag(var r, add_ov);
+        testing::expect(d_add.report.eval_error);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_add.jit_fell_back and !d_add.used_jit);
+        }
+
+        let sub_ov =
+            \\spec JitSubOv
+            \\var x: int
+            \\init { x == -9223372036854775807 }
+            \\action step { x' = x - 2 }
+            \\invariant ok { x < 0 }
+        ;
+        let d_sub = expect_jit_forced_diag(var r, sub_ov);
+        testing::expect(d_sub.report.eval_error);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_sub.jit_fell_back and !d_sub.used_jit);
+        }
+
+        let mul_ov =
+            \\spec JitMulOv
+            \\var x: int
+            \\init { x == 4000000000 }
+            \\action step { x' = x * x }
+            \\invariant ok { x > 0 }
+        ;
+        let d_mul = expect_jit_forced_diag(var r, mul_ov);
+        testing::expect(d_mul.report.eval_error);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_mul.jit_fell_back and !d_mul.used_jit);
+        }
+
+        let mul_imm_ov =
+            \\spec JitMulImmOv
+            \\var x: int
+            \\init { x == 4000000000000000000 }
+            \\action step { x' = x * 3 }
+            \\invariant ok { x > 0 }
+        ;
+        let d_mul_imm = expect_jit_forced_diag(var r, mul_imm_ov);
+        testing::expect(d_mul_imm.report.eval_error);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_mul_imm.jit_fell_back and !d_mul_imm.used_jit);
+        }
+
+        let mul_min_neg1 =
+            \\spec JitMulMinNeg1
+            \\var x: int
+            \\init { x == -9223372036854775807 - 1 }
+            \\action step { x' = x * (-1) }
+            \\invariant ok { x <= 0 }
+        ;
+        let d_mul_mn = expect_jit_forced_diag(var r, mul_min_neg1);
+        testing::expect(d_mul_mn.report.eval_error);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_mul_mn.jit_fell_back and !d_mul_mn.used_jit);
+        }
+
+        let neg_ov =
+            \\spec JitNegOv
+            \\var x: int
+            \\init { x == -9223372036854775807 - 1 }
+            \\action step { x' = -x }
+            \\invariant ok { x <= 0 }
+        ;
+        let d_neg = expect_jit_forced_diag(var r, neg_ov);
+        testing::expect(d_neg.report.eval_error);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_neg.jit_fell_back and !d_neg.used_jit);
+        }
+
+        let div_min =
+            \\spec JitDivMin
+            \\var x: int
+            \\var y: int
+            \\init { x == -9223372036854775807 - 1 y == -1 }
+            \\action step { x' = x / y }
+            \\invariant ok { y == -1 }
+        ;
+        let d_dmin = expect_jit_forced_diag(var r, div_min);
+        testing::expect(d_dmin.report.eval_error);
+
+        let div_min_1w =
+            \\spec JitDivMin1W
+            \\var x: int
+            \\init { x == -9223372036854775807 - 1 }
+            \\action step { x' = x / (-1) }
+            \\invariant ok { x < 0 }
+        ;
+        let d_dmin1 = expect_jit_forced_diag(var r, div_min_1w);
+        testing::expect(d_dmin1.report.eval_error);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_dmin1.jit_fell_back and !d_dmin1.used_jit);
+        }
+
+        let div_zero =
+            \\spec JitDivZero
+            \\var x: int
+            \\init { x == 2 }
+            \\action step { x' = 10 / (x - 2) }
+            \\invariant ok { x >= 0 }
+        ;
+        let d_dz = expect_jit_forced_diag(var r, div_zero);
+        testing::expect(d_dz.report.eval_error);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_dz.jit_fell_back and !d_dz.used_jit);
+        }
+
+        let mod_zero =
+            \\spec JitModZero
+            \\var x: int
+            \\init { x == 1 }
+            \\action step { require x > 0; x' = x - 1 }
+            \\invariant ok { 10 % x >= 0 }
+        ;
+        let d_mz = expect_jit_forced_diag(var r, mod_zero);
+        testing::expect(d_mz.report.eval_error);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_mz.jit_fell_back and !d_mz.used_jit);
+        }
+
+        let slot_ov =
+            \\spec JitSlotOv
+            \\var x: int
+            \\init { x == 0 }
+            \\action step {
+            \\    require x < 40
+            \\    x' = if x < 2 then x + 1 else 40
+            \\}
+            \\invariant tight { x >= 0 and x <= 3 }
+        ;
+        let d_sov = expect_jit_forced_diag(var r, slot_ov);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_sov.jit_fell_back and d_sov.bc_fell_back and d_sov.fell_back);
+        }
+
+        let map_ov =
+            \\spec JitMapOv
+            \\var m: map<int, int>
+            \\var t: int
+            \\init { m == map_empty(0) t == 0 }
+            \\action init_k(k: int) {
+            \\    require t == 0
+            \\    t' = 1
+            \\    m' = map_set(m, k, 1)
+            \\}
+            \\action bad_k {
+            \\    require t == 1
+            \\    t' = 2
+            \\    m' = map_set(m, t * 40, 1)
+            \\}
+            \\explore { k in 0..1 }
+            \\invariant ok { map_get(m, 40) == 0 }
+        ;
+        let d_mov = expect_jit_forced_diag(var r, map_ov);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_mov.jit_fell_back and d_mov.bc_fell_back and d_mov.fell_back);
+        }
+
+        let oob_idx =
+            \\spec JitOobIdx
+            \\var a: [2]int
+            \\var i: int
+            \\init { a[0] == 0 a[1] == 0 i == 0 }
+            \\action step {
+            \\    i' = i + 1
+            \\    a'[i + 1] = 1
+            \\}
+            \\invariant ok { a[0] >= 0 and a[0] <= 3 and a[1] >= 0 and a[1] <= 3 and i >= 0 and i <= 3 }
+        ;
+        let d_oob = expect_jit_forced_diag(var r, oob_idx);
+        testing::expect(d_oob.report.eval_error);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_oob.jit_fell_back and !d_oob.used_jit);
+        }
+
+        let oob_read =
+            \\spec JitOobRead
+            \\var a: [2]int
+            \\var i: int
+            \\init { a[0] == 0 a[1] == 0 i == 0 }
+            \\action step {
+            \\    require i < 2
+            \\    i' = i + 1
+            \\    a'[0] = a[i + 1]
+            \\}
+            \\invariant ok { a[0] >= 0 and a[0] <= 3 and a[1] >= 0 and a[1] <= 3 and i >= 0 and i <= 3 }
+        ;
+        let d_oobr = expect_jit_forced_diag(var r, oob_read);
+        testing::expect(d_oobr.report.eval_error);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_oobr.jit_fell_back and !d_oobr.used_jit);
+        }
+    }
+}
+
+test "phase3: 64-bit sentinel key, spilled vregs, negative mod, collections, and repeat lifecycle" {
+    region r(mem::page_backing()) {
+        let sentinel64 =
+            \\spec Sentinel64
+            \\var x: int
+            \\init { x == -2 }
+            \\action inc {
+            \\    require x < 2997
+            \\    x' = x + 1
+            \\}
+            \\action to_neg1 {
+            \\    require x == 5 or x == 2500
+            \\    x' = -1
+            \\}
+            \\invariant ok { x != 999999999 }
+            \\liveness no_dl { no_deadlock }
+        ;
+        let d_s64 = expect_jit_forced_diag(var r, sentinel64);
+        testing::expect_equal<i64>(1, d_s64.layout_words);
+        testing::expect_equal<i64>(3000, d_s64.report.distinct_states);
+        testing::expect_equal<i64>(3001, d_s64.report.total_edges);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_s64.used_jit and !d_s64.jit_fell_back);
+        }
+
+        let mod_min_edge =
+            \\spec ModMinEdge
+            \\var x: int
+            \\init { x == -9223372036854775807 - 1 }
+            \\action a1 { x' = x % (-1) }
+            \\action a2 { x' = (x + 5) % (-9223372036854775807 - 1) }
+            \\invariant ok { x != 1234567 }
+        ;
+        let d_mme = expect_jit_forced_diag(var r, mod_min_edge);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_mme.used_jit and !d_mme.jit_fell_back);
+        }
+
+        let spill_spec =
+            \\spec SpillVregs
+            \\var a: [4]int
+            \\init { a[0] == 0 a[1] == 0 a[2] == 0 a[3] == 0 }
+            \\action step(i: int) {
+            \\    let l0 = a[0] + 1
+            \\    let l1 = a[1] + 2
+            \\    let l2 = a[2] + 3
+            \\    let l3 = a[3] + 4
+            \\    let l4 = l0 + l1
+            \\    let l5 = l1 + l2
+            \\    let l6 = l2 + l3
+            \\    let l7 = l4 + l5
+            \\    let l8 = l5 + l6
+            \\    let l9 = l7 + l8
+            \\    let l10 = l9 + l8 + l7 + l6 + l5 + l4 + l3 + l2 + l1 + l0
+            \\    let l11 = (l10 + i) % 4
+            \\    a'[i] = l11
+            \\}
+            \\action bump(i: int) {
+            \\    a'[i] = (a[i] + 1) % 4
+            \\}
+            \\explore { i in 0..3 }
+            \\invariant ok { sum(a) <= 12 and (forall k in 0..3: a[k] >= 0 and a[k] <= 3) }
+            \\liveness no_dl { no_deadlock }
+        ;
+        let d_sp = expect_explore_equivalent(var r, spill_spec);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_sp.used_jit and !d_sp.jit_fell_back);
+        }
+
+        let neg_mod_jit =
+            \\spec NegModJit
+            \\var x: int
+            \\var y: int
+            \\init { x == 0 y == 0 }
+            \\action step(d: int) {
+            \\    x' = (x - d) % 7
+            \\    y' = (y - d) % (-5)
+            \\}
+            \\explore { d in 1..3 }
+            \\invariant ok { x >= 0 and x < 7 and y >= 0 and y < 5 }
+        ;
+        let d_nm = expect_jit_forced_diag(var r, neg_mod_jit);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_nm.used_jit and !d_nm.jit_fell_back);
+        }
+
+        let set_map_jit =
+            \\spec SetMapJit
+            \\var s: set<int>
+            \\var m: map<int, int>
+            \\init {
+            \\    s == set_range(1, 2)
+            \\    m == map_empty(0)
+            \\}
+            \\action toggle(k: int) {
+            \\    if set_has(s, k) {
+            \\        s' = set_remove(s, k)
+            \\        m' = map_set(m, k, 2)
+            \\    } else {
+            \\        s' = set_add(s, k)
+            \\        m' = map_set(m, k, 1)
+            \\    }
+            \\}
+            \\explore { k in 1..4 }
+            \\invariant ok {
+            \\    set_subset(s, set_range(1, 4))
+            \\    and (forall x in s: x >= 1 and x <= 4)
+            \\    and (!(set_size(s) > 0) or (exists x in s: x >= 1))
+            \\    and fold(s, 0, (acc, x) => acc + x) <= 10
+            \\    and set_size(filter(s, x => x != 2)) <= 3
+            \\    and set_size(map(s, x => x)) == set_size(s)
+            \\    and set_size(set_union(s, map_keys(m))) <= 4
+            \\    and set_size(set_inter(s, set_of(1, 2, 3, 4))) == set_size(s)
+            \\    and set_size(set_diff(s, set_range(1, 4))) == 0
+            \\    and map_has(m, 1)
+            \\}
+            \\reach all_four { set_size(s) == 4 and set_size(map_keys(m)) == 4 }
+        ;
+        let d_sm = expect_explore_equivalent(var r, set_map_jit);
+        if eval::jit_arm64_supported() {
+            testing::expect(d_sm.used_jit and !d_sm.jit_fell_back);
+        }
+
+        var iter: i64 = 0;
+        while iter < 20 {
+            var parsed = parser::parse(var r, neg_mod_jit);
+            testing::expect(parsed.ok and check::check_spec(var r, var parsed.spec).ok);
+            let dj = eval::explore_base_diag(var r, parsed.spec, eval::jit_force_explore_options());
+            testing::expect_equal<i64>(35, dj.report.distinct_states);
+            if eval::jit_arm64_supported() {
+                testing::expect(dj.used_jit and !dj.jit_fell_back);
+            }
+            iter = iter + 1;
+        }
     }
 }

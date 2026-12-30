@@ -1,0 +1,567 @@
+import std::array;
+import std::mem;
+
+const a64_max_insns: i64 = 65536;
+
+const a64_cond_eq: u32 = 0;
+const a64_cond_ne: u32 = 1;
+const a64_cond_hs: u32 = 2;
+const a64_cond_vs: u32 = 6;
+const a64_cond_hi: u32 = 8;
+const a64_cond_ge: u32 = 10;
+const a64_cond_lt: u32 = 11;
+const a64_cond_gt: u32 = 12;
+const a64_cond_le: u32 = 13;
+
+const a64_reg_fp: u32 = 29;
+const a64_reg_lr: u32 = 30;
+const a64_reg_sp: u32 = 31;
+const a64_reg_xzr: u32 = 31;
+
+struct Arm64Asm {
+    ok: bool,
+    code: array::Array<u32>,
+}
+
+fn a64_new(var r: mem::Region, cap: i64) -> Arm64Asm {
+    return Arm64Asm {
+        ok: true,
+        code: array::with_capacity<u32>(var r, cap),
+    };
+}
+
+fn a64_pos(a: Arm64Asm) -> i64 {
+    return a.code.len();
+}
+
+fn a64_emit(var r: mem::Region, var a: Arm64Asm in r, insn: u32) -> i64 {
+    let idx = a.code.len();
+    if !a.ok or idx >= a64_max_insns {
+        a.ok = false;
+        return idx;
+    }
+    a.code.push(var r, insn);
+    return idx;
+}
+
+fn a64_patch_b(var a: Arm64Asm, at: i64, target: i64) -> void {
+    if !a.ok or at < 0 or at >= a.code.len() {
+        a.ok = false;
+        return;
+    }
+    let delta = target - at;
+    if delta < -33554432 or delta > 33554431 {
+        a.ok = false;
+        return;
+    }
+    if a.code.at_mut(at) |var slot| {
+        slot = (slot & 0xfc000000) | (cast<u32>(delta) & 0x03ffffff);
+    }
+}
+
+fn a64_patch_bcond(var a: Arm64Asm, at: i64, target: i64) -> void {
+    if !a.ok or at < 0 or at >= a.code.len() {
+        a.ok = false;
+        return;
+    }
+    let delta = target - at;
+    if delta < -262144 or delta > 262143 {
+        a.ok = false;
+        return;
+    }
+    if a.code.at_mut(at) |var slot| {
+        slot = (slot & 0xff00001f) | ((cast<u32>(delta) & 0x0007ffff) << 5);
+    }
+}
+
+fn a64_patch_tbz(var a: Arm64Asm, at: i64, target: i64) -> void {
+    if !a.ok or at < 0 or at >= a.code.len() {
+        a.ok = false;
+        return;
+    }
+    let delta = target - at;
+    if delta < -8192 or delta > 8191 {
+        a.ok = false;
+        return;
+    }
+    if a.code.at_mut(at) |var slot| {
+        slot = (slot & 0xfff8001f) | ((cast<u32>(delta) & 0x00003fff) << 5);
+    }
+}
+
+fn a64_movz(var r: mem::Region, var a: Arm64Asm in r, rd: u32, imm16: u32, hw: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xd2800000 | ((hw & 3) << 21) | ((imm16 & 0xffff) << 5) | (rd & 31));
+}
+
+fn a64_movn(var r: mem::Region, var a: Arm64Asm in r, rd: u32, imm16: u32, hw: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x92800000 | ((hw & 3) << 21) | ((imm16 & 0xffff) << 5) | (rd & 31));
+}
+
+fn a64_movk(var r: mem::Region, var a: Arm64Asm in r, rd: u32, imm16: u32, hw: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xf2800000 | ((hw & 3) << 21) | ((imm16 & 0xffff) << 5) | (rd & 31));
+}
+
+fn a64_load_u64(var r: mem::Region, var a: Arm64Asm in r, rd: u32, val: u64) -> void {
+    if val == 0 {
+        a64_movz(var r, var a, rd, 0, 0);
+        return;
+    }
+    let inv = val ^ 0xffffffffffffffff;
+    let h0 = cast<u32>(val & 0xffff);
+    let h1 = cast<u32>((val >> 16) & 0xffff);
+    let h2 = cast<u32>((val >> 32) & 0xffff);
+    let h3 = cast<u32>((val >> 48) & 0xffff);
+    let zcnt = (if h0 == 0 { 1 } else { 0 })
+        + (if h1 == 0 { 1 } else { 0 })
+        + (if h2 == 0 { 1 } else { 0 })
+        + (if h3 == 0 { 1 } else { 0 });
+    let fcnt = (if h0 == 0xffff { 1 } else { 0 })
+        + (if h1 == 0xffff { 1 } else { 0 })
+        + (if h2 == 0xffff { 1 } else { 0 })
+        + (if h3 == 0xffff { 1 } else { 0 });
+    if fcnt > zcnt {
+        var first = true;
+        var hw: u32 = 0;
+        while hw < 4 {
+            let chunk = cast<u32>((val >> cast<u64>(hw * 16)) & 0xffff);
+            if chunk != 0xffff {
+                if first {
+                    let nchunk = cast<u32>((inv >> cast<u64>(hw * 16)) & 0xffff);
+                    a64_movn(var r, var a, rd, nchunk, hw);
+                    first = false;
+                } else {
+                    a64_movk(var r, var a, rd, chunk, hw);
+                }
+            }
+            hw = hw + 1;
+        }
+        if first {
+            a64_movn(var r, var a, rd, 0, 0);
+        }
+        return;
+    }
+    var first = true;
+    var hw: u32 = 0;
+    while hw < 4 {
+        let chunk = cast<u32>((val >> cast<u64>(hw * 16)) & 0xffff);
+        if chunk != 0 {
+            if first {
+                a64_movz(var r, var a, rd, chunk, hw);
+                first = false;
+            } else {
+                a64_movk(var r, var a, rd, chunk, hw);
+            }
+        }
+        hw = hw + 1;
+    }
+}
+
+fn a64_load_i64(var r: mem::Region, var a: Arm64Asm in r, rd: u32, val: i64) -> void {
+    a64_load_u64(var r, var a, rd, cast<u64>(val));
+}
+
+fn a64_mov(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rm: u32) -> void {
+    if rd == rm {
+        return;
+    }
+    let _ = a64_emit(var r, var a, 0xaa0003e0 | ((rm & 31) << 16) | (rd & 31));
+}
+
+fn a64_add_imm(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, imm12: u32) -> void {
+    if imm12 > 4095 {
+        a.ok = false;
+        return;
+    }
+    let _ = a64_emit(var r, var a, 0x91000000 | (imm12 << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_adds_imm(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, imm12: u32) -> void {
+    if imm12 > 4095 {
+        a.ok = false;
+        return;
+    }
+    let _ = a64_emit(var r, var a, 0xb1000000 | (imm12 << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_sub_imm(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, imm12: u32) -> void {
+    if imm12 > 4095 {
+        a.ok = false;
+        return;
+    }
+    let _ = a64_emit(var r, var a, 0xd1000000 | (imm12 << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_subs_imm(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, imm12: u32) -> void {
+    if imm12 > 4095 {
+        a.ok = false;
+        return;
+    }
+    let _ = a64_emit(var r, var a, 0xf1000000 | (imm12 << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_cmp_imm(var r: mem::Region, var a: Arm64Asm in r, rn: u32, imm12: u32) -> void {
+    a64_subs_imm(var r, var a, a64_reg_xzr, rn, imm12);
+}
+
+fn a64_cmn_imm(var r: mem::Region, var a: Arm64Asm in r, rn: u32, imm12: u32) -> void {
+    a64_adds_imm(var r, var a, a64_reg_xzr, rn, imm12);
+}
+
+fn a64_cmp_imm_lsl12(var r: mem::Region, var a: Arm64Asm in r, rn: u32, imm12: u32) -> void {
+    if imm12 > 4095 {
+        a.ok = false;
+        return;
+    }
+    let _ = a64_emit(var r, var a, 0xf140001f | (imm12 << 10) | ((rn & 31) << 5));
+}
+
+fn a64_cmn_w_imm1(var r: mem::Region, var a: Arm64Asm in r, rn: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x3100041f | ((rn & 31) << 5));
+}
+
+fn a64_cmp_w(var r: mem::Region, var a: Arm64Asm in r, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x6b00001f | ((rm & 31) << 16) | ((rn & 31) << 5));
+}
+
+fn a64_add_reg(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x8b000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_add_lsl(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32, sh: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x8b000000 | ((rm & 31) << 16) | ((sh & 63) << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_adds_reg(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xab000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_sub_reg(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xcb000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_subs_reg(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xeb000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_cmp_reg(var r: mem::Region, var a: Arm64Asm in r, rn: u32, rm: u32) -> void {
+    a64_subs_reg(var r, var a, a64_reg_xzr, rn, rm);
+}
+
+fn a64_cmp_asr63(var r: mem::Region, var a: Arm64Asm in r, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xeb80fc1f | ((rm & 31) << 16) | ((rn & 31) << 5));
+}
+
+fn a64_negs(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rm: u32) -> void {
+    a64_subs_reg(var r, var a, rd, a64_reg_xzr, rm);
+}
+
+fn a64_and_reg(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x8a000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_orr_reg(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xaa000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_orr_lsl(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32, sh: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xaa000000 | ((rm & 31) << 16) | ((sh & 63) << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_bic_reg(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x8a200000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_eor_lsr(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32, sh: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xca400000 | ((rm & 31) << 16) | ((sh & 63) << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_tst_reg(var r: mem::Region, var a: Arm64Asm in r, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xea00001f | ((rm & 31) << 16) | ((rn & 31) << 5));
+}
+
+fn a64_and_low_bits(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, width: u32) -> void {
+    if width >= 64 {
+        a64_mov(var r, var a, rd, rn);
+        return;
+    }
+    if width == 0 {
+        a64_movz(var r, var a, rd, 0, 0);
+        return;
+    }
+    let _ = a64_emit(var r, var a, 0x92400000 | (((width - 1) & 63) << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_tst_bit(var r: mem::Region, var a: Arm64Asm in r, rn: u32, bit: u32) -> void {
+    let immr = (64 - (bit & 63)) & 63;
+    let _ = a64_emit(var r, var a, 0xf240001f | (immr << 16) | ((rn & 31) << 5));
+}
+
+fn a64_ubfx(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, lsb: u32, width: u32) -> void {
+    if lsb == 0 and width >= 64 {
+        a64_mov(var r, var a, rd, rn);
+        return;
+    }
+    if width == 0 or lsb + width > 64 {
+        a.ok = false;
+        return;
+    }
+    let immr = lsb & 63;
+    let imms = (lsb + width - 1) & 63;
+    let _ = a64_emit(var r, var a, 0xd3400000 | (immr << 16) | (imms << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_bfi(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, lsb: u32, width: u32) -> void {
+    if lsb == 0 and width >= 64 {
+        a64_mov(var r, var a, rd, rn);
+        return;
+    }
+    if width == 0 or lsb + width > 64 {
+        a.ok = false;
+        return;
+    }
+    let immr = (64 - lsb) & 63;
+    let imms = (width - 1) & 63;
+    let _ = a64_emit(var r, var a, 0xb3400000 | (immr << 16) | (imms << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_lsl_imm(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, sh: u32) -> void {
+    if sh == 0 {
+        a64_mov(var r, var a, rd, rn);
+        return;
+    }
+    if sh >= 64 {
+        a64_movz(var r, var a, rd, 0, 0);
+        return;
+    }
+    let immr = 64 - sh;
+    let imms = 63 - sh;
+    let _ = a64_emit(var r, var a, 0xd3400000 | (immr << 16) | (imms << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_lsr_imm(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, sh: u32) -> void {
+    if sh == 0 {
+        a64_mov(var r, var a, rd, rn);
+        return;
+    }
+    if sh >= 64 {
+        a64_movz(var r, var a, rd, 0, 0);
+        return;
+    }
+    let _ = a64_emit(var r, var a, 0xd340fc00 | ((sh & 63) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_lslv(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x9ac02000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_lsrv(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x9ac02400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_cset(var r: mem::Region, var a: Arm64Asm in r, rd: u32, cond: u32) -> void {
+    let inv = (cond ^ 1) & 15;
+    let _ = a64_emit(var r, var a, 0x9a9f07e0 | (inv << 12) | (rd & 31));
+}
+
+fn a64_csel(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32, cond: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x9a800000 | ((rm & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_mul(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x9b007c00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_msub(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32, ra: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x9b008000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_smulh(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x9b407c00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_umulh(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x9bc07c00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_sdiv(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x9ac00c00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_rbit(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xdac00000 | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_clz(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xdac01000 | ((rn & 31) << 5) | (rd & 31));
+}
+
+fn a64_popcnt64(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32) -> void {
+    let _ = a64_emit(var r, var a, 0x9e670000 | ((rn & 31) << 5));
+    let _ = a64_emit(var r, var a, 0x0e205800);
+    let _ = a64_emit(var r, var a, 0x0e31b800);
+    let _ = a64_emit(var r, var a, 0x0e013c00 | (rd & 31));
+}
+
+fn a64_ldr_uimm(var r: mem::Region, var a: Arm64Asm in r, rt: u32, rn: u32, byte_off: u32) -> void {
+    if (byte_off & 7) != 0 or byte_off > 32760 {
+        a.ok = false;
+        return;
+    }
+    let _ = a64_emit(var r, var a, 0xf9400000 | ((byte_off >> 3) << 10) | ((rn & 31) << 5) | (rt & 31));
+}
+
+fn a64_str_uimm(var r: mem::Region, var a: Arm64Asm in r, rt: u32, rn: u32, byte_off: u32) -> void {
+    if (byte_off & 7) != 0 or byte_off > 32760 {
+        a.ok = false;
+        return;
+    }
+    let _ = a64_emit(var r, var a, 0xf9000000 | ((byte_off >> 3) << 10) | ((rn & 31) << 5) | (rt & 31));
+}
+
+fn a64_ldr_idx8(var r: mem::Region, var a: Arm64Asm in r, rt: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xf8607800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+}
+
+fn a64_str_idx8(var r: mem::Region, var a: Arm64Asm in r, rt: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xf8207800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+}
+
+fn a64_ldr_w_idx4(var r: mem::Region, var a: Arm64Asm in r, rt: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xb8607800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+}
+
+fn a64_str_w_idx4(var r: mem::Region, var a: Arm64Asm in r, rt: u32, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xb8207800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31));
+}
+
+fn a64_prfm_idx8(var r: mem::Region, var a: Arm64Asm in r, rn: u32, rm: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xf8a07800 | ((rm & 31) << 16) | ((rn & 31) << 5));
+}
+
+fn a64_prfm_base(var r: mem::Region, var a: Arm64Asm in r, rn: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xf9800000 | ((rn & 31) << 5));
+}
+
+fn a64_stp_off(var r: mem::Region, var a: Arm64Asm in r, rt1: u32, rt2: u32, rn: u32, byte_off: i64) -> void {
+    if (byte_off & 7) != 0 or byte_off < -512 or byte_off > 504 {
+        a.ok = false;
+        return;
+    }
+    let imm7 = cast<u32>(byte_off >> 3) & 0x7f;
+    let _ = a64_emit(var r, var a, 0xa9000000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31));
+}
+
+fn a64_ldp_off(var r: mem::Region, var a: Arm64Asm in r, rt1: u32, rt2: u32, rn: u32, byte_off: i64) -> void {
+    if (byte_off & 7) != 0 or byte_off < -512 or byte_off > 504 {
+        a.ok = false;
+        return;
+    }
+    let imm7 = cast<u32>(byte_off >> 3) & 0x7f;
+    let _ = a64_emit(var r, var a, 0xa9400000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31));
+}
+
+fn a64_ldp_w_off(var r: mem::Region, var a: Arm64Asm in r, rt1: u32, rt2: u32, rn: u32, byte_off: i64) -> void {
+    if (byte_off & 3) != 0 or byte_off < -256 or byte_off > 252 {
+        a.ok = false;
+        return;
+    }
+    let imm7 = cast<u32>(byte_off >> 2) & 0x7f;
+    let _ = a64_emit(var r, var a, 0x29400000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31));
+}
+
+fn a64_stp_pre(var r: mem::Region, var a: Arm64Asm in r, rt1: u32, rt2: u32, rn: u32, byte_off: i64) -> void {
+    if (byte_off & 7) != 0 or byte_off < -512 or byte_off > 504 {
+        a.ok = false;
+        return;
+    }
+    let imm7 = cast<u32>(byte_off >> 3) & 0x7f;
+    let _ = a64_emit(var r, var a, 0xa9800000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31));
+}
+
+fn a64_ldp_post(var r: mem::Region, var a: Arm64Asm in r, rt1: u32, rt2: u32, rn: u32, byte_off: i64) -> void {
+    if (byte_off & 7) != 0 or byte_off < -512 or byte_off > 504 {
+        a.ok = false;
+        return;
+    }
+    let imm7 = cast<u32>(byte_off >> 3) & 0x7f;
+    let _ = a64_emit(var r, var a, 0xa8c00000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31));
+}
+
+fn a64_b(var r: mem::Region, var a: Arm64Asm in r, delta: i64) -> i64 {
+    if delta < -33554432 or delta > 33554431 {
+        a.ok = false;
+        return a64_pos(a);
+    }
+    return a64_emit(var r, var a, 0x14000000 | (cast<u32>(delta) & 0x03ffffff));
+}
+
+fn a64_bl(var r: mem::Region, var a: Arm64Asm in r, delta: i64) -> i64 {
+    if delta < -33554432 or delta > 33554431 {
+        a.ok = false;
+        return a64_pos(a);
+    }
+    return a64_emit(var r, var a, 0x94000000 | (cast<u32>(delta) & 0x03ffffff));
+}
+
+fn a64_bcond(var r: mem::Region, var a: Arm64Asm in r, cond: u32, delta: i64) -> i64 {
+    if delta < -262144 or delta > 262143 {
+        a.ok = false;
+        return a64_pos(a);
+    }
+    return a64_emit(var r, var a, 0x54000000 | ((cast<u32>(delta) & 0x0007ffff) << 5) | (cond & 15));
+}
+
+fn a64_cbz(var r: mem::Region, var a: Arm64Asm in r, rt: u32, delta: i64) -> i64 {
+    if delta < -262144 or delta > 262143 {
+        a.ok = false;
+        return a64_pos(a);
+    }
+    return a64_emit(var r, var a, 0xb4000000 | ((cast<u32>(delta) & 0x0007ffff) << 5) | (rt & 31));
+}
+
+fn a64_cbnz(var r: mem::Region, var a: Arm64Asm in r, rt: u32, delta: i64) -> i64 {
+    if delta < -262144 or delta > 262143 {
+        a.ok = false;
+        return a64_pos(a);
+    }
+    return a64_emit(var r, var a, 0xb5000000 | ((cast<u32>(delta) & 0x0007ffff) << 5) | (rt & 31));
+}
+
+fn a64_tbz(var r: mem::Region, var a: Arm64Asm in r, rt: u32, bit: u32, delta: i64) -> i64 {
+    if delta < -8192 or delta > 8191 {
+        a.ok = false;
+        return a64_pos(a);
+    }
+    let b5 = (bit >> 5) & 1;
+    let b40 = bit & 31;
+    return a64_emit(var r, var a, 0x36000000 | (b5 << 31) | (b40 << 19) | ((cast<u32>(delta) & 0x00003fff) << 5) | (rt & 31));
+}
+
+fn a64_tbnz(var r: mem::Region, var a: Arm64Asm in r, rt: u32, bit: u32, delta: i64) -> i64 {
+    if delta < -8192 or delta > 8191 {
+        a.ok = false;
+        return a64_pos(a);
+    }
+    let b5 = (bit >> 5) & 1;
+    let b40 = bit & 31;
+    return a64_emit(var r, var a, 0x37000000 | (b5 << 31) | (b40 << 19) | ((cast<u32>(delta) & 0x00003fff) << 5) | (rt & 31));
+}
+
+fn a64_adr(var r: mem::Region, var a: Arm64Asm in r, rd: u32, byte_off: i64) -> void {
+    if byte_off < -1048576 or byte_off > 1048575 {
+        a.ok = false;
+        return;
+    }
+    let u = cast<u32>(byte_off);
+    let immlo = u & 3;
+    let immhi = (u >> 2) & 0x7ffff;
+    let _ = a64_emit(var r, var a, 0x10000000 | (immlo << 29) | (immhi << 5) | (rd & 31));
+}
+
+fn a64_br(var r: mem::Region, var a: Arm64Asm in r, rn: u32) -> void {
+    let _ = a64_emit(var r, var a, 0xd61f0000 | ((rn & 31) << 5));
+}
+
+fn a64_ret(var r: mem::Region, var a: Arm64Asm in r) -> void {
+    let _ = a64_emit(var r, var a, 0xd65f03c0);
+}

@@ -12,6 +12,8 @@ pub struct ExploreOptions {
     pub max_graph_edges: i64,
     pub force_generic: bool,
     pub disable_bc: bool,
+    pub disable_jit: bool,
+    pub jit_threshold: i64,
 }
 
 pub fn default_explore_options() -> ExploreOptions {
@@ -21,6 +23,8 @@ pub fn default_explore_options() -> ExploreOptions {
         max_graph_edges: 0,
         force_generic: false,
         disable_bc: false,
+        disable_jit: false,
+        jit_threshold: 64,
     };
 }
 
@@ -31,6 +35,8 @@ pub fn graph_explore_options() -> ExploreOptions {
         max_graph_edges: 4000,
         force_generic: false,
         disable_bc: false,
+        disable_jit: false,
+        jit_threshold: 64,
     };
 }
 
@@ -41,6 +47,32 @@ pub fn packed_v1_explore_options() -> ExploreOptions {
         max_graph_edges: 0,
         force_generic: false,
         disable_bc: true,
+        disable_jit: true,
+        jit_threshold: 64,
+    };
+}
+
+pub fn bc_v2_explore_options() -> ExploreOptions {
+    return ExploreOptions {
+        record_graph: false,
+        max_graph_nodes: 0,
+        max_graph_edges: 0,
+        force_generic: false,
+        disable_bc: false,
+        disable_jit: true,
+        jit_threshold: 64,
+    };
+}
+
+pub fn jit_force_explore_options() -> ExploreOptions {
+    return ExploreOptions {
+        record_graph: false,
+        max_graph_nodes: 0,
+        max_graph_edges: 0,
+        force_generic: false,
+        disable_bc: false,
+        disable_jit: false,
+        jit_threshold: 0,
     };
 }
 

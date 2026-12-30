@@ -1,0 +1,2918 @@
+import koto::ast;
+import std::array;
+import std::math;
+import std::mem;
+import std::string;
+
+extern "c" fn mmap(addr: ?ptr<u8>, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> ptr<u8>
+extern "c" fn munmap(addr: ptr<u8>, len: usize) -> i32
+extern "c" fn pthread_jit_write_protect_np(enabled: i32) -> void
+extern "c" fn sys_icache_invalidate(start: ptr<u8>, len: usize) -> void
+extern "c" fn malloc(size: usize) -> ?ptr<u8>
+extern "c" fn realloc(p: ?ptr<u8>, size: usize) -> ?ptr<u8>
+extern "c" fn free(p: ?ptr<u8>) -> void
+extern "c" fn memset(dst: ptr<u8>, val: i32, len: usize) -> ptr<u8>
+
+const jit_rc_done: i64 = 0;
+const jit_rc_need_grow: i64 = 1;
+const jit_rc_inv_fail: i64 = 2;
+const jit_rc_reach: i64 = 3;
+const jit_rc_deadlock: i64 = 4;
+const jit_rc_truncated: i64 = 5;
+const jit_rc_bailout: i64 = 6;
+const jit_rc_need_cand_grow: i64 = 7;
+
+const jit_ctx_ht_ptr: i64 = 0;
+const jit_ctx_ht_mask: i64 = 1;
+const jit_ctx_states_ptr: i64 = 2;
+const jit_ctx_parent_id_ptr: i64 = 3;
+const jit_ctx_parent_step_ptr: i64 = 4;
+const jit_ctx_cand_ptr: i64 = 5;
+const jit_ctx_cand_cap: i64 = 6;
+const jit_ctx_param_table_ptr: i64 = 7;
+const jit_ctx_qhead: i64 = 8;
+const jit_ctx_state_count: i64 = 9;
+const jit_ctx_total_edges: i64 = 10;
+const jit_ctx_grow_limit: i64 = 11;
+const jit_ctx_max_states: i64 = 12;
+const jit_ctx_cand_pos: i64 = 13;
+const jit_ctx_cand_len: i64 = 14;
+const jit_ctx_inv_active_mask: i64 = 15;
+const jit_ctx_reach_active_mask: i64 = 16;
+const jit_ctx_first_deadlock_id: i64 = 17;
+const jit_ctx_truncated: i64 = 18;
+const jit_ctx_has_sentinel: i64 = 19;
+const jit_ctx_event_state_id: i64 = 20;
+const jit_ctx_event_conj_idx: i64 = 21;
+const jit_ctx_event_action_idx: i64 = 22;
+const jit_ctx_event_word: i64 = 23;
+const jit_ctx_bail_kind: i64 = 24;
+const jit_ctx_ht_shift: i64 = 25;
+
+const jit_off_ht_ptr: u32 = 0;
+const jit_off_ht_mask: u32 = 8;
+const jit_off_states_ptr: u32 = 16;
+const jit_off_parent_id_ptr: u32 = 24;
+const jit_off_parent_step_ptr: u32 = 32;
+const jit_off_cand_ptr: u32 = 40;
+const jit_off_cand_cap: u32 = 48;
+const jit_off_param_table_ptr: u32 = 56;
+const jit_off_qhead: u32 = 64;
+const jit_off_state_count: u32 = 72;
+const jit_off_total_edges: u32 = 80;
+const jit_off_grow_limit: u32 = 88;
+const jit_off_max_states: u32 = 96;
+const jit_off_cand_pos: u32 = 104;
+const jit_off_cand_len: u32 = 112;
+const jit_off_inv_active_mask: u32 = 120;
+const jit_off_reach_active_mask: u32 = 128;
+const jit_off_first_deadlock_id: u32 = 136;
+const jit_off_truncated: u32 = 144;
+const jit_off_has_sentinel: u32 = 152;
+const jit_off_event_state_id: u32 = 160;
+const jit_off_event_conj_idx: u32 = 168;
+const jit_off_event_action_idx: u32 = 176;
+const jit_off_event_word: u32 = 184;
+const jit_off_bail_kind: u32 = 192;
+const jit_off_ht_shift: u32 = 200;
+
+const jit_hw_vregs: i64 = 9;
+const jit_max_vregs: i64 = 512;
+const jit_batch_flush: u32 = 64;
+const jit_init_cand_cap: i64 = 4096;
+const jit_hash_mul: u64 = 13787848793156543929;
+
+const jit_r_has_step: u32 = 9;
+const jit_r_cand_ptr: u32 = 10;
+const jit_r_hmul: u32 = 11;
+const jit_r_hshift: u32 = 12;
+const jit_r_ccap: u32 = 13;
+const jit_r_t0: u32 = 14;
+const jit_r_t1: u32 = 15;
+const jit_r_t2: u32 = 16;
+const jit_r_t3: u32 = 17;
+const jit_r_ctx: u32 = 19;
+const jit_r_ht: u32 = 20;
+const jit_r_mask: u32 = 21;
+const jit_r_states: u32 = 22;
+const jit_r_qhead: u32 = 23;
+const jit_r_scount: u32 = 24;
+const jit_r_edges: u32 = 25;
+const jit_r_state_w: u32 = 26;
+const jit_r_post_w: u32 = 27;
+const jit_r_clen: u32 = 28;
+
+pub fn jit_arm64_supported() -> bool {
+    comptime if std::target::is_darwin() and std::target::is_arm64() {
+        return true;
+    } else {
+        return false;
+    }
+}
+
+fn jit_os_alloc_exec(insns: []u32, var out_map_len: usize) -> usize {
+    comptime if std::target::is_darwin() and std::target::is_arm64() {
+        let count = mem::count<u32>(insns);
+        if count <= 0 {
+            out_map_len = 0;
+            return 0;
+        }
+        let byte_len = cast<usize>(count) * 4;
+        let page: usize = 16384;
+        let map_len = ((byte_len + page - 1) / page) * page;
+        let raw = unsafe mmap(null, map_len, 7, 6146, -1, 0);
+        let addr = unsafe int_from_ptr<usize>(raw);
+        if addr == 0 or addr == cast<usize>(0xffffffffffffffff) {
+            out_map_len = 0;
+            return 0;
+        }
+        unsafe pthread_jit_write_protect_np(0);
+        var i: i64 = 0;
+        while i < count {
+            let slot = unsafe ptr_from_int<ptr<u32>>(addr + cast<usize>(i) * 4);
+            unsafe slot.* = insns[i];
+            i = i + 1;
+        }
+        unsafe pthread_jit_write_protect_np(1);
+        unsafe sys_icache_invalidate(raw, map_len);
+        out_map_len = map_len;
+        return addr;
+    } else {
+        let _ = insns;
+        out_map_len = 0;
+        return 0;
+    }
+}
+
+fn jit_os_free_exec(addr: usize, map_len: usize) -> void {
+    comptime if std::target::is_darwin() and std::target::is_arm64() {
+        if addr != 0 and map_len > 0 {
+            let p = unsafe ptr_from_int<ptr<u8>>(addr);
+            let _ = unsafe munmap(p, map_len);
+        }
+    } else {
+        let _ = addr;
+        let _ = map_len;
+    }
+}
+
+fn jit_os_invoke(code_addr: usize, ctx_ptr: ptr<u64>) -> i64 {
+    comptime if std::target::is_darwin() and std::target::is_arm64() {
+        let raw = unsafe ptr_from_int<ptr<const u8>>(code_addr);
+        let f = unsafe cast<extern "c" fn(ptr<u64>) -> i64>(raw);
+        return unsafe f(ctx_ptr);
+    } else {
+        let _ = code_addr;
+        let _ = ctx_ptr;
+        return jit_rc_bailout;
+    }
+}
+
+fn jit_os_malloc(bytes: usize) -> usize {
+    comptime if std::target::is_darwin() and std::target::is_arm64() {
+        if unsafe malloc(bytes) |p| {
+            return unsafe int_from_ptr<usize>(p);
+        }
+        return 0;
+    } else {
+        let _ = bytes;
+        return 0;
+    }
+}
+
+fn jit_os_realloc(addr: usize, bytes: usize) -> usize {
+    comptime if std::target::is_darwin() and std::target::is_arm64() {
+        if addr == 0 {
+            if unsafe malloc(bytes) |p| {
+                return unsafe int_from_ptr<usize>(p);
+            }
+            return 0;
+        }
+        if unsafe realloc(unsafe ptr_from_int<ptr<u8>>(addr), bytes) |p| {
+            return unsafe int_from_ptr<usize>(p);
+        }
+        return 0;
+    } else {
+        let _ = addr;
+        let _ = bytes;
+        return 0;
+    }
+}
+
+fn jit_os_free(addr: usize) -> void {
+    comptime if std::target::is_darwin() and std::target::is_arm64() {
+        if addr != 0 {
+            unsafe free(unsafe ptr_from_int<ptr<u8>>(addr));
+        }
+    } else {
+        let _ = addr;
+    }
+}
+
+fn jit_os_memset(addr: usize, val: i32, bytes: usize) -> void {
+    comptime if std::target::is_darwin() and std::target::is_arm64() {
+        if addr != 0 and bytes > 0 {
+            let _ = unsafe memset(unsafe ptr_from_int<ptr<u8>>(addr), val, bytes);
+        }
+    } else {
+        let _ = addr;
+        let _ = val;
+        let _ = bytes;
+    }
+}
+
+struct JitCode {
+    addr: usize,
+    map_len: usize,
+    insn_count: i64,
+}
+
+fn jit_code_deinit(var jc: JitCode) -> void {
+    jit_os_free_exec(jc.addr, jc.map_len);
+    jc.addr = 0;
+    jc.map_len = 0;
+    jc.insn_count = 0;
+}
+
+struct JitBfsBufs {
+    key_mode: i64,
+    cand_stride: i64,
+    ht_addr: usize,
+    ht_cap: i64,
+    ht_mask: u64,
+    ht_shift: u64,
+    ht_grow_at: i64,
+    states_addr: usize,
+    parent_id_addr: usize,
+    parent_step_addr: usize,
+    buf_cap: i64,
+    state_count: i64,
+    cand_addr: usize,
+    cand_cap: i64,
+    has_sentinel: bool,
+}
+
+fn jit_bufs_empty(key_mode: i64, cand_stride: i64) -> JitBfsBufs {
+    return JitBfsBufs {
+        key_mode: key_mode,
+        cand_stride: cand_stride,
+        ht_addr: 0,
+        ht_cap: 0,
+        ht_mask: 0,
+        ht_shift: 0,
+        ht_grow_at: 0,
+        states_addr: 0,
+        parent_id_addr: 0,
+        parent_step_addr: 0,
+        buf_cap: 0,
+        state_count: 0,
+        cand_addr: 0,
+        cand_cap: 0,
+        has_sentinel: false,
+    };
+}
+
+fn jit_bufs_deinit(var b: JitBfsBufs) -> void {
+    jit_os_free(b.ht_addr);
+    jit_os_free(b.states_addr);
+    jit_os_free(b.parent_id_addr);
+    jit_os_free(b.parent_step_addr);
+    jit_os_free(b.cand_addr);
+    b.ht_addr = 0;
+    b.states_addr = 0;
+    b.parent_id_addr = 0;
+    b.parent_step_addr = 0;
+    b.cand_addr = 0;
+}
+
+fn jit_buf_get_state(b: JitBfsBufs, idx: i64) -> u64 {
+    let p = unsafe ptr_from_int<ptr<const u64>>(b.states_addr + cast<usize>(idx) * 8);
+    return unsafe p.*;
+}
+
+fn jit_buf_set_state(b: JitBfsBufs, idx: i64, val: u64) -> void {
+    let p = unsafe ptr_from_int<ptr<u64>>(b.states_addr + cast<usize>(idx) * 8);
+    unsafe p.* = val;
+}
+
+fn jit_buf_get_parent_id(b: JitBfsBufs, idx: i64) -> u32 {
+    let p = unsafe ptr_from_int<ptr<const u32>>(b.parent_id_addr + cast<usize>(idx) * 4);
+    return unsafe p.*;
+}
+
+fn jit_buf_set_parent_id(b: JitBfsBufs, idx: i64, val: u32) -> void {
+    let p = unsafe ptr_from_int<ptr<u32>>(b.parent_id_addr + cast<usize>(idx) * 4);
+    unsafe p.* = val;
+}
+
+fn jit_buf_get_parent_step(b: JitBfsBufs, idx: i64) -> u32 {
+    let p = unsafe ptr_from_int<ptr<const u32>>(b.parent_step_addr + cast<usize>(idx) * 4);
+    return unsafe p.*;
+}
+
+fn jit_buf_set_parent_step(b: JitBfsBufs, idx: i64, val: u32) -> void {
+    let p = unsafe ptr_from_int<ptr<u32>>(b.parent_step_addr + cast<usize>(idx) * 4);
+    unsafe p.* = val;
+}
+
+fn jit_hash_pos(key: u64, ht_shift: u64, use_key32: bool) -> u64 {
+    if use_key32 {
+        return (key * jit_hash_mul) >> ht_shift;
+    }
+    return ((key ^ (key >> 32)) * jit_hash_mul) >> ht_shift;
+}
+
+fn jit_ht_insert_rehash(ht_addr: usize, mask: u64, ht_shift: u64, use_key32: bool, key: u64) -> void {
+    var pos = jit_hash_pos(key, ht_shift, use_key32);
+    if use_key32 {
+        let k32 = cast<u32>(key);
+        while true {
+            let slot = unsafe ptr_from_int<ptr<u32>>(ht_addr + cast<usize>(pos) * 4);
+            if unsafe slot.* == empty_u32 {
+                unsafe slot.* = k32;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    } else {
+        while true {
+            let slot = unsafe ptr_from_int<ptr<u64>>(ht_addr + cast<usize>(pos) * 8);
+            if unsafe slot.* == 0xffffffffffffffff {
+                unsafe slot.* = key;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
+fn jit_bufs_rehash_cand_pos(b: JitBfsBufs, cand_pos: i64, cand_len: i64) -> void {
+    let use_key32 = b.key_mode == 0;
+    var i = cand_pos;
+    if b.cand_stride == 16 {
+        while i < cand_len {
+            let base = b.cand_addr + cast<usize>(i) * 16;
+            let wp = unsafe ptr_from_int<ptr<const u32>>(base);
+            let w = cast<u64>(unsafe wp.*);
+            let pos = cast<u32>(jit_hash_pos(w, b.ht_shift, true));
+            let pp = unsafe ptr_from_int<ptr<u32>>(base + 4);
+            unsafe pp.* = pos;
+            i = i + 1;
+        }
+    } else {
+        while i < cand_len {
+            let base = b.cand_addr + cast<usize>(i) * 32;
+            let wp = unsafe ptr_from_int<ptr<const u64>>(base);
+            let w = unsafe wp.*;
+            let pos = jit_hash_pos(w, b.ht_shift, use_key32);
+            let pp = unsafe ptr_from_int<ptr<u64>>(base + 8);
+            unsafe pp.* = pos;
+            i = i + 1;
+        }
+    }
+}
+
+fn jit_bufs_init_from_table1(
+    var b: JitBfsBufs,
+    tbl1: PackedStateTable1,
+    max_states_eff: i64,
+) -> bool {
+    let n = tbl1.states.len();
+    var hcap = tbl1.cap;
+    if hcap < 256 {
+        hcap = 256;
+    }
+    while (hcap * 5) / 8 <= n and hcap < 1073741824 {
+        hcap = hcap * 2;
+    }
+    let grow_at = (hcap * 5) / 8;
+    var bcap = if max_states_eff > 0 and max_states_eff < grow_at { max_states_eff } else { grow_at };
+    if bcap < n {
+        bcap = n;
+    }
+    if bcap < 16 {
+        bcap = 16;
+    }
+
+    let use_key32 = b.key_mode == 0;
+    let elem_sz: usize = if use_key32 { 4 } else { 8 };
+    let ht_bytes = cast<usize>(hcap) * elem_sz;
+    let ht_addr = jit_os_malloc(ht_bytes);
+    if ht_addr == 0 {
+        return false;
+    }
+    jit_os_memset(ht_addr, 255, ht_bytes);
+
+    let st_addr = jit_os_malloc(cast<usize>(bcap) * 8);
+    let pid_addr = jit_os_malloc(cast<usize>(bcap) * 4);
+    let pst_addr = jit_os_malloc(cast<usize>(bcap) * 4);
+    let cand_addr = jit_os_malloc(cast<usize>(jit_init_cand_cap) * cast<usize>(b.cand_stride));
+    if st_addr == 0 or pid_addr == 0 or pst_addr == 0 or cand_addr == 0 {
+        jit_os_free(ht_addr);
+        jit_os_free(st_addr);
+        jit_os_free(pid_addr);
+        jit_os_free(pst_addr);
+        jit_os_free(cand_addr);
+        return false;
+    }
+
+    b.ht_addr = ht_addr;
+    b.ht_cap = hcap;
+    b.ht_mask = cast<u64>(hcap - 1);
+    b.ht_shift = cast<u64>(math::leading_zeros<u64>(b.ht_mask));
+    b.ht_grow_at = grow_at;
+    b.states_addr = st_addr;
+    b.parent_id_addr = pid_addr;
+    b.parent_step_addr = pst_addr;
+    b.buf_cap = bcap;
+    b.state_count = n;
+    b.cand_addr = cand_addr;
+    b.cand_cap = jit_init_cand_cap;
+    b.has_sentinel = false;
+
+    let sslice = tbl1.states.as_slice();
+    let pslice = tbl1.parent_id.as_slice();
+    let kslice = tbl1.parent_step.as_slice();
+    var i: i64 = 0;
+    while i < n {
+        let key = sslice[i];
+        jit_buf_set_state(b, i, key);
+        jit_buf_set_parent_id(b, i, pslice[i]);
+        jit_buf_set_parent_step(b, i, kslice[i]);
+        if b.key_mode == 2 and key == 0xffffffffffffffff {
+            b.has_sentinel = true;
+        } else {
+            jit_ht_insert_rehash(ht_addr, b.ht_mask, b.ht_shift, use_key32, key);
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn jit_bufs_grow(var b: JitBfsBufs, max_states_eff: i64) -> bool {
+    let new_cap = b.ht_cap * 2;
+    if new_cap <= b.ht_cap or new_cap > 1073741824 {
+        return false;
+    }
+    let use_key32 = b.key_mode == 0;
+    let elem_sz: usize = if use_key32 { 4 } else { 8 };
+    let ht_bytes = cast<usize>(new_cap) * elem_sz;
+    let new_ht = jit_os_malloc(ht_bytes);
+    if new_ht == 0 {
+        return false;
+    }
+    jit_os_memset(new_ht, 255, ht_bytes);
+    let new_mask = cast<u64>(new_cap - 1);
+    let new_shift = cast<u64>(math::leading_zeros<u64>(new_mask));
+    let n = b.state_count;
+    var i: i64 = 0;
+    while i < n {
+        let key = jit_buf_get_state(b, i);
+        if b.key_mode == 2 and key == 0xffffffffffffffff {
+            b.has_sentinel = true;
+        } else {
+            jit_ht_insert_rehash(new_ht, new_mask, new_shift, use_key32, key);
+        }
+        i = i + 1;
+    }
+    jit_os_free(b.ht_addr);
+    b.ht_addr = new_ht;
+    b.ht_cap = new_cap;
+    b.ht_mask = new_mask;
+    b.ht_shift = new_shift;
+    b.ht_grow_at = (new_cap * 5) / 8;
+
+    var target_bcap = if max_states_eff > 0 and max_states_eff < b.ht_grow_at { max_states_eff } else { b.ht_grow_at };
+    if target_bcap <= b.state_count {
+        target_bcap = b.state_count + 1;
+    }
+    if target_bcap > b.buf_cap {
+        let new_st = jit_os_realloc(b.states_addr, cast<usize>(target_bcap) * 8);
+        if new_st == 0 {
+            return false;
+        }
+        b.states_addr = new_st;
+        let new_pid = jit_os_realloc(b.parent_id_addr, cast<usize>(target_bcap) * 4);
+        if new_pid == 0 {
+            return false;
+        }
+        b.parent_id_addr = new_pid;
+        let new_pst = jit_os_realloc(b.parent_step_addr, cast<usize>(target_bcap) * 4);
+        if new_pst == 0 {
+            return false;
+        }
+        b.parent_step_addr = new_pst;
+        b.buf_cap = target_bcap;
+    }
+    return true;
+}
+
+fn jit_bufs_grow_cand(var b: JitBfsBufs) -> bool {
+    let new_cap = b.cand_cap * 2;
+    if new_cap <= b.cand_cap or new_cap > 4194304 {
+        return false;
+    }
+    let new_cand = jit_os_realloc(b.cand_addr, cast<usize>(new_cap) * cast<usize>(b.cand_stride));
+    if new_cand == 0 {
+        return false;
+    }
+    b.cand_addr = new_cand;
+    b.cand_cap = new_cap;
+    return true;
+}
+
+fn jit_bufs_grow_limit(b: JitBfsBufs) -> i64 {
+    return if b.ht_grow_at < b.buf_cap { b.ht_grow_at } else { b.buf_cap };
+}
+
+fn jit_vreg_spill_off(v: u16) -> u32 {
+    return cast<u32>(16 + (cast<i64>(v) - jit_hw_vregs) * 8);
+}
+
+fn jit_read_vreg(var r: mem::Region, var a: Arm64Asm in r, v: u16, scratch: u32) -> u32 {
+    let vi = cast<i64>(v);
+    if vi < jit_hw_vregs {
+        return cast<u32>(vi);
+    }
+    a64_ldr_uimm(var r, var a, scratch, a64_reg_sp, jit_vreg_spill_off(v));
+    return scratch;
+}
+
+fn jit_dst_reg(v: u16, scratch: u32) -> u32 {
+    let vi = cast<i64>(v);
+    if vi < jit_hw_vregs {
+        return cast<u32>(vi);
+    }
+    return scratch;
+}
+
+fn jit_write_vreg(var r: mem::Region, var a: Arm64Asm in r, v: u16, src: u32) -> void {
+    let vi = cast<i64>(v);
+    if vi < jit_hw_vregs {
+        a64_mov(var r, var a, cast<u32>(vi), src);
+        return;
+    }
+    a64_str_uimm(var r, var a, src, a64_reg_sp, jit_vreg_spill_off(v));
+}
+
+fn jit_emit_cmp_imm(var r: mem::Region, var a: Arm64Asm in r, rn: u32, imm: i64, tmp: u32) -> void {
+    if imm >= 0 and imm <= 4095 {
+        a64_cmp_imm(var r, var a, rn, cast<u32>(imm));
+        return;
+    }
+    if imm < 0 and imm >= -4095 {
+        a64_cmn_imm(var r, var a, rn, cast<u32>(-imm));
+        return;
+    }
+    a64_load_i64(var r, var a, tmp, imm);
+    a64_cmp_reg(var r, var a, rn, tmp);
+}
+
+fn jit_emit_add_const_unchecked(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, imm: i64, tmp: u32) -> void {
+    if imm == 0 {
+        a64_mov(var r, var a, rd, rn);
+        return;
+    }
+    if imm > 0 and imm <= 4095 {
+        a64_add_imm(var r, var a, rd, rn, cast<u32>(imm));
+        return;
+    }
+    if imm < 0 and imm >= -4095 {
+        a64_sub_imm(var r, var a, rd, rn, cast<u32>(-imm));
+        return;
+    }
+    a64_load_i64(var r, var a, tmp, imm);
+    a64_add_reg(var r, var a, rd, rn, tmp);
+}
+
+fn jit_emit_sub_const_unchecked(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, imm: i64, tmp: u32) -> void {
+    if imm == 0 {
+        a64_mov(var r, var a, rd, rn);
+        return;
+    }
+    if imm > 0 and imm <= 4095 {
+        a64_sub_imm(var r, var a, rd, rn, cast<u32>(imm));
+        return;
+    }
+    if imm < 0 and imm >= -4095 {
+        a64_add_imm(var r, var a, rd, rn, cast<u32>(-imm));
+        return;
+    }
+    a64_load_i64(var r, var a, tmp, imm);
+    a64_sub_reg(var r, var a, rd, rn, tmp);
+}
+
+fn jit_emit_mul_small(var r: mem::Region, var a: Arm64Asm in r, rd: u32, rn: u32, factor: i64, tmp: u32) -> void {
+    if factor == 1 {
+        a64_mov(var r, var a, rd, rn);
+    } else if factor == 2 {
+        a64_lsl_imm(var r, var a, rd, rn, 1);
+    } else if factor == 3 {
+        a64_add_lsl(var r, var a, rd, rn, rn, 1);
+    } else if factor == 4 {
+        a64_lsl_imm(var r, var a, rd, rn, 2);
+    } else if factor == 5 {
+        a64_add_lsl(var r, var a, rd, rn, rn, 2);
+    } else if factor == 6 {
+        a64_add_lsl(var r, var a, tmp, rn, rn, 1);
+        a64_lsl_imm(var r, var a, rd, tmp, 1);
+    } else if factor == 8 {
+        a64_lsl_imm(var r, var a, rd, rn, 3);
+    } else if factor == 9 {
+        a64_add_lsl(var r, var a, rd, rn, rn, 3);
+    } else if factor == 16 {
+        a64_lsl_imm(var r, var a, rd, rn, 4);
+    } else {
+        a64_load_i64(var r, var a, tmp, factor);
+        a64_mul(var r, var a, rd, rn, tmp);
+    }
+}
+
+fn jit_magic_udiv63(m: u64, var out_shift: u32) -> u64 {
+    let s = 63 - cast<u32>(math::leading_zeros<u64>(m));
+    var rem = cast<u64>(1) << cast<u64>(s);
+    var quot: u64 = 0;
+    var bit: i64 = 63;
+    while bit >= 0 {
+        rem = rem << 1;
+        if rem >= m {
+            rem = rem - m;
+            quot = quot | (cast<u64>(1) << cast<u64>(bit));
+        }
+        bit = bit - 1;
+    }
+    out_shift = s;
+    return quot + 1;
+}
+
+fn jit_check_array_contiguous(prog: BcProgram, base: i64, len: i64) -> i64 {
+    if base < 0 or len <= 0 or base + len > prog.slot_packs.len() or base + len > prog.layout.slots.len() {
+        return -1;
+    }
+    let sp0 = prog.slot_packs.get_or_panic(base);
+    let sl0 = prog.layout.slots.get_or_panic(base);
+    if sp0.word_idx != 0 or sl0.bit_width <= 0 {
+        return -1;
+    }
+    let stride = sl0.bit_width;
+    var k: i64 = 1;
+    while k < len {
+        let sp = prog.slot_packs.get_or_panic(base + k);
+        let sl = prog.layout.slots.get_or_panic(base + k);
+        if sp.word_idx != 0
+            or sp.pack_kind != sp0.pack_kind
+            or sl.bit_width != stride
+            or sp.min_val != sp0.min_val
+            or sp.max_enc != sp0.max_enc
+            or sp.set_shift != sp0.set_shift
+            or sp.mask != sp0.mask
+            or sp.disallowed_mask != sp0.disallowed_mask
+            or cast<i64>(sp.bit_offset) != cast<i64>(sp0.bit_offset) + k * stride {
+            return -1;
+        }
+        k = k + 1;
+    }
+    return stride;
+}
+
+fn jit_emit_extract_slot(
+    var r: mem::Region,
+    var a: Arm64Asm in r,
+    sp: BcSlotPack,
+    bwidth: i64,
+    dst: u32,
+    tmp: u32,
+) -> void {
+    a64_ubfx(var r, var a, dst, jit_r_state_w, cast<u32>(sp.bit_offset), cast<u32>(bwidth));
+    if sp.pack_kind == 0 and sp.min_val != 0 {
+        jit_emit_add_const_unchecked(var r, var a, dst, dst, sp.min_val, tmp);
+    } else if sp.pack_kind == 2 and sp.set_shift != 0 {
+        a64_lsl_imm(var r, var a, dst, dst, cast<u32>(sp.set_shift));
+    }
+}
+
+struct JitFixup {
+    at: i64,
+    target_rel: i64,
+    kind: u8,
+}
+
+struct JitGlobalFixups {
+    bail_err_b: array::Array<i64>,
+    bail_err_bcond: array::Array<i64>,
+    bail_pack_b: array::Array<i64>,
+    bail_pack_bcond: array::Array<i64>,
+    cand_ov_bcond: array::Array<i64>,
+}
+
+fn jit_emit_store_slot_val(
+    var r: mem::Region,
+    var a: Arm64Asm in r,
+    sp: BcSlotPack,
+    bwidth: i64,
+    val_reg: u32,
+    var gf: JitGlobalFixups in r,
+) -> void {
+    if sp.pack_kind == 0 {
+        if sp.min_val == 0 {
+            jit_emit_cmp_imm(var r, var a, val_reg, cast<i64>(sp.max_enc), jit_r_t1);
+            { let j_fix = a64_bcond(var r, var a, a64_cond_hi, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+            a64_bfi(var r, var a, jit_r_post_w, val_reg, cast<u32>(sp.bit_offset), cast<u32>(bwidth));
+        } else {
+            jit_emit_cmp_imm(var r, var a, val_reg, sp.min_val, jit_r_t1);
+            { let j_fix = a64_bcond(var r, var a, a64_cond_lt, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+            jit_emit_sub_const_unchecked(var r, var a, jit_r_t2, val_reg, sp.min_val, jit_r_t1);
+            jit_emit_cmp_imm(var r, var a, jit_r_t2, cast<i64>(sp.max_enc), jit_r_t1);
+            { let j_fix = a64_bcond(var r, var a, a64_cond_hi, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+            a64_bfi(var r, var a, jit_r_post_w, jit_r_t2, cast<u32>(sp.bit_offset), cast<u32>(bwidth));
+        }
+    } else if sp.pack_kind == 1 {
+        a64_mov(var r, var a, jit_r_post_w, val_reg);
+    } else if sp.pack_kind == 2 {
+        if sp.disallowed_mask != 0 {
+            a64_load_u64(var r, var a, jit_r_t1, sp.disallowed_mask);
+            a64_tst_reg(var r, var a, val_reg, jit_r_t1);
+            { let j_fix = a64_bcond(var r, var a, a64_cond_ne, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+        }
+        if sp.set_shift != 0 {
+            a64_lsr_imm(var r, var a, jit_r_t1, val_reg, cast<u32>(sp.set_shift));
+            a64_bfi(var r, var a, jit_r_post_w, jit_r_t1, cast<u32>(sp.bit_offset), cast<u32>(bwidth));
+        } else {
+            a64_bfi(var r, var a, jit_r_post_w, val_reg, cast<u32>(sp.bit_offset), cast<u32>(bwidth));
+        }
+    } else {
+        if sp.disallowed_mask != 0 {
+            a64_load_u64(var r, var a, jit_r_t1, sp.disallowed_mask);
+            a64_tst_reg(var r, var a, val_reg, jit_r_t1);
+            { let j_fix = a64_bcond(var r, var a, a64_cond_ne, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+        }
+        a64_bfi(var r, var a, jit_r_post_w, val_reg, cast<u32>(sp.bit_offset), cast<u32>(bwidth));
+    }
+}
+
+fn jit_emit_mod_reg(
+    var r: mem::Region,
+    var a: Arm64Asm in r,
+    va_reg: u32,
+    vb_reg: u32,
+    var gf: JitGlobalFixups in r,
+) -> void {
+    let hi_max: i64 = 9223372036854775807;
+    let lo_min = -hi_max - 1;
+    a64_mov(var r, var a, jit_r_t0, va_reg);
+    a64_mov(var r, var a, jit_r_t1, vb_reg);
+    { let j_fix = a64_cbz(var r, var a, jit_r_t1, 0); gf.bail_err_bcond.push(var r, j_fix); }
+    let j_neg_b = a64_tbnz(var r, var a, jit_r_t1, 63, 0);
+    a64_sdiv(var r, var a, jit_r_t2, jit_r_t0, jit_r_t1);
+    a64_msub(var r, var a, jit_r_t0, jit_r_t2, jit_r_t1, jit_r_t0);
+    let j_pos_done = a64_tbz(var r, var a, jit_r_t0, 63, 0);
+    a64_add_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t1);
+    let j_done1 = a64_b(var r, var a, 0);
+
+    { let cur_p = a64_pos(a); a64_patch_tbz(var a, j_neg_b, cur_p); }
+    a64_load_i64(var r, var a, jit_r_t2, lo_min);
+    a64_cmp_reg(var r, var a, jit_r_t1, jit_r_t2);
+    let j_not_min = a64_bcond(var r, var a, a64_cond_ne, 0);
+    let j_a_ge0 = a64_tbz(var r, var a, jit_r_t0, 63, 0);
+    a64_sub_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t2);
+    let j_done2 = a64_b(var r, var a, 0);
+
+    { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_not_min, cur_p); }
+    a64_sub_reg(var r, var a, jit_r_t1, a64_reg_xzr, jit_r_t1);
+    a64_sdiv(var r, var a, jit_r_t2, jit_r_t0, jit_r_t1);
+    a64_msub(var r, var a, jit_r_t0, jit_r_t2, jit_r_t1, jit_r_t0);
+    let j_neg_ge0 = a64_tbz(var r, var a, jit_r_t0, 63, 0);
+    a64_add_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t1);
+
+    let done_pos = a64_pos(a);
+    a64_patch_tbz(var a, j_pos_done, done_pos);
+    a64_patch_b(var a, j_done1, done_pos);
+    a64_patch_tbz(var a, j_a_ge0, done_pos);
+    a64_patch_b(var a, j_done2, done_pos);
+    a64_patch_tbz(var a, j_neg_ge0, done_pos);
+}
+
+fn jit_emit_mod_imm(
+    var r: mem::Region,
+    var a: Arm64Asm in r,
+    va_reg: u32,
+    imm: i64,
+    dst: u16,
+    var gf: JitGlobalFixups in r,
+) -> void {
+    let hi_max: i64 = 9223372036854775807;
+    let lo_min = -hi_max - 1;
+    if imm == 0 {
+        { let j_fix = a64_b(var r, var a, 0); gf.bail_err_b.push(var r, j_fix); }
+        return;
+    }
+    if imm == lo_min {
+        a64_mov(var r, var a, jit_r_t0, va_reg);
+        let j_ge = a64_tbz(var r, var a, jit_r_t0, 63, 0);
+        a64_load_i64(var r, var a, jit_r_t1, lo_min);
+        a64_sub_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t1);
+        { let cur_p = a64_pos(a); a64_patch_tbz(var a, j_ge, cur_p); }
+        jit_write_vreg(var r, var a, dst, jit_r_t0);
+        return;
+    }
+    let m = if imm < 0 { -imm } else { imm };
+    if m == 1 {
+        let d = jit_dst_reg(dst, jit_r_t0);
+        a64_movz(var r, var a, d, 0, 0);
+        jit_write_vreg(var r, var a, dst, d);
+        return;
+    }
+    let mu = cast<u64>(m);
+    if (mu & (mu - 1)) == 0 {
+        let w = 63 - cast<u32>(math::leading_zeros<u64>(mu));
+        let d = jit_dst_reg(dst, jit_r_t0);
+        a64_and_low_bits(var r, var a, d, va_reg, w);
+        jit_write_vreg(var r, var a, dst, d);
+        return;
+    }
+    if mu < (cast<u64>(1) << 62) {
+        var sh: u32 = 0;
+        let magic = jit_magic_udiv63(mu, var sh);
+        if m <= 2047 {
+            let d = jit_dst_reg(dst, jit_r_t0);
+            a64_cmp_imm(var r, var a, va_reg, cast<u32>(m * 2));
+            let j_gen = a64_bcond(var r, var a, a64_cond_hs, 0);
+            a64_subs_imm(var r, var a, jit_r_t1, va_reg, cast<u32>(m));
+            a64_csel(var r, var a, d, jit_r_t1, va_reg, a64_cond_ge);
+            let j_fast_done = a64_b(var r, var a, 0);
+
+            { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_gen, cur_p); }
+            a64_mov(var r, var a, jit_r_t0, va_reg);
+            let j_neg = a64_tbnz(var r, var a, jit_r_t0, 63, 0);
+            a64_load_u64(var r, var a, jit_r_t1, magic);
+            a64_umulh(var r, var a, jit_r_t2, jit_r_t0, jit_r_t1);
+            a64_lsr_imm(var r, var a, jit_r_t2, jit_r_t2, sh);
+            a64_load_i64(var r, var a, jit_r_t1, m);
+            a64_msub(var r, var a, d, jit_r_t2, jit_r_t1, jit_r_t0);
+            let j_done = a64_b(var r, var a, 0);
+            { let cur_p = a64_pos(a); a64_patch_tbz(var a, j_neg, cur_p); }
+            a64_load_i64(var r, var a, jit_r_t1, m);
+            a64_sdiv(var r, var a, jit_r_t2, jit_r_t0, jit_r_t1);
+            a64_msub(var r, var a, jit_r_t0, jit_r_t2, jit_r_t1, jit_r_t0);
+            let j_ge = a64_tbz(var r, var a, jit_r_t0, 63, 0);
+            a64_add_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t1);
+            { let cur_p = a64_pos(a); a64_patch_tbz(var a, j_ge, cur_p); }
+            a64_mov(var r, var a, d, jit_r_t0);
+            let end_pos = a64_pos(a);
+            a64_patch_b(var a, j_fast_done, end_pos);
+            a64_patch_b(var a, j_done, end_pos);
+            jit_write_vreg(var r, var a, dst, d);
+            return;
+        }
+        a64_mov(var r, var a, jit_r_t0, va_reg);
+        let j_neg = a64_tbnz(var r, var a, jit_r_t0, 63, 0);
+        a64_load_u64(var r, var a, jit_r_t1, magic);
+        a64_umulh(var r, var a, jit_r_t2, jit_r_t0, jit_r_t1);
+        a64_lsr_imm(var r, var a, jit_r_t2, jit_r_t2, sh);
+        a64_load_i64(var r, var a, jit_r_t1, m);
+        a64_msub(var r, var a, jit_r_t0, jit_r_t2, jit_r_t1, jit_r_t0);
+        let j_done = a64_b(var r, var a, 0);
+        { let cur_p = a64_pos(a); a64_patch_tbz(var a, j_neg, cur_p); }
+        a64_load_i64(var r, var a, jit_r_t1, m);
+        a64_sdiv(var r, var a, jit_r_t2, jit_r_t0, jit_r_t1);
+        a64_msub(var r, var a, jit_r_t0, jit_r_t2, jit_r_t1, jit_r_t0);
+        let j_ge = a64_tbz(var r, var a, jit_r_t0, 63, 0);
+        a64_add_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t1);
+        let end_pos = a64_pos(a);
+        a64_patch_tbz(var a, j_ge, end_pos);
+        a64_patch_b(var a, j_done, end_pos);
+        jit_write_vreg(var r, var a, dst, jit_r_t0);
+        return;
+    }
+    a64_mov(var r, var a, jit_r_t0, va_reg);
+    a64_load_i64(var r, var a, jit_r_t1, m);
+    a64_sdiv(var r, var a, jit_r_t2, jit_r_t0, jit_r_t1);
+    a64_msub(var r, var a, jit_r_t0, jit_r_t2, jit_r_t1, jit_r_t0);
+    let j_ge = a64_tbz(var r, var a, jit_r_t0, 63, 0);
+    a64_add_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t1);
+    { let cur_p = a64_pos(a); a64_patch_tbz(var a, j_ge, cur_p); }
+    jit_write_vreg(var r, var a, dst, jit_r_t0);
+}
+
+fn jit_compile_bc_range(
+    var r: mem::Region,
+    prog: BcProgram,
+    code_start: i64,
+    code_len: i64,
+    is_action: bool,
+    use_key32: bool,
+    compact_step: bool,
+    cand_16: bool,
+    need_deadlock: bool,
+    var a: Arm64Asm in r,
+    var gf: JitGlobalFixups in r,
+) -> void {
+    let code = prog.code.as_slice();
+    let slot_packs = prog.slot_packs.as_slice();
+    let layout_slots = prog.layout.slots.as_slice();
+    let schemas = prog.layout.map_schemas.as_slice();
+    let set_base = prog.set_base;
+
+    var bc_to_arm = array::with_capacity<i64>(var r, code_len + 1);
+    var fixups = array::new<JitFixup>(var r);
+    var halt_fixups = array::new<i64>(var r);
+
+    var rel: i64 = 0;
+    while rel < code_len and a.ok {
+        bc_to_arm.push(var r, a64_pos(a));
+        let inst = code[code_start + rel];
+        match inst.op {
+            Nop => {},
+            Halt => {
+                if is_action {
+                    if rel + 1 < code_len {
+                        { let j_fix = a64_b(var r, var a, 0); halt_fixups.push(var r, j_fix); }
+                    }
+                } else {
+                    a64_movz(var r, var a, 0, 1, 0);
+                    a64_ret(var r, var a);
+                }
+            },
+            Bailout => {
+                if inst.aux != 0 {
+                    { let j_fix = a64_b(var r, var a, 0); gf.bail_pack_b.push(var r, j_fix); }
+                } else {
+                    { let j_fix = a64_b(var r, var a, 0); gf.bail_err_b.push(var r, j_fix); }
+                }
+            },
+            ReturnReg => {
+                if is_action {
+                    a.ok = false;
+                } else {
+                    let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                    a64_cmp_imm(var r, var a, ra, 0);
+                    a64_cset(var r, var a, 0, a64_cond_ne);
+                    a64_ret(var r, var a);
+                }
+            },
+            ReturnImm => {
+                if is_action {
+                    a.ok = false;
+                } else {
+                    a64_movz(var r, var a, 0, if inst.imm != 0 { 1 } else { 0 }, 0);
+                    a64_ret(var r, var a);
+                }
+            },
+            LoadImm => {
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_load_i64(var r, var a, d, inst.imm);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            Move => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                jit_write_vreg(var r, var a, inst.dst, ra);
+            },
+            LoadConstTable => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                jit_emit_add_const_unchecked(var r, var a, jit_r_t0, ra, cast<i64>(inst.aux), jit_r_t1);
+                a64_ldr_uimm(var r, var a, jit_r_t1, jit_r_ctx, jit_off_param_table_ptr);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_ldr_idx8(var r, var a, d, jit_r_t1, jit_r_t0);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            LoadPre => {
+                let slot = cast<i64>(inst.aux);
+                if slot < 0 or slot >= prog.slot_packs.len() {
+                    a.ok = false;
+                } else {
+                    let sp = slot_packs[slot];
+                    let sl = layout_slots[slot];
+                    let d = jit_dst_reg(inst.dst, jit_r_t0);
+                    jit_emit_extract_slot(var r, var a, sp, sl.bit_width, d, jit_r_t1);
+                    jit_write_vreg(var r, var a, inst.dst, d);
+                }
+            },
+            LoadPreIdx => {
+                let base = cast<i64>(inst.aux);
+                let len = cast<i64>(inst.c);
+                let stride = jit_check_array_contiguous(prog, base, len);
+                if stride <= 0 {
+                    a.ok = false;
+                } else {
+                    let sp0 = slot_packs[base];
+                    let sl0 = layout_slots[base];
+                    let r_idx = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                    jit_emit_cmp_imm(var r, var a, r_idx, len, jit_r_t1);
+                    { let j_fix = a64_bcond(var r, var a, a64_cond_hs, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                    jit_emit_mul_small(var r, var a, jit_r_t1, r_idx, stride, jit_r_t2);
+                    if sp0.bit_offset != 0 {
+                        jit_emit_add_const_unchecked(var r, var a, jit_r_t1, jit_r_t1, cast<i64>(sp0.bit_offset), jit_r_t2);
+                    }
+                    let d = jit_dst_reg(inst.dst, jit_r_t0);
+                    a64_lsrv(var r, var a, d, jit_r_state_w, jit_r_t1);
+                    a64_and_low_bits(var r, var a, d, d, cast<u32>(sl0.bit_width));
+                    if sp0.pack_kind == 0 and sp0.min_val != 0 {
+                        jit_emit_add_const_unchecked(var r, var a, d, d, sp0.min_val, jit_r_t1);
+                    } else if sp0.pack_kind == 2 and sp0.set_shift != 0 {
+                        a64_lsl_imm(var r, var a, d, d, cast<u32>(sp0.set_shift));
+                    }
+                    jit_write_vreg(var r, var a, inst.dst, d);
+                }
+            },
+            SumPre => {
+                let base = cast<i64>(inst.aux);
+                let cnt = cast<i64>(inst.c);
+                if base < 0 or base + cnt > prog.slot_packs.len() {
+                    a.ok = false;
+                } else {
+                    a64_movz(var r, var a, jit_r_t0, 0, 0);
+                    var k: i64 = 0;
+                    while k < cnt {
+                        let sp = slot_packs[base + k];
+                        let sl = layout_slots[base + k];
+                        jit_emit_extract_slot(var r, var a, sp, sl.bit_width, jit_r_t1, jit_r_t2);
+                        a64_adds_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t1);
+                        { let j_fix = a64_bcond(var r, var a, a64_cond_vs, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                        k = k + 1;
+                    }
+                    jit_write_vreg(var r, var a, inst.dst, jit_r_t0);
+                }
+            },
+            ResetPost => {
+                if !is_action {
+                    a.ok = false;
+                } else {
+                    a64_mov(var r, var a, jit_r_post_w, jit_r_state_w);
+                }
+            },
+            StorePost => {
+                let slot = cast<i64>(inst.a);
+                if !is_action or slot < 0 or slot >= prog.slot_packs.len() {
+                    a.ok = false;
+                } else {
+                    let sp = slot_packs[slot];
+                    let sl = layout_slots[slot];
+                    let rv = jit_read_vreg(var r, var a, inst.b, jit_r_t0);
+                    jit_emit_store_slot_val(var r, var a, sp, sl.bit_width, rv, var gf);
+                }
+            },
+            StorePostEncImm => {
+                let slot = cast<i64>(inst.a);
+                if !is_action or slot < 0 or slot >= prog.slot_packs.len() {
+                    a.ok = false;
+                } else {
+                    let sp = slot_packs[slot];
+                    let sl = layout_slots[slot];
+                    let enc = cast<u64>(inst.imm);
+                    if sl.bit_width >= 64 {
+                        a64_load_u64(var r, var a, jit_r_post_w, enc);
+                    } else {
+                        let raw_val = enc >> sp.bit_offset;
+                        if raw_val == 0 {
+                            a64_bfi(var r, var a, jit_r_post_w, a64_reg_xzr, cast<u32>(sp.bit_offset), cast<u32>(sl.bit_width));
+                        } else {
+                            a64_load_u64(var r, var a, jit_r_t0, raw_val);
+                            a64_bfi(var r, var a, jit_r_post_w, jit_r_t0, cast<u32>(sp.bit_offset), cast<u32>(sl.bit_width));
+                        }
+                    }
+                }
+            },
+            StorePostIdx => {
+                let base = cast<i64>(inst.aux);
+                let len = cast<i64>(inst.c);
+                let stride = jit_check_array_contiguous(prog, base, len);
+                if !is_action or stride <= 0 {
+                    a.ok = false;
+                } else {
+                    let sp0 = slot_packs[base];
+                    let r_idx = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                    let r_val = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                    jit_emit_cmp_imm(var r, var a, r_idx, len, jit_r_t2);
+                    { let j_fix = a64_bcond(var r, var a, a64_cond_hs, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                    if sp0.pack_kind == 0 {
+                        if sp0.min_val == 0 {
+                            jit_emit_cmp_imm(var r, var a, r_val, cast<i64>(sp0.max_enc), jit_r_t2);
+                            { let j_fix = a64_bcond(var r, var a, a64_cond_hi, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                            a64_mov(var r, var a, jit_r_t1, r_val);
+                        } else {
+                            jit_emit_cmp_imm(var r, var a, r_val, sp0.min_val, jit_r_t2);
+                            { let j_fix = a64_bcond(var r, var a, a64_cond_lt, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                            jit_emit_sub_const_unchecked(var r, var a, jit_r_t1, r_val, sp0.min_val, jit_r_t2);
+                            jit_emit_cmp_imm(var r, var a, jit_r_t1, cast<i64>(sp0.max_enc), jit_r_t2);
+                            { let j_fix = a64_bcond(var r, var a, a64_cond_hi, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                        }
+                    } else if sp0.pack_kind == 1 {
+                        a64_mov(var r, var a, jit_r_t1, r_val);
+                    } else if sp0.pack_kind == 2 {
+                        if sp0.disallowed_mask != 0 {
+                            a64_load_u64(var r, var a, jit_r_t2, sp0.disallowed_mask);
+                            a64_tst_reg(var r, var a, r_val, jit_r_t2);
+                            { let j_fix = a64_bcond(var r, var a, a64_cond_ne, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                        }
+                        a64_lsr_imm(var r, var a, jit_r_t1, r_val, cast<u32>(sp0.set_shift));
+                    } else {
+                        if sp0.disallowed_mask != 0 {
+                            a64_load_u64(var r, var a, jit_r_t2, sp0.disallowed_mask);
+                            a64_tst_reg(var r, var a, r_val, jit_r_t2);
+                            { let j_fix = a64_bcond(var r, var a, a64_cond_ne, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                        }
+                        a64_mov(var r, var a, jit_r_t1, r_val);
+                    }
+                    jit_emit_mul_small(var r, var a, jit_r_t2, r_idx, stride, jit_r_t3);
+                    if sp0.bit_offset != 0 {
+                        jit_emit_add_const_unchecked(var r, var a, jit_r_t2, jit_r_t2, cast<i64>(sp0.bit_offset), jit_r_t3);
+                    }
+                    a64_load_u64(var r, var a, jit_r_t3, sp0.mask);
+                    a64_lslv(var r, var a, jit_r_t3, jit_r_t3, jit_r_t2);
+                    a64_bic_reg(var r, var a, jit_r_post_w, jit_r_post_w, jit_r_t3);
+                    a64_lslv(var r, var a, jit_r_t1, jit_r_t1, jit_r_t2);
+                    a64_orr_reg(var r, var a, jit_r_post_w, jit_r_post_w, jit_r_t1);
+                }
+            },
+            Emit => {
+                if !is_action {
+                    a.ok = false;
+                } else {
+                    let ai = cast<i64>(inst.aux);
+                    if need_deadlock {
+                        a64_movz(var r, var a, jit_r_has_step, 1, 0);
+                    }
+                    a64_cmp_reg(var r, var a, jit_r_clen, jit_r_ccap);
+                    { let j_fix = a64_bcond(var r, var a, a64_cond_hs, 0); gf.cand_ov_bcond.push(var r, j_fix); }
+
+                    if ai < 0 or ai >= 1023 {
+                        a64_load_u64(var r, var a, jit_r_t2, cast<u64>(step_reexec_u32));
+                        a64_orr_lsl(var r, var a, jit_r_t1, jit_r_qhead, jit_r_t2, 32);
+                    } else if inst.b == 0 {
+                        if ai == 0 {
+                            a64_mov(var r, var a, jit_r_t1, jit_r_qhead);
+                        } else {
+                            a64_movz(var r, var a, jit_r_t2, cast<u32>(ai << 6), 1);
+                            a64_orr_lsl(var r, var a, jit_r_t1, jit_r_qhead, jit_r_t2, 32);
+                        }
+                    } else if compact_step {
+                        let r_cmb = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                        if ai == 0 {
+                            a64_orr_lsl(var r, var a, jit_r_t1, jit_r_qhead, r_cmb, 32);
+                        } else {
+                            a64_movz(var r, var a, jit_r_t2, cast<u32>(ai << 6), 1);
+                            a64_orr_reg(var r, var a, jit_r_t2, r_cmb, jit_r_t2);
+                            a64_orr_lsl(var r, var a, jit_r_t1, jit_r_qhead, jit_r_t2, 32);
+                        }
+                    } else {
+                        let r_cmb = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                        a64_cmp_imm_lsl12(var r, var a, r_cmb, 1024);
+                        let j_re = a64_bcond(var r, var a, a64_cond_hs, 0);
+                        a64_movz(var r, var a, jit_r_t1, cast<u32>(ai << 6), 1);
+                        a64_orr_reg(var r, var a, jit_r_t2, r_cmb, jit_r_t1);
+                        let j_sc_done = a64_b(var r, var a, 0);
+                        { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_re, cur_p); }
+                        a64_load_u64(var r, var a, jit_r_t2, cast<u64>(step_reexec_u32));
+                        { let cur_p = a64_pos(a); a64_patch_b(var a, j_sc_done, cur_p); }
+                        a64_orr_lsl(var r, var a, jit_r_t1, jit_r_qhead, jit_r_t2, 32);
+                    }
+
+                    if use_key32 {
+                        a64_mul(var r, var a, jit_r_t0, jit_r_post_w, jit_r_hmul);
+                        a64_lsrv(var r, var a, jit_r_t0, jit_r_t0, jit_r_hshift);
+                        a64_add_lsl(var r, var a, jit_r_t2, jit_r_ht, jit_r_t0, 2);
+                        a64_prfm_base(var r, var a, jit_r_t2);
+                    } else {
+                        a64_eor_lsr(var r, var a, jit_r_t0, jit_r_post_w, jit_r_post_w, 32);
+                        a64_mul(var r, var a, jit_r_t0, jit_r_t0, jit_r_hmul);
+                        a64_lsrv(var r, var a, jit_r_t0, jit_r_t0, jit_r_hshift);
+                        a64_prfm_idx8(var r, var a, jit_r_ht, jit_r_t0);
+                    }
+
+                    if cand_16 {
+                        a64_orr_lsl(var r, var a, jit_r_t0, jit_r_post_w, jit_r_t0, 32);
+                        a64_add_lsl(var r, var a, jit_r_t3, jit_r_cand_ptr, jit_r_clen, 4);
+                        a64_stp_off(var r, var a, jit_r_t0, jit_r_t1, jit_r_t3, 0);
+                    } else {
+                        a64_add_lsl(var r, var a, jit_r_t3, jit_r_cand_ptr, jit_r_clen, 5);
+                        a64_stp_off(var r, var a, jit_r_post_w, jit_r_t0, jit_r_t3, 0);
+                        a64_load_i64(var r, var a, jit_r_t2, ai);
+                        a64_stp_off(var r, var a, jit_r_t1, jit_r_t2, jit_r_t3, 16);
+                    }
+                    a64_add_imm(var r, var a, jit_r_clen, jit_r_clen, 1);
+                }
+            },
+            Neg => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_negs(var r, var a, d, ra);
+                { let j_fix = a64_bcond(var r, var a, a64_cond_vs, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            Add => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_adds_reg(var r, var a, d, ra, rb);
+                { let j_fix = a64_bcond(var r, var a, a64_cond_vs, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            AddImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                if inst.imm >= 0 and inst.imm <= 4095 {
+                    a64_adds_imm(var r, var a, d, ra, cast<u32>(inst.imm));
+                } else if inst.imm < 0 and inst.imm >= -4095 {
+                    a64_subs_imm(var r, var a, d, ra, cast<u32>(-inst.imm));
+                } else {
+                    a64_load_i64(var r, var a, jit_r_t1, inst.imm);
+                    a64_adds_reg(var r, var a, d, ra, jit_r_t1);
+                }
+                { let j_fix = a64_bcond(var r, var a, a64_cond_vs, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            Sub => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_subs_reg(var r, var a, d, ra, rb);
+                { let j_fix = a64_bcond(var r, var a, a64_cond_vs, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            SubImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                if inst.imm >= 0 and inst.imm <= 4095 {
+                    a64_subs_imm(var r, var a, d, ra, cast<u32>(inst.imm));
+                } else if inst.imm < 0 and inst.imm >= -4095 {
+                    a64_adds_imm(var r, var a, d, ra, cast<u32>(-inst.imm));
+                } else {
+                    a64_load_i64(var r, var a, jit_r_t1, inst.imm);
+                    a64_subs_reg(var r, var a, d, ra, jit_r_t1);
+                }
+                { let j_fix = a64_bcond(var r, var a, a64_cond_vs, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            Mul => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                a64_mul(var r, var a, jit_r_t2, ra, rb);
+                a64_smulh(var r, var a, jit_r_t3, ra, rb);
+                a64_cmp_asr63(var r, var a, jit_r_t3, jit_r_t2);
+                { let j_fix = a64_bcond(var r, var a, a64_cond_ne, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                jit_write_vreg(var r, var a, inst.dst, jit_r_t2);
+            },
+            MulImm => {
+                if inst.imm == 0 {
+                    let d = jit_dst_reg(inst.dst, jit_r_t0);
+                    a64_movz(var r, var a, d, 0, 0);
+                    jit_write_vreg(var r, var a, inst.dst, d);
+                } else if inst.imm == 1 {
+                    let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                    jit_write_vreg(var r, var a, inst.dst, ra);
+                } else if inst.imm == -1 {
+                    let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                    let d = jit_dst_reg(inst.dst, jit_r_t0);
+                    a64_negs(var r, var a, d, ra);
+                    { let j_fix = a64_bcond(var r, var a, a64_cond_vs, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                    jit_write_vreg(var r, var a, inst.dst, d);
+                } else {
+                    let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                    a64_load_i64(var r, var a, jit_r_t1, inst.imm);
+                    a64_mul(var r, var a, jit_r_t2, ra, jit_r_t1);
+                    a64_smulh(var r, var a, jit_r_t3, ra, jit_r_t1);
+                    a64_cmp_asr63(var r, var a, jit_r_t3, jit_r_t2);
+                    { let j_fix = a64_bcond(var r, var a, a64_cond_ne, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                    jit_write_vreg(var r, var a, inst.dst, jit_r_t2);
+                }
+            },
+            Div => {
+                let hi_max: i64 = 9223372036854775807;
+                let lo_min = -hi_max - 1;
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                { let j_fix = a64_cbz(var r, var a, rb, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                a64_cmn_imm(var r, var a, rb, 1);
+                let j_ok = a64_bcond(var r, var a, a64_cond_ne, 0);
+                a64_load_i64(var r, var a, jit_r_t2, lo_min);
+                a64_cmp_reg(var r, var a, ra, jit_r_t2);
+                { let j_fix = a64_bcond(var r, var a, a64_cond_eq, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_ok, cur_p); }
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_sdiv(var r, var a, d, ra, rb);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            DivImm => {
+                if inst.imm == 0 {
+                    { let j_fix = a64_b(var r, var a, 0); gf.bail_err_b.push(var r, j_fix); }
+                } else if inst.imm == 1 {
+                    let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                    jit_write_vreg(var r, var a, inst.dst, ra);
+                } else if inst.imm == -1 {
+                    let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                    let d = jit_dst_reg(inst.dst, jit_r_t0);
+                    a64_negs(var r, var a, d, ra);
+                    { let j_fix = a64_bcond(var r, var a, a64_cond_vs, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                    jit_write_vreg(var r, var a, inst.dst, d);
+                } else {
+                    let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                    a64_load_i64(var r, var a, jit_r_t1, inst.imm);
+                    let d = jit_dst_reg(inst.dst, jit_r_t0);
+                    a64_sdiv(var r, var a, d, ra, jit_r_t1);
+                    jit_write_vreg(var r, var a, inst.dst, d);
+                }
+            },
+            Mod => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                jit_emit_mod_reg(var r, var a, ra, rb, var gf);
+                jit_write_vreg(var r, var a, inst.dst, jit_r_t0);
+            },
+            ModImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                jit_emit_mod_imm(var r, var a, ra, inst.imm, inst.dst, var gf);
+            },
+            Not => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_cmp_imm(var r, var a, ra, 0);
+                a64_cset(var r, var a, d, a64_cond_eq);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            BitAnd => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_and_reg(var r, var a, d, ra, rb);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            BitAndImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                let u = cast<u64>(inst.imm);
+                if u != 0 and (u & (u + 1)) == 0 and u != 0xffffffffffffffff {
+                    let w = 64 - cast<u32>(math::leading_zeros<u64>(u));
+                    a64_and_low_bits(var r, var a, d, ra, w);
+                } else {
+                    a64_load_i64(var r, var a, jit_r_t1, inst.imm);
+                    a64_and_reg(var r, var a, d, ra, jit_r_t1);
+                }
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            BitOr => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_orr_reg(var r, var a, d, ra, rb);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            BitOrImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_load_i64(var r, var a, jit_r_t1, inst.imm);
+                a64_orr_reg(var r, var a, d, ra, jit_r_t1);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            BitAndNot => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_bic_reg(var r, var a, d, ra, rb);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            CmpEq => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_cmp_reg(var r, var a, ra, rb);
+                a64_cset(var r, var a, d, a64_cond_eq);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            CmpNe => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_cmp_reg(var r, var a, ra, rb);
+                a64_cset(var r, var a, d, a64_cond_ne);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            CmpLt => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_cmp_reg(var r, var a, ra, rb);
+                a64_cset(var r, var a, d, a64_cond_lt);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            CmpLe => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_cmp_reg(var r, var a, ra, rb);
+                a64_cset(var r, var a, d, a64_cond_le);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            CmpGt => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_cmp_reg(var r, var a, ra, rb);
+                a64_cset(var r, var a, d, a64_cond_gt);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            CmpGe => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_cmp_reg(var r, var a, ra, rb);
+                a64_cset(var r, var a, d, a64_cond_ge);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            CmpEqImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                jit_emit_cmp_imm(var r, var a, ra, inst.imm, jit_r_t1);
+                a64_cset(var r, var a, d, a64_cond_eq);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            CmpNeImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                jit_emit_cmp_imm(var r, var a, ra, inst.imm, jit_r_t1);
+                a64_cset(var r, var a, d, a64_cond_ne);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            CmpLtImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                jit_emit_cmp_imm(var r, var a, ra, inst.imm, jit_r_t1);
+                a64_cset(var r, var a, d, a64_cond_lt);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            CmpLeImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                jit_emit_cmp_imm(var r, var a, ra, inst.imm, jit_r_t1);
+                a64_cset(var r, var a, d, a64_cond_le);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            CmpGtImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                jit_emit_cmp_imm(var r, var a, ra, inst.imm, jit_r_t1);
+                a64_cset(var r, var a, d, a64_cond_gt);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            CmpGeImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                jit_emit_cmp_imm(var r, var a, ra, inst.imm, jit_r_t1);
+                a64_cset(var r, var a, d, a64_cond_ge);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            SetHas => {
+                let rs = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rk = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                if set_base == 0 {
+                    a64_cmp_imm(var r, var a, rk, 63);
+                    let j_oob = a64_bcond(var r, var a, a64_cond_hi, 0);
+                    a64_lsrv(var r, var a, jit_r_t2, rs, rk);
+                    a64_and_low_bits(var r, var a, jit_r_t0, jit_r_t2, 1);
+                    let j_done = a64_b(var r, var a, 0);
+                    { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_oob, cur_p); }
+                    a64_movz(var r, var a, jit_r_t0, 0, 0);
+                    { let cur_p = a64_pos(a); a64_patch_b(var a, j_done, cur_p); }
+                } else {
+                    jit_emit_cmp_imm(var r, var a, rk, set_base, jit_r_t2);
+                    let j_lo = a64_bcond(var r, var a, a64_cond_lt, 0);
+                    jit_emit_sub_const_unchecked(var r, var a, jit_r_t2, rk, set_base, jit_r_t3);
+                    a64_cmp_imm(var r, var a, jit_r_t2, 63);
+                    let j_hi = a64_bcond(var r, var a, a64_cond_hi, 0);
+                    a64_lsrv(var r, var a, jit_r_t2, rs, jit_r_t2);
+                    a64_and_low_bits(var r, var a, jit_r_t0, jit_r_t2, 1);
+                    let j_done = a64_b(var r, var a, 0);
+                    let zpos = a64_pos(a);
+                    a64_patch_bcond(var a, j_lo, zpos);
+                    a64_patch_bcond(var a, j_hi, zpos);
+                    a64_movz(var r, var a, jit_r_t0, 0, 0);
+                    { let cur_p = a64_pos(a); a64_patch_b(var a, j_done, cur_p); }
+                }
+                jit_write_vreg(var r, var a, inst.dst, jit_r_t0);
+            },
+            SetAdd => {
+                let rs = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rk = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                if set_base == 0 {
+                    a64_cmp_imm(var r, var a, rk, 63);
+                    { let j_fix = a64_bcond(var r, var a, a64_cond_hi, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                    a64_movz(var r, var a, jit_r_t2, 1, 0);
+                    a64_lslv(var r, var a, jit_r_t2, jit_r_t2, rk);
+                } else {
+                    jit_emit_cmp_imm(var r, var a, rk, set_base, jit_r_t2);
+                    { let j_fix = a64_bcond(var r, var a, a64_cond_lt, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                    jit_emit_sub_const_unchecked(var r, var a, jit_r_t2, rk, set_base, jit_r_t3);
+                    a64_cmp_imm(var r, var a, jit_r_t2, 63);
+                    { let j_fix = a64_bcond(var r, var a, a64_cond_hi, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                    a64_movz(var r, var a, jit_r_t3, 1, 0);
+                    a64_lslv(var r, var a, jit_r_t2, jit_r_t3, jit_r_t2);
+                }
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_orr_reg(var r, var a, d, rs, jit_r_t2);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            SetRemove => {
+                let rs = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rk = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                a64_mov(var r, var a, jit_r_t0, rs);
+                if set_base == 0 {
+                    a64_cmp_imm(var r, var a, rk, 63);
+                    let j_oob = a64_bcond(var r, var a, a64_cond_hi, 0);
+                    a64_movz(var r, var a, jit_r_t2, 1, 0);
+                    a64_lslv(var r, var a, jit_r_t2, jit_r_t2, rk);
+                    a64_bic_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t2);
+                    { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_oob, cur_p); }
+                } else {
+                    jit_emit_cmp_imm(var r, var a, rk, set_base, jit_r_t2);
+                    let j_lo = a64_bcond(var r, var a, a64_cond_lt, 0);
+                    jit_emit_sub_const_unchecked(var r, var a, jit_r_t2, rk, set_base, jit_r_t3);
+                    a64_cmp_imm(var r, var a, jit_r_t2, 63);
+                    let j_hi = a64_bcond(var r, var a, a64_cond_hi, 0);
+                    a64_movz(var r, var a, jit_r_t3, 1, 0);
+                    a64_lslv(var r, var a, jit_r_t2, jit_r_t3, jit_r_t2);
+                    a64_bic_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t2);
+                    let epos = a64_pos(a);
+                    a64_patch_bcond(var a, j_lo, epos);
+                    a64_patch_bcond(var a, j_hi, epos);
+                }
+                jit_write_vreg(var r, var a, inst.dst, jit_r_t0);
+            },
+            SetSize => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_popcnt64(var r, var a, d, ra);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            SetSubset => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                let d = jit_dst_reg(inst.dst, jit_r_t0);
+                a64_bic_reg(var r, var a, jit_r_t2, ra, rb);
+                a64_cmp_imm(var r, var a, jit_r_t2, 0);
+                a64_cset(var r, var a, d, a64_cond_eq);
+                jit_write_vreg(var r, var a, inst.dst, d);
+            },
+            SetRange => {
+                let r_lo = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let r_hi = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                a64_mov(var r, var a, jit_r_t0, r_lo);
+                a64_mov(var r, var a, jit_r_t1, r_hi);
+                a64_cmp_reg(var r, var a, jit_r_t1, jit_r_t0);
+                let j_empty = a64_bcond(var r, var a, a64_cond_lt, 0);
+                a64_sub_reg(var r, var a, jit_r_t2, jit_r_t1, jit_r_t0);
+                a64_cmp_imm(var r, var a, jit_r_t2, 4095);
+                { let j_fix = a64_bcond(var r, var a, a64_cond_hi, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                jit_emit_cmp_imm(var r, var a, jit_r_t0, set_base, jit_r_t3);
+                { let j_fix = a64_bcond(var r, var a, a64_cond_lt, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                jit_emit_sub_const_unchecked(var r, var a, jit_r_t3, jit_r_t1, set_base, jit_r_t2);
+                a64_cmp_imm(var r, var a, jit_r_t3, 63);
+                { let j_fix = a64_bcond(var r, var a, a64_cond_hi, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                a64_sub_reg(var r, var a, jit_r_t2, jit_r_t1, jit_r_t0);
+                a64_add_imm(var r, var a, jit_r_t2, jit_r_t2, 1);
+                a64_cmp_imm(var r, var a, jit_r_t2, 64);
+                let j_full = a64_bcond(var r, var a, a64_cond_eq, 0);
+                a64_movz(var r, var a, jit_r_t3, 1, 0);
+                a64_lslv(var r, var a, jit_r_t3, jit_r_t3, jit_r_t2);
+                a64_sub_imm(var r, var a, jit_r_t3, jit_r_t3, 1);
+                let j_sh = a64_b(var r, var a, 0);
+                { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_full, cur_p); }
+                a64_movn(var r, var a, jit_r_t3, 0, 0);
+                { let cur_p = a64_pos(a); a64_patch_b(var a, j_sh, cur_p); }
+                jit_emit_sub_const_unchecked(var r, var a, jit_r_t2, jit_r_t0, set_base, jit_r_t1);
+                a64_lslv(var r, var a, jit_r_t0, jit_r_t3, jit_r_t2);
+                let j_done = a64_b(var r, var a, 0);
+                { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_empty, cur_p); }
+                a64_movz(var r, var a, jit_r_t0, 0, 0);
+                { let cur_p = a64_pos(a); a64_patch_b(var a, j_done, cur_p); }
+                jit_write_vreg(var r, var a, inst.dst, jit_r_t0);
+            },
+            BitIterNext => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let at = a64_cbz(var r, var a, ra, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+                a64_rbit(var r, var a, jit_r_t1, ra);
+                a64_clz(var r, var a, jit_r_t1, jit_r_t1);
+                a64_sub_imm(var r, var a, jit_r_t2, ra, 1);
+                a64_and_reg(var r, var a, jit_r_t2, ra, jit_r_t2);
+                jit_write_vreg(var r, var a, inst.a, jit_r_t2);
+                jit_emit_add_const_unchecked(var r, var a, jit_r_t1, jit_r_t1, set_base, jit_r_t2);
+                jit_write_vreg(var r, var a, inst.dst, jit_r_t1);
+            },
+            MapGet => {
+                let ms = cast<i64>(inst.aux);
+                if ms < 0 or ms >= prog.layout.map_schemas.len() {
+                    a.ok = false;
+                } else {
+                    let sc = schemas[ms];
+                    let rm = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                    let rk = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                    a64_mov(var r, var a, jit_r_t0, rm);
+                    a64_mov(var r, var a, jit_r_t1, rk);
+                    var j_oob1: i64 = -1;
+                    var j_oob2: i64 = -1;
+                    if sc.key_lo == 0 and sc.key_hi >= 0 {
+                        jit_emit_cmp_imm(var r, var a, jit_r_t1, sc.key_hi, jit_r_t2);
+                        j_oob1 = a64_bcond(var r, var a, a64_cond_hi, 0);
+                    } else {
+                        jit_emit_cmp_imm(var r, var a, jit_r_t1, sc.key_lo, jit_r_t2);
+                        j_oob1 = a64_bcond(var r, var a, a64_cond_lt, 0);
+                        jit_emit_cmp_imm(var r, var a, jit_r_t1, sc.key_hi, jit_r_t2);
+                        j_oob2 = a64_bcond(var r, var a, a64_cond_gt, 0);
+                        jit_emit_sub_const_unchecked(var r, var a, jit_r_t1, jit_r_t1, sc.key_lo, jit_r_t2);
+                    }
+                    var j_abs: i64 = -1;
+                    if sc.partial {
+                        a64_lsrv(var r, var a, jit_r_t2, jit_r_t0, jit_r_t1);
+                        j_abs = a64_tbz(var r, var a, jit_r_t2, 0, 0);
+                        jit_emit_mul_small(var r, var a, jit_r_t2, jit_r_t1, sc.val_bits, jit_r_t3);
+                        jit_emit_add_const_unchecked(var r, var a, jit_r_t2, jit_r_t2, sc.num_keys, jit_r_t3);
+                    } else {
+                        jit_emit_mul_small(var r, var a, jit_r_t2, jit_r_t1, sc.val_bits, jit_r_t3);
+                    }
+                    a64_lsrv(var r, var a, jit_r_t0, jit_r_t0, jit_r_t2);
+                    a64_and_low_bits(var r, var a, jit_r_t0, jit_r_t0, cast<u32>(sc.val_bits));
+                    if sc.val_lo != 0 {
+                        jit_emit_add_const_unchecked(var r, var a, jit_r_t0, jit_r_t0, sc.val_lo, jit_r_t2);
+                    }
+                    let j_done = a64_b(var r, var a, 0);
+                    let def_pos = a64_pos(a);
+                    a64_patch_bcond(var a, j_oob1, def_pos);
+                    if j_oob2 >= 0 {
+                        a64_patch_bcond(var a, j_oob2, def_pos);
+                    }
+                    if j_abs >= 0 {
+                        a64_patch_tbz(var a, j_abs, def_pos);
+                    }
+                    a64_load_i64(var r, var a, jit_r_t0, if sc.partial { 0 } else { sc.default_val });
+                    { let cur_p = a64_pos(a); a64_patch_b(var a, j_done, cur_p); }
+                    jit_write_vreg(var r, var a, inst.dst, jit_r_t0);
+                }
+            },
+            MapSet => {
+                let ms = cast<i64>(inst.aux);
+                if ms < 0 or ms >= prog.layout.map_schemas.len() {
+                    a.ok = false;
+                } else {
+                    let sc = schemas[ms];
+                    let rk = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                    if sc.key_lo == 0 and sc.key_hi >= 0 {
+                        jit_emit_cmp_imm(var r, var a, rk, sc.key_hi, jit_r_t2);
+                        { let j_fix = a64_bcond(var r, var a, a64_cond_hi, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                        a64_mov(var r, var a, jit_r_t1, rk);
+                    } else {
+                        jit_emit_cmp_imm(var r, var a, rk, sc.key_lo, jit_r_t2);
+                        { let j_fix = a64_bcond(var r, var a, a64_cond_lt, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                        jit_emit_cmp_imm(var r, var a, rk, sc.key_hi, jit_r_t2);
+                        { let j_fix = a64_bcond(var r, var a, a64_cond_gt, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                        jit_emit_sub_const_unchecked(var r, var a, jit_r_t1, rk, sc.key_lo, jit_r_t2);
+                    }
+                    let rv = jit_read_vreg(var r, var a, inst.c, jit_r_t3);
+                    if sc.val_lo == 0 {
+                        jit_emit_cmp_imm(var r, var a, rv, cast<i64>(sc.val_mask), jit_r_t2);
+                        { let j_fix = a64_bcond(var r, var a, a64_cond_hi, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                        a64_mov(var r, var a, jit_r_t3, rv);
+                    } else {
+                        jit_emit_cmp_imm(var r, var a, rv, sc.val_lo, jit_r_t2);
+                        { let j_fix = a64_bcond(var r, var a, a64_cond_lt, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                        jit_emit_sub_const_unchecked(var r, var a, jit_r_t3, rv, sc.val_lo, jit_r_t2);
+                        jit_emit_cmp_imm(var r, var a, jit_r_t3, cast<i64>(sc.val_mask), jit_r_t2);
+                        { let j_fix = a64_bcond(var r, var a, a64_cond_hi, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                    }
+                    let rm = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                    a64_mov(var r, var a, jit_r_t0, rm);
+                    if sc.partial {
+                        a64_movz(var r, var a, jit_r_t2, 1, 0);
+                        a64_lslv(var r, var a, jit_r_t2, jit_r_t2, jit_r_t1);
+                        a64_orr_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t2);
+                        jit_emit_mul_small(var r, var a, jit_r_t1, jit_r_t1, sc.val_bits, jit_r_t2);
+                        jit_emit_add_const_unchecked(var r, var a, jit_r_t1, jit_r_t1, sc.num_keys, jit_r_t2);
+                    } else {
+                        jit_emit_mul_small(var r, var a, jit_r_t1, jit_r_t1, sc.val_bits, jit_r_t2);
+                    }
+                    a64_load_u64(var r, var a, jit_r_t2, sc.val_mask);
+                    a64_lslv(var r, var a, jit_r_t2, jit_r_t2, jit_r_t1);
+                    a64_bic_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t2);
+                    a64_lslv(var r, var a, jit_r_t3, jit_r_t3, jit_r_t1);
+                    a64_orr_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t3);
+                    jit_write_vreg(var r, var a, inst.dst, jit_r_t0);
+                }
+            },
+            MapHas => {
+                let ms = cast<i64>(inst.aux);
+                if ms < 0 or ms >= prog.layout.map_schemas.len() {
+                    a.ok = false;
+                } else {
+                    let sc = schemas[ms];
+                    if !sc.partial {
+                        let d = jit_dst_reg(inst.dst, jit_r_t0);
+                        a64_movz(var r, var a, d, 1, 0);
+                        jit_write_vreg(var r, var a, inst.dst, d);
+                    } else {
+                        let rm = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                        let rk = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                        a64_mov(var r, var a, jit_r_t0, rm);
+                        a64_mov(var r, var a, jit_r_t1, rk);
+                        var j_oob1: i64 = -1;
+                        var j_oob2: i64 = -1;
+                        if sc.key_lo == 0 and sc.key_hi >= 0 {
+                            jit_emit_cmp_imm(var r, var a, jit_r_t1, sc.key_hi, jit_r_t2);
+                            j_oob1 = a64_bcond(var r, var a, a64_cond_hi, 0);
+                        } else {
+                            jit_emit_cmp_imm(var r, var a, jit_r_t1, sc.key_lo, jit_r_t2);
+                            j_oob1 = a64_bcond(var r, var a, a64_cond_lt, 0);
+                            jit_emit_cmp_imm(var r, var a, jit_r_t1, sc.key_hi, jit_r_t2);
+                            j_oob2 = a64_bcond(var r, var a, a64_cond_gt, 0);
+                            jit_emit_sub_const_unchecked(var r, var a, jit_r_t1, jit_r_t1, sc.key_lo, jit_r_t2);
+                        }
+                        a64_lsrv(var r, var a, jit_r_t0, jit_r_t0, jit_r_t1);
+                        a64_and_low_bits(var r, var a, jit_r_t0, jit_r_t0, 1);
+                        let j_done = a64_b(var r, var a, 0);
+                        let zpos = a64_pos(a);
+                        a64_patch_bcond(var a, j_oob1, zpos);
+                        if j_oob2 >= 0 {
+                            a64_patch_bcond(var a, j_oob2, zpos);
+                        }
+                        a64_movz(var r, var a, jit_r_t0, 0, 0);
+                        { let cur_p = a64_pos(a); a64_patch_b(var a, j_done, cur_p); }
+                        jit_write_vreg(var r, var a, inst.dst, jit_r_t0);
+                    }
+                }
+            },
+            MapKeys => {
+                let ms = cast<i64>(inst.aux);
+                if ms < 0 or ms >= prog.layout.map_schemas.len() {
+                    a.ok = false;
+                } else {
+                    let sc = schemas[ms];
+                    if sc.key_lo < set_base or ast::range_too_wide(set_base, sc.key_hi, 63) {
+                        { let j_fix = a64_b(var r, var a, 0); gf.bail_pack_b.push(var r, j_fix); }
+                    } else {
+                        let kshift = cast<u32>(sc.key_lo - set_base);
+                        if sc.partial {
+                            let rm = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                            let d = jit_dst_reg(inst.dst, jit_r_t0);
+                            a64_and_low_bits(var r, var a, d, rm, cast<u32>(sc.num_keys));
+                            a64_lsl_imm(var r, var a, d, d, kshift);
+                            jit_write_vreg(var r, var a, inst.dst, d);
+                        } else {
+                            let rm = jit_read_vreg(var r, var a, inst.a, jit_r_t1);
+                            a64_mov(var r, var a, jit_r_t1, rm);
+                            a64_movz(var r, var a, jit_r_t0, 0, 0);
+                            var idx: i64 = 0;
+                            while idx < sc.num_keys {
+                                a64_ubfx(var r, var a, jit_r_t2, jit_r_t1, cast<u32>(idx * sc.val_bits), cast<u32>(sc.val_bits));
+                                if sc.val_lo != 0 {
+                                    jit_emit_add_const_unchecked(var r, var a, jit_r_t2, jit_r_t2, sc.val_lo, jit_r_t3);
+                                }
+                                jit_emit_cmp_imm(var r, var a, jit_r_t2, sc.default_val, jit_r_t3);
+                                let j_eq = a64_bcond(var r, var a, a64_cond_eq, 0);
+                                a64_load_u64(var r, var a, jit_r_t3, cast<u64>(1) << cast<u64>(cast<i64>(kshift) + idx));
+                                a64_orr_reg(var r, var a, jit_r_t0, jit_r_t0, jit_r_t3);
+                                { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_eq, cur_p); }
+                                idx = idx + 1;
+                            }
+                            jit_write_vreg(var r, var a, inst.dst, jit_r_t0);
+                        }
+                    }
+                }
+            },
+            MapEmptyCheck => {
+                let ms = cast<i64>(inst.aux);
+                if ms < 0 or ms >= prog.layout.map_schemas.len() {
+                    a.ok = false;
+                } else {
+                    let sc = schemas[ms];
+                    if sc.partial {
+                        { let j_fix = a64_b(var r, var a, 0); gf.bail_pack_b.push(var r, j_fix); }
+                    } else {
+                        let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                        jit_emit_cmp_imm(var r, var a, ra, sc.default_val, jit_r_t1);
+                        { let j_fix = a64_bcond(var r, var a, a64_cond_ne, 0); gf.bail_pack_bcond.push(var r, j_fix); }
+                        let d = jit_dst_reg(inst.dst, jit_r_t0);
+                        a64_load_u64(var r, var a, d, sc.empty_packed);
+                        jit_write_vreg(var r, var a, inst.dst, d);
+                    }
+                }
+            },
+            Jmp => {
+                let at = a64_b(var r, var a, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 0 });
+            },
+            JmpIfFalse => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let at = a64_cbz(var r, var a, ra, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfTrue => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let at = a64_cbnz(var r, var a, ra, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfEq => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                a64_cmp_reg(var r, var a, ra, rb);
+                let at = a64_bcond(var r, var a, a64_cond_eq, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfNe => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                a64_cmp_reg(var r, var a, ra, rb);
+                let at = a64_bcond(var r, var a, a64_cond_ne, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfLt => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                a64_cmp_reg(var r, var a, ra, rb);
+                let at = a64_bcond(var r, var a, a64_cond_lt, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfLe => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                a64_cmp_reg(var r, var a, ra, rb);
+                let at = a64_bcond(var r, var a, a64_cond_le, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfGt => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                a64_cmp_reg(var r, var a, ra, rb);
+                let at = a64_bcond(var r, var a, a64_cond_gt, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfGe => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let rb = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                a64_cmp_reg(var r, var a, ra, rb);
+                let at = a64_bcond(var r, var a, a64_cond_ge, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfEqImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                jit_emit_cmp_imm(var r, var a, ra, inst.imm, jit_r_t1);
+                let at = a64_bcond(var r, var a, a64_cond_eq, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfNeImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                jit_emit_cmp_imm(var r, var a, ra, inst.imm, jit_r_t1);
+                let at = a64_bcond(var r, var a, a64_cond_ne, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfLtImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                jit_emit_cmp_imm(var r, var a, ra, inst.imm, jit_r_t1);
+                let at = a64_bcond(var r, var a, a64_cond_lt, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfLeImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                jit_emit_cmp_imm(var r, var a, ra, inst.imm, jit_r_t1);
+                let at = a64_bcond(var r, var a, a64_cond_le, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfGtImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                jit_emit_cmp_imm(var r, var a, ra, inst.imm, jit_r_t1);
+                let at = a64_bcond(var r, var a, a64_cond_gt, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfGeImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                jit_emit_cmp_imm(var r, var a, ra, inst.imm, jit_r_t1);
+                let at = a64_bcond(var r, var a, a64_cond_ge, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfBitSet => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let u = cast<u64>(inst.imm);
+                if u != 0 and (u & (u - 1)) == 0 {
+                    let bit = cast<u32>(math::trailing_zeros<u64>(u));
+                    a64_tst_bit(var r, var a, ra, bit);
+                } else {
+                    a64_load_u64(var r, var a, jit_r_t1, u);
+                    a64_tst_reg(var r, var a, ra, jit_r_t1);
+                }
+                let at = a64_bcond(var r, var a, a64_cond_ne, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            JmpIfBitClear => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let u = cast<u64>(inst.imm);
+                if u != 0 and (u & (u - 1)) == 0 {
+                    let bit = cast<u32>(math::trailing_zeros<u64>(u));
+                    a64_tst_bit(var r, var a, ra, bit);
+                } else {
+                    a64_load_u64(var r, var a, jit_r_t1, u);
+                    a64_tst_reg(var r, var a, ra, jit_r_t1);
+                }
+                let at = a64_bcond(var r, var a, a64_cond_eq, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            LoopIncLeImm => {
+                let ra = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                a64_add_imm(var r, var a, ra, ra, 1);
+                jit_write_vreg(var r, var a, inst.a, ra);
+                jit_emit_cmp_imm(var r, var a, ra, inst.imm, jit_r_t1);
+                let at = a64_bcond(var r, var a, a64_cond_le, 0);
+                fixups.push(var r, JitFixup { at: at, target_rel: cast<i64>(inst.aux) - code_start, kind: 1 });
+            },
+            CheckRangeLimit => {
+                let r_lo = jit_read_vreg(var r, var a, inst.a, jit_r_t0);
+                let r_hi = jit_read_vreg(var r, var a, inst.b, jit_r_t1);
+                a64_cmp_reg(var r, var a, r_hi, r_lo);
+                let j_ok = a64_bcond(var r, var a, a64_cond_lt, 0);
+                a64_sub_reg(var r, var a, jit_r_t2, r_hi, r_lo);
+                jit_emit_cmp_imm(var r, var a, jit_r_t2, inst.imm, jit_r_t3);
+                { let j_fix = a64_bcond(var r, var a, a64_cond_hi, 0); gf.bail_err_bcond.push(var r, j_fix); }
+                { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_ok, cur_p); }
+            },
+            _ => {
+                a.ok = false;
+            },
+        }
+        rel = rel + 1;
+    }
+
+    let end_pos = a64_pos(a);
+    bc_to_arm.push(var r, end_pos);
+
+    var hi: i64 = 0;
+    while halt_fixups.get(hi) |at| {
+        a64_patch_b(var a, at, end_pos);
+        hi = hi + 1;
+    }
+
+    let b2a = bc_to_arm.as_slice();
+    var fi: i64 = 0;
+    while fixups.get(fi) |fx| {
+        if fx.target_rel < 0 or fx.target_rel > code_len {
+            a.ok = false;
+            return;
+        }
+        let tgt = b2a[fx.target_rel];
+        if fx.kind == 0 {
+            a64_patch_b(var a, fx.at, tgt);
+        } else {
+            a64_patch_bcond(var a, fx.at, tgt);
+        }
+        fi = fi + 1;
+    }
+}
+
+fn jit_compute_key_mode(layout: StateLayout) -> i64 {
+    var max_bit: i64 = 0;
+    var i: i64 = 0;
+    while layout.slots.get(i) |sl| {
+        let top = sl.bit_offset + sl.bit_width;
+        if top > max_bit {
+            max_bit = top;
+        }
+        i = i + 1;
+    }
+    if max_bit <= 31 {
+        return 0;
+    }
+    if max_bit <= 63 {
+        return 1;
+    }
+    return 2;
+}
+
+fn jit_check_compact_steps(prog: BcProgram, action_pdoms: array::Array<ActionParamDomains>) -> bool {
+    if prog.actions.len() >= 1023 {
+        return false;
+    }
+    var ai: i64 = 0;
+    while action_pdoms.at(ai) |apd| {
+        var prod: i64 = 1;
+        var pi: i64 = 0;
+        while apd.doms.at(pi) |dom| {
+            let n = dom.len();
+            if n <= 0 {
+                prod = 0;
+                break;
+            }
+            if prod > 4194303 / n {
+                return false;
+            }
+            prod = prod * n;
+            pi = pi + 1;
+        }
+        if prod >= 4194304 {
+            return false;
+        }
+        ai = ai + 1;
+    }
+    return true;
+}
+
+fn compile_bc_jit_arm64(
+    var sr: mem::Region,
+    prog: BcProgram,
+    num_invs: i64,
+    need_deadlock: bool,
+    key_mode: i64,
+    compact_step: bool,
+    cand_16: bool,
+) -> JitCode {
+    let empty = JitCode { addr: 0, map_len: 0, insn_count: 0 };
+    if !jit_arm64_supported() or !prog.supported or prog.layout.words != 1 {
+        return empty;
+    }
+    if num_invs > 64 or prog.reaches.len() > 64 {
+        return empty;
+    }
+    let max_vreg = if prog.max_regs > prog.max_inv_regs { prog.max_regs } else { prog.max_inv_regs };
+    if max_vreg > jit_max_vregs {
+        return empty;
+    }
+
+    let spill_vregs = if max_vreg > jit_hw_vregs { max_vreg - jit_hw_vregs } else { 0 };
+    let local_bytes_raw = (2 + spill_vregs) * 8;
+    let local_bytes = ((local_bytes_raw + 15) / 16) * 16;
+    if local_bytes > 4080 {
+        return empty;
+    }
+
+    let use_key32 = key_mode == 0;
+    let cand_shift: u32 = if cand_16 { 4 } else { 5 };
+    let cand_stride_imm: u32 = if cand_16 { 16 } else { 32 };
+    var a = a64_new(var sr, 1024);
+    var gf = JitGlobalFixups {
+        bail_err_b: array::new<i64>(var sr),
+        bail_err_bcond: array::new<i64>(var sr),
+        bail_pack_b: array::new<i64>(var sr),
+        bail_pack_bcond: array::new<i64>(var sr),
+        cand_ov_bcond: array::new<i64>(var sr),
+    };
+    var epilogue_fixups = array::new<i64>(var sr);
+    var inv_fail_fixups = array::new<i64>(var sr);
+    var reach_hit_fixups = array::new<i64>(var sr);
+
+    a64_stp_pre(var sr, var a, a64_reg_fp, a64_reg_lr, a64_reg_sp, -96);
+    a64_stp_off(var sr, var a, 19, 20, a64_reg_sp, 16);
+    a64_stp_off(var sr, var a, 21, 22, a64_reg_sp, 32);
+    a64_stp_off(var sr, var a, 23, 24, a64_reg_sp, 48);
+    a64_stp_off(var sr, var a, 25, 26, a64_reg_sp, 64);
+    a64_stp_off(var sr, var a, 27, 28, a64_reg_sp, 80);
+    a64_sub_imm(var sr, var a, a64_reg_sp, a64_reg_sp, cast<u32>(local_bytes));
+
+    a64_mov(var sr, var a, jit_r_ctx, 0);
+    a64_ldr_uimm(var sr, var a, jit_r_ht, jit_r_ctx, jit_off_ht_ptr);
+    a64_ldr_uimm(var sr, var a, jit_r_mask, jit_r_ctx, jit_off_ht_mask);
+    a64_ldr_uimm(var sr, var a, jit_r_states, jit_r_ctx, jit_off_states_ptr);
+    a64_ldr_uimm(var sr, var a, jit_r_cand_ptr, jit_r_ctx, jit_off_cand_ptr);
+    a64_ldr_uimm(var sr, var a, jit_r_qhead, jit_r_ctx, jit_off_qhead);
+    a64_ldr_uimm(var sr, var a, jit_r_scount, jit_r_ctx, jit_off_state_count);
+    a64_ldr_uimm(var sr, var a, jit_r_edges, jit_r_ctx, jit_off_total_edges);
+    a64_ldr_uimm(var sr, var a, jit_r_clen, jit_r_ctx, jit_off_cand_len);
+    a64_ldr_uimm(var sr, var a, jit_r_post_w, jit_r_ctx, jit_off_cand_pos);
+
+    a64_load_u64(var sr, var a, jit_r_hmul, jit_hash_mul);
+    a64_ldr_uimm(var sr, var a, jit_r_hshift, jit_r_ctx, jit_off_ht_shift);
+    a64_ldr_uimm(var sr, var a, jit_r_ccap, jit_r_ctx, jit_off_cand_cap);
+
+    a64_cmp_reg(var sr, var a, jit_r_post_w, jit_r_clen);
+    let j_resume_flush = a64_bcond(var sr, var a, a64_cond_lt, 0);
+    a64_movz(var sr, var a, jit_r_clen, 0, 0);
+
+    let bfs_loop_pos = a64_pos(a);
+    a64_cmp_reg(var sr, var a, jit_r_qhead, jit_r_scount);
+    let j_q_has_more = a64_bcond(var sr, var a, a64_cond_lt, 0);
+    let j_done_empty = a64_cbz(var sr, var a, jit_r_clen, 0);
+    a64_movz(var sr, var a, jit_r_post_w, 0, 0);
+    let j_flush_tail = a64_b(var sr, var a, 0);
+
+    { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_q_has_more, cur_p); }
+    a64_ldr_idx8(var sr, var a, jit_r_state_w, jit_r_states, jit_r_qhead);
+    if need_deadlock {
+        a64_movz(var sr, var a, jit_r_has_step, 0, 0);
+    }
+    a64_str_uimm(var sr, var a, jit_r_clen, a64_reg_sp, 0);
+
+    var ai: i64 = 0;
+    while prog.actions.get(ai) |act| {
+        if !a.ok {
+            break;
+        }
+        jit_compile_bc_range(var sr, prog, act.code_start, act.code_len, true, use_key32, compact_step, cand_16, need_deadlock, var a, var gf);
+        ai = ai + 1;
+    }
+
+    a64_add_imm(var sr, var a, jit_r_qhead, jit_r_qhead, 1);
+
+    var j_dl_ret: i64 = -1;
+    if need_deadlock {
+        let j_has_step = a64_cbnz(var sr, var a, jit_r_has_step, 0);
+        a64_ldr_uimm(var sr, var a, jit_r_t0, jit_r_ctx, jit_off_first_deadlock_id);
+        let j_already_dl = a64_tbz(var sr, var a, jit_r_t0, 63, 0);
+        a64_sub_imm(var sr, var a, jit_r_t0, jit_r_qhead, 1);
+        a64_str_uimm(var sr, var a, jit_r_t0, jit_r_ctx, jit_off_first_deadlock_id);
+        a64_str_uimm(var sr, var a, jit_r_t0, jit_r_ctx, jit_off_event_state_id);
+        a64_movz(var sr, var a, jit_r_post_w, 0, 0);
+        a64_movz(var sr, var a, 0, cast<u32>(jit_rc_deadlock), 0);
+        j_dl_ret = a64_b(var sr, var a, 0);
+        let dl_skip = a64_pos(a);
+        a64_patch_bcond(var a, j_has_step, dl_skip);
+        a64_patch_tbz(var a, j_already_dl, dl_skip);
+    }
+
+    a64_cmp_imm(var sr, var a, jit_r_clen, jit_batch_flush);
+    { let cur_p = a64_pos(a); let _ = a64_bcond(var sr, var a, a64_cond_lt, bfs_loop_pos - cur_p); }
+    a64_movz(var sr, var a, jit_r_post_w, 0, 0);
+
+    let flush_enter_pos = a64_pos(a);
+    a64_patch_bcond(var a, j_resume_flush, flush_enter_pos);
+    a64_patch_b(var a, j_flush_tail, flush_enter_pos);
+    a64_add_lsl(var sr, var a, jit_r_t3, jit_r_cand_ptr, jit_r_post_w, cand_shift);
+
+    let flush_loop_pos = a64_pos(a);
+    var j_sentinel: i64 = -1;
+    if cand_16 {
+        a64_ldp_w_off(var sr, var a, jit_r_state_w, jit_r_t1, jit_r_t3, 0);
+    } else {
+        a64_ldp_off(var sr, var a, jit_r_state_w, jit_r_t1, jit_r_t3, 0);
+        if key_mode == 2 {
+            a64_cmn_imm(var sr, var a, jit_r_state_w, 1);
+            j_sentinel = a64_bcond(var sr, var a, a64_cond_eq, 0);
+        }
+    }
+
+    let probe_loop_pos = a64_pos(a);
+    var j_probe_miss: i64 = 0;
+    if use_key32 {
+        a64_ldr_w_idx4(var sr, var a, jit_r_t2, jit_r_ht, jit_r_t1);
+        a64_cmp_w(var sr, var a, jit_r_t2, jit_r_state_w);
+        j_probe_miss = a64_bcond(var sr, var a, a64_cond_ne, 0);
+    } else {
+        a64_ldr_idx8(var sr, var a, jit_r_t2, jit_r_ht, jit_r_t1);
+        a64_cmp_reg(var sr, var a, jit_r_t2, jit_r_state_w);
+        j_probe_miss = a64_bcond(var sr, var a, a64_cond_ne, 0);
+    }
+
+    let hit_dup_pos = a64_pos(a);
+    a64_add_imm(var sr, var a, jit_r_edges, jit_r_edges, 1);
+
+    let next_cand_pos = a64_pos(a);
+    a64_add_imm(var sr, var a, jit_r_t3, jit_r_t3, cand_stride_imm);
+    a64_add_imm(var sr, var a, jit_r_post_w, jit_r_post_w, 1);
+    a64_cmp_reg(var sr, var a, jit_r_post_w, jit_r_clen);
+    { let cur_p = a64_pos(a); let _ = a64_bcond(var sr, var a, a64_cond_lt, flush_loop_pos - cur_p); }
+    a64_movz(var sr, var a, jit_r_clen, 0, 0);
+    { let cur_p = a64_pos(a); let _ = a64_b(var sr, var a, bfs_loop_pos - cur_p); }
+
+    { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_probe_miss, cur_p); }
+    var j_is_new: i64 = 0;
+    if use_key32 {
+        a64_cmn_w_imm1(var sr, var a, jit_r_t2);
+        j_is_new = a64_bcond(var sr, var a, a64_cond_eq, 0);
+    } else {
+        a64_cmn_imm(var sr, var a, jit_r_t2, 1);
+        j_is_new = a64_bcond(var sr, var a, a64_cond_eq, 0);
+    }
+    a64_add_imm(var sr, var a, jit_r_t1, jit_r_t1, 1);
+    a64_and_reg(var sr, var a, jit_r_t1, jit_r_t1, jit_r_mask);
+    { let cur_p = a64_pos(a); let _ = a64_b(var sr, var a, probe_loop_pos - cur_p); }
+
+    let is_new_pos = a64_pos(a);
+    a64_patch_bcond(var a, j_is_new, is_new_pos);
+    a64_ldr_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_max_states);
+    a64_cmp_reg(var sr, var a, jit_r_scount, jit_r_t2);
+    let j_trunc1 = a64_bcond(var sr, var a, a64_cond_hs, 0);
+    a64_ldr_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_grow_limit);
+    a64_cmp_reg(var sr, var a, jit_r_scount, jit_r_t2);
+    let j_grow1 = a64_bcond(var sr, var a, a64_cond_hs, 0);
+    if use_key32 {
+        a64_str_w_idx4(var sr, var a, jit_r_state_w, jit_r_ht, jit_r_t1);
+    } else {
+        a64_str_idx8(var sr, var a, jit_r_state_w, jit_r_ht, jit_r_t1);
+    }
+
+    let insert_states_pos = a64_pos(a);
+    a64_str_idx8(var sr, var a, jit_r_state_w, jit_r_states, jit_r_scount);
+    if cand_16 {
+        a64_ldp_w_off(var sr, var a, jit_r_t0, jit_r_t1, jit_r_t3, 8);
+        a64_lsr_imm(var sr, var a, jit_r_has_step, jit_r_t1, 22);
+    } else {
+        a64_ldp_w_off(var sr, var a, jit_r_t0, jit_r_t1, jit_r_t3, 16);
+        a64_ldr_uimm(var sr, var a, jit_r_has_step, jit_r_t3, 24);
+    }
+    a64_ldr_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_parent_id_ptr);
+    a64_str_w_idx4(var sr, var a, jit_r_t0, jit_r_t2, jit_r_scount);
+    a64_ldr_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_parent_step_ptr);
+    a64_str_w_idx4(var sr, var a, jit_r_t1, jit_r_t2, jit_r_scount);
+    a64_add_imm(var sr, var a, jit_r_scount, jit_r_scount, 1);
+    a64_add_imm(var sr, var a, jit_r_edges, jit_r_edges, 1);
+
+    let num_acts = prog.actions.len();
+    var act_jt_branches = array::with_capacity<i64>(var sr, num_acts);
+    var act_skip_invs_branches = array::new<i64>(var sr);
+    var conj_calls_at = array::new<i64>(var sr);
+    var conj_calls_idx = array::new<i64>(var sr);
+    var reach_calls_at = array::new<i64>(var sr);
+    var reach_calls_idx = array::new<i64>(var sr);
+
+    if prog.conjuncts.len() > 0 and num_acts > 0 {
+        a64_ldr_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_inv_active_mask);
+        let j_no_inv = a64_cbz(var sr, var a, jit_r_t2, 0);
+        a64_adr(var sr, var a, jit_r_t2, 12);
+        a64_add_lsl(var sr, var a, jit_r_t2, jit_r_t2, jit_r_has_step, 2);
+        a64_br(var sr, var a, jit_r_t2);
+        var ji: i64 = 0;
+        while ji < num_acts {
+            { let j_fix = a64_b(var sr, var a, 0); act_jt_branches.push(var sr, j_fix); }
+            ji = ji + 1;
+        }
+        var aj: i64 = 0;
+        while prog.actions.get(aj) |act| {
+            if act.check_conj_len > 0 {
+                let block_pos = a64_pos(a);
+                if act_jt_branches.get(aj) |jt_at| {
+                    a64_patch_b(var a, jt_at, block_pos);
+                }
+                var ci: i64 = 0;
+                while ci < act.check_conj_len {
+                    if prog.action_conjuncts.get(act.check_conj_start + ci) |cj_idx| {
+                        if prog.conjuncts.get(cj_idx) |cj| {
+                            a64_ldr_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_inv_active_mask);
+                            let j_sk = a64_tbz(var sr, var a, jit_r_t2, cast<u32>(cj.inv_idx), 0);
+                            { let j_fix = a64_bl(var sr, var a, 0); conj_calls_at.push(var sr, j_fix); }
+                            conj_calls_idx.push(var sr, cj_idx);
+                            let j_ok = a64_cbnz(var sr, var a, 0, 0);
+                            a64_load_i64(var sr, var a, jit_r_t0, cj_idx);
+                            { let j_fix = a64_b(var sr, var a, 0); inv_fail_fixups.push(var sr, j_fix); }
+                            let after_c = a64_pos(a);
+                            a64_patch_bcond(var a, j_ok, after_c);
+                            a64_patch_tbz(var a, j_sk, after_c);
+                        }
+                    }
+                    ci = ci + 1;
+                }
+                { let j_fix = a64_b(var sr, var a, 0); act_skip_invs_branches.push(var sr, j_fix); }
+            }
+            aj = aj + 1;
+        }
+        let skip_invs_pos = a64_pos(a);
+        a64_patch_bcond(var a, j_no_inv, skip_invs_pos);
+        aj = 0;
+        while prog.actions.get(aj) |act| {
+            if act.check_conj_len == 0 {
+                if act_jt_branches.get(aj) |jt_at| {
+                    a64_patch_b(var a, jt_at, skip_invs_pos);
+                }
+            }
+            aj = aj + 1;
+        }
+        var si: i64 = 0;
+        while act_skip_invs_branches.get(si) |at| {
+            a64_patch_b(var a, at, skip_invs_pos);
+            si = si + 1;
+        }
+    }
+
+    if prog.reaches.len() > 0 {
+        a64_ldr_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_reach_active_mask);
+        let j_no_rc = a64_cbz(var sr, var a, jit_r_t2, 0);
+        var ri: i64 = 0;
+        while prog.reaches.get(ri) |rc| {
+            a64_ldr_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_reach_active_mask);
+            let j_sk = a64_tbz(var sr, var a, jit_r_t2, cast<u32>(rc.prop_idx), 0);
+            { let j_fix = a64_bl(var sr, var a, 0); reach_calls_at.push(var sr, j_fix); }
+            reach_calls_idx.push(var sr, ri);
+            let j_miss = a64_cbz(var sr, var a, 0, 0);
+            a64_load_i64(var sr, var a, jit_r_t0, rc.prop_idx);
+            { let j_fix = a64_b(var sr, var a, 0); reach_hit_fixups.push(var sr, j_fix); }
+            let after_r = a64_pos(a);
+            a64_patch_bcond(var a, j_miss, after_r);
+            a64_patch_tbz(var a, j_sk, after_r);
+            ri = ri + 1;
+        }
+        { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_no_rc, cur_p); }
+    }
+
+    a64_add_lsl(var sr, var a, jit_r_t3, jit_r_cand_ptr, jit_r_post_w, cand_shift);
+    { let cur_p = a64_pos(a); let _ = a64_b(var sr, var a, next_cand_pos - cur_p); }
+
+    var j_trunc2: i64 = -1;
+    var j_grow2: i64 = -1;
+    if key_mode == 2 {
+        { let cur_p = a64_pos(a); a64_patch_bcond(var a, j_sentinel, cur_p); }
+        a64_ldr_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_has_sentinel);
+        { let cur_p = a64_pos(a); let _ = a64_cbnz(var sr, var a, jit_r_t2, hit_dup_pos - cur_p); }
+        a64_ldr_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_max_states);
+        a64_cmp_reg(var sr, var a, jit_r_scount, jit_r_t2);
+        j_trunc2 = a64_bcond(var sr, var a, a64_cond_hs, 0);
+        a64_ldr_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_grow_limit);
+        a64_cmp_reg(var sr, var a, jit_r_scount, jit_r_t2);
+        j_grow2 = a64_bcond(var sr, var a, a64_cond_hs, 0);
+        a64_movz(var sr, var a, jit_r_t2, 1, 0);
+        a64_str_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_has_sentinel);
+        { let cur_p = a64_pos(a); let _ = a64_b(var sr, var a, insert_states_pos - cur_p); }
+    }
+
+    let hit_trunc_pos = a64_pos(a);
+    a64_patch_bcond(var a, j_trunc1, hit_trunc_pos);
+    if j_trunc2 >= 0 {
+        a64_patch_bcond(var a, j_trunc2, hit_trunc_pos);
+    }
+    a64_ldr_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_truncated);
+    { let cur_p = a64_pos(a); let _ = a64_cbnz(var sr, var a, jit_r_t2, next_cand_pos - cur_p); }
+    a64_movz(var sr, var a, jit_r_t2, 1, 0);
+    a64_str_uimm(var sr, var a, jit_r_t2, jit_r_ctx, jit_off_truncated);
+    a64_add_imm(var sr, var a, jit_r_post_w, jit_r_post_w, 1);
+    a64_movz(var sr, var a, 0, cast<u32>(jit_rc_truncated), 0);
+    { let j_fix = a64_b(var sr, var a, 0); epilogue_fixups.push(var sr, j_fix); }
+
+    let ret_done_pos = a64_pos(a);
+    a64_patch_bcond(var a, j_done_empty, ret_done_pos);
+    a64_movz(var sr, var a, jit_r_post_w, 0, 0);
+    a64_movz(var sr, var a, jit_r_clen, 0, 0);
+    a64_movz(var sr, var a, 0, cast<u32>(jit_rc_done), 0);
+    { let j_fix = a64_b(var sr, var a, 0); epilogue_fixups.push(var sr, j_fix); }
+
+    let ret_grow_pos = a64_pos(a);
+    a64_patch_bcond(var a, j_grow1, ret_grow_pos);
+    if j_grow2 >= 0 {
+        a64_patch_bcond(var a, j_grow2, ret_grow_pos);
+    }
+    a64_movz(var sr, var a, 0, cast<u32>(jit_rc_need_grow), 0);
+    { let j_fix = a64_b(var sr, var a, 0); epilogue_fixups.push(var sr, j_fix); }
+
+    let ret_inv_pos = a64_pos(a);
+    var ifi: i64 = 0;
+    while inv_fail_fixups.get(ifi) |at| {
+        a64_patch_b(var a, at, ret_inv_pos);
+        ifi = ifi + 1;
+    }
+    a64_sub_imm(var sr, var a, jit_r_t1, jit_r_scount, 1);
+    a64_str_uimm(var sr, var a, jit_r_t1, jit_r_ctx, jit_off_event_state_id);
+    a64_str_uimm(var sr, var a, jit_r_t0, jit_r_ctx, jit_off_event_conj_idx);
+    a64_str_uimm(var sr, var a, jit_r_has_step, jit_r_ctx, jit_off_event_action_idx);
+    a64_str_uimm(var sr, var a, jit_r_state_w, jit_r_ctx, jit_off_event_word);
+    a64_add_imm(var sr, var a, jit_r_post_w, jit_r_post_w, 1);
+    a64_movz(var sr, var a, 0, cast<u32>(jit_rc_inv_fail), 0);
+    { let j_fix = a64_b(var sr, var a, 0); epilogue_fixups.push(var sr, j_fix); }
+
+    let ret_reach_pos = a64_pos(a);
+    var rhi: i64 = 0;
+    while reach_hit_fixups.get(rhi) |at| {
+        a64_patch_b(var a, at, ret_reach_pos);
+        rhi = rhi + 1;
+    }
+    a64_sub_imm(var sr, var a, jit_r_t1, jit_r_scount, 1);
+    a64_str_uimm(var sr, var a, jit_r_t1, jit_r_ctx, jit_off_event_state_id);
+    a64_str_uimm(var sr, var a, jit_r_t0, jit_r_ctx, jit_off_event_conj_idx);
+    a64_str_uimm(var sr, var a, jit_r_state_w, jit_r_ctx, jit_off_event_word);
+    a64_add_imm(var sr, var a, jit_r_post_w, jit_r_post_w, 1);
+    a64_movz(var sr, var a, 0, cast<u32>(jit_rc_reach), 0);
+    { let j_fix = a64_b(var sr, var a, 0); epilogue_fixups.push(var sr, j_fix); }
+
+    let ret_cand_ov_pos = a64_pos(a);
+    var covi: i64 = 0;
+    while gf.cand_ov_bcond.get(covi) |at| {
+        a64_patch_bcond(var a, at, ret_cand_ov_pos);
+        covi = covi + 1;
+    }
+    a64_ldr_uimm(var sr, var a, jit_r_clen, a64_reg_sp, 0);
+    a64_movz(var sr, var a, jit_r_post_w, 0, 0);
+    a64_movz(var sr, var a, 0, cast<u32>(jit_rc_need_cand_grow), 0);
+    { let j_fix = a64_b(var sr, var a, 0); epilogue_fixups.push(var sr, j_fix); }
+
+    var conj_fn_pos = array::with_capacity<i64>(var sr, prog.conjuncts.len());
+    var cji: i64 = 0;
+    while prog.conjuncts.get(cji) |cj| {
+        conj_fn_pos.push(var sr, a64_pos(a));
+        if a.ok {
+            jit_compile_bc_range(var sr, prog, cj.code_start, cj.code_len, false, use_key32, compact_step, cand_16, need_deadlock, var a, var gf);
+        }
+        cji = cji + 1;
+    }
+    var cci: i64 = 0;
+    while conj_calls_at.get(cci) |at| {
+        if conj_calls_idx.get(cci) |idx| {
+            if conj_fn_pos.get(idx) |tgt| {
+                a64_patch_b(var a, at, tgt);
+            }
+        }
+        cci = cci + 1;
+    }
+
+    var reach_fn_pos = array::with_capacity<i64>(var sr, prog.reaches.len());
+    var rfi: i64 = 0;
+    while prog.reaches.get(rfi) |rc| {
+        reach_fn_pos.push(var sr, a64_pos(a));
+        if a.ok {
+            jit_compile_bc_range(var sr, prog, rc.code_start, rc.code_len, false, use_key32, compact_step, cand_16, need_deadlock, var a, var gf);
+        }
+        rfi = rfi + 1;
+    }
+    var rci: i64 = 0;
+    while reach_calls_at.get(rci) |at| {
+        if reach_calls_idx.get(rci) |idx| {
+            if reach_fn_pos.get(idx) |tgt| {
+                a64_patch_b(var a, at, tgt);
+            }
+        }
+        rci = rci + 1;
+    }
+
+    let bail_err_pos = a64_pos(a);
+    var bei: i64 = 0;
+    while gf.bail_err_b.get(bei) |at| {
+        a64_patch_b(var a, at, bail_err_pos);
+        bei = bei + 1;
+    }
+    bei = 0;
+    while gf.bail_err_bcond.get(bei) |at| {
+        a64_patch_bcond(var a, at, bail_err_pos);
+        bei = bei + 1;
+    }
+    a64_movz(var sr, var a, jit_r_t0, 1, 0);
+    a64_str_uimm(var sr, var a, jit_r_t0, jit_r_ctx, jit_off_bail_kind);
+    a64_movz(var sr, var a, jit_r_post_w, 0, 0);
+    a64_movz(var sr, var a, 0, cast<u32>(jit_rc_bailout), 0);
+    { let j_fix = a64_b(var sr, var a, 0); epilogue_fixups.push(var sr, j_fix); }
+
+    let bail_pack_pos = a64_pos(a);
+    var bpi: i64 = 0;
+    while gf.bail_pack_b.get(bpi) |at| {
+        a64_patch_b(var a, at, bail_pack_pos);
+        bpi = bpi + 1;
+    }
+    bpi = 0;
+    while gf.bail_pack_bcond.get(bpi) |at| {
+        a64_patch_bcond(var a, at, bail_pack_pos);
+        bpi = bpi + 1;
+    }
+    a64_movz(var sr, var a, jit_r_t0, 2, 0);
+    a64_str_uimm(var sr, var a, jit_r_t0, jit_r_ctx, jit_off_bail_kind);
+    a64_movz(var sr, var a, jit_r_post_w, 0, 0);
+    a64_movz(var sr, var a, 0, cast<u32>(jit_rc_bailout), 0);
+
+    let epilogue_pos = a64_pos(a);
+    if j_dl_ret >= 0 {
+        a64_patch_b(var a, j_dl_ret, epilogue_pos);
+    }
+    var epi: i64 = 0;
+    while epilogue_fixups.get(epi) |at| {
+        a64_patch_b(var a, at, epilogue_pos);
+        epi = epi + 1;
+    }
+    a64_str_uimm(var sr, var a, jit_r_qhead, jit_r_ctx, jit_off_qhead);
+    a64_str_uimm(var sr, var a, jit_r_scount, jit_r_ctx, jit_off_state_count);
+    a64_str_uimm(var sr, var a, jit_r_edges, jit_r_ctx, jit_off_total_edges);
+    a64_str_uimm(var sr, var a, jit_r_post_w, jit_r_ctx, jit_off_cand_pos);
+    a64_str_uimm(var sr, var a, jit_r_clen, jit_r_ctx, jit_off_cand_len);
+
+    a64_add_imm(var sr, var a, a64_reg_sp, a64_reg_sp, cast<u32>(local_bytes));
+    a64_ldp_off(var sr, var a, 19, 20, a64_reg_sp, 16);
+    a64_ldp_off(var sr, var a, 21, 22, a64_reg_sp, 32);
+    a64_ldp_off(var sr, var a, 23, 24, a64_reg_sp, 48);
+    a64_ldp_off(var sr, var a, 25, 26, a64_reg_sp, 64);
+    a64_ldp_off(var sr, var a, 27, 28, a64_reg_sp, 80);
+    a64_ldp_post(var sr, var a, a64_reg_fp, a64_reg_lr, a64_reg_sp, 96);
+    a64_ret(var sr, var a);
+
+    if !a.ok {
+        return empty;
+    }
+    var map_len: usize = 0;
+    let addr = jit_os_alloc_exec(a.code.as_slice(), var map_len);
+    if addr == 0 {
+        return empty;
+    }
+    return JitCode {
+        addr: addr,
+        map_len: map_len,
+        insn_count: a.code.len(),
+    };
+}
+
+fn jit_build_trace(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    bufs: JitBfsBufs,
+    var heap: ValHeap in out_r,
+    target_id: i64,
+) -> array::Array<TraceStep> in out_r {
+    var trace = array::new<TraceStep>(var out_r);
+    region tr_r(mem::page_backing()) {
+        var rev = array::new<i64>(var tr_r);
+        var need_env = false;
+        var cur = target_id;
+        while cur >= 0 {
+            rev.push(var tr_r, cur);
+            let pid = jit_buf_get_parent_id(bufs, cur);
+            if pid == empty_u32 {
+                cur = -1;
+            } else {
+                let code = jit_buf_get_parent_step(bufs, cur);
+                if code == step_reexec_u32 {
+                    need_env = true;
+                }
+                cur = cast<i64>(pid);
+            }
+        }
+        let nslots = prog.layout.total_slots;
+        let pack_meta = prog.pack_meta.as_slice();
+        let pack_mask = prog.pack_mask.as_slice();
+        let pack_min = prog.pack_min.as_slice();
+        var prev_buf = array::with_capacity<i64>(var tr_r, nslots);
+        var cur_buf = array::with_capacity<i64>(var tr_r, nslots);
+        var si: i64 = 0;
+        while si < nslots {
+            prev_buf.push(var tr_r, 0);
+            cur_buf.push(var tr_r, 0);
+            si = si + 1;
+        }
+        var idx = rev.len() - 1;
+        if need_env {
+            let env = build_packed_env(var tr_r, spec, prog.layout, const_vals, mutant_idx);
+            while idx >= 0 {
+                if rev.get(idx) |nid| {
+                    let c_mut = cur_buf.as_mut_slice();
+                    bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, jit_buf_get_state(bufs, nid), var c_mut);
+                    let mat_vals = materialize_packed_state_to_heap(var out_r, var tr_r, prog.layout, c_mut, var heap);
+                    let pid = jit_buf_get_parent_id(bufs, nid);
+                    var lbl = string::new(var out_r);
+                    if pid == empty_u32 {
+                        lbl.append_bytes(var out_r, "init");
+                    } else {
+                        let code = jit_buf_get_parent_step(bufs, nid);
+                        if code != step_reexec_u32 {
+                            lbl = format_step_label_from_code(var out_r, var tr_r, spec, mutant_idx, action_ov_idx, action_pdoms, heap, code);
+                        } else {
+                            let p_mut = prev_buf.as_mut_slice();
+                            bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, jit_buf_get_state(bufs, cast<i64>(pid)), var p_mut);
+                            lbl = reexec_find_step_label_packed(var out_r, var tr_r, spec, prog.layout, env, mutant_idx, action_ov_idx, action_pdoms, heap, p_mut, c_mut);
+                        }
+                    }
+                    let ts = TraceStep { action_label: move lbl, vals: move mat_vals };
+                    trace.push(var out_r, move ts);
+                }
+                idx = idx - 1;
+            }
+        } else {
+            while idx >= 0 {
+                if rev.get(idx) |nid| {
+                    let c_mut = cur_buf.as_mut_slice();
+                    bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, jit_buf_get_state(bufs, nid), var c_mut);
+                    let mat_vals = materialize_packed_state_to_heap(var out_r, var tr_r, prog.layout, c_mut, var heap);
+                    let pid = jit_buf_get_parent_id(bufs, nid);
+                    var lbl = string::new(var out_r);
+                    if pid == empty_u32 {
+                        lbl.append_bytes(var out_r, "init");
+                    } else {
+                        let code = jit_buf_get_parent_step(bufs, nid);
+                        lbl = format_step_label_from_code(var out_r, var tr_r, spec, mutant_idx, action_ov_idx, action_pdoms, heap, code);
+                    }
+                    let ts = TraceStep { action_label: move lbl, vals: move mat_vals };
+                    trace.push(var out_r, move ts);
+                }
+                idx = idx - 1;
+            }
+        }
+    }
+    return move trace;
+}
+
+fn jit_check_state_action_conjuncts(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    bufs: JitBfsBufs,
+    state_slots: []i64,
+    state_id: i64,
+    cc_start: i64,
+    cc_len: i64,
+    var inv_regs: []i64,
+    var inv_passed: []bool,
+    var active_invs: i64,
+    var heap: ValHeap in out_r,
+    var inv_results: array::Array<InvExploreResult> in out_r,
+    var bail_kind: i64,
+) -> void {
+    let code_op = prog.code_op.as_slice();
+    let code_imm = prog.code_imm.as_slice();
+    let schemas = prog.layout.map_schemas.as_slice();
+    let conjs = prog.conjuncts.as_slice();
+    let act_conjs = prog.action_conjuncts.as_slice();
+    var pos = cc_start;
+    let end = cc_start + cc_len;
+    while pos < end and bail_kind == 0 {
+        let cj = conjs[act_conjs[pos]];
+        if inv_passed[cj.inv_idx] {
+            let holds = bc_eval_bool(code_op, code_imm, schemas, prog.set_base, state_slots, state_slots, var inv_regs, cj.code_start, var bail_kind);
+            if bail_kind != 0 {
+                return;
+            }
+            if !holds {
+                inv_passed[cj.inv_idx] = false;
+                active_invs = active_invs - 1;
+                let tr = jit_build_trace(var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms, bufs, var heap, state_id);
+                if inv_results.at_mut(cj.inv_idx) |var ir| {
+                    ir.passed = false;
+                    ir.trace = move tr;
+                }
+            }
+        }
+        pos = pos + 1;
+    }
+}
+
+fn jit_check_state_reaches(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    bufs: JitBfsBufs,
+    state_slots: []i64,
+    state_id: i64,
+    var inv_regs: []i64,
+    var reach_done: []bool,
+    var active_reaches: i64,
+    var heap: ValHeap in out_r,
+    var reach_results: array::Array<ReachResult> in out_r,
+    var bail_kind: i64,
+) -> void {
+    let code_op = prog.code_op.as_slice();
+    let code_imm = prog.code_imm.as_slice();
+    let schemas = prog.layout.map_schemas.as_slice();
+    let rcs = prog.reaches.as_slice();
+    let nrc = prog.reaches.len();
+    var ri: i64 = 0;
+    while ri < nrc and bail_kind == 0 {
+        let rc = rcs[ri];
+        if !reach_done[rc.prop_idx] {
+            let hit = bc_eval_bool(code_op, code_imm, schemas, prog.set_base, state_slots, state_slots, var inv_regs, rc.code_start, var bail_kind);
+            if bail_kind != 0 {
+                return;
+            }
+            if hit {
+                reach_done[rc.prop_idx] = true;
+                active_reaches = active_reaches - 1;
+                let tr = jit_build_trace(var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms, bufs, var heap, state_id);
+                let depth_val = tr.len() - 1;
+                if reach_results.at_mut(rc.prop_idx) |var rr| {
+                    rr.reached = true;
+                    rr.depth = depth_val;
+                    rr.trace = move tr;
+                }
+            }
+        }
+        ri = ri + 1;
+    }
+}
+
+fn jit_build_inv_mask(spec: ast::Spec, inv_passed: []bool) -> u64 {
+    var mask: u64 = 0;
+    var ii: i64 = 0;
+    while spec.invariants.at(ii) |inv| {
+        if !inv.has_prime and ii < 64 and inv_passed[ii] {
+            mask = mask | (cast<u64>(1) << cast<u64>(ii));
+        }
+        ii = ii + 1;
+    }
+    return mask;
+}
+
+fn jit_build_reach_mask(spec: ast::Spec, reach_done: []bool) -> u64 {
+    var mask: u64 = 0;
+    var ri: i64 = 0;
+    let nrc = spec.reaches.len();
+    while ri < nrc and ri < 64 {
+        if !reach_done[ri] {
+            mask = mask | (cast<u64>(1) << cast<u64>(ri));
+        }
+        ri = ri + 1;
+    }
+    return mask;
+}
+
+fn run_jit_bfs_1w(
+    var out_r: mem::Region,
+    spec: ast::Spec,
+    prog: BcProgram,
+    const_vals: array::Array<i64>,
+    mutant_idx: i64,
+    action_ov_idx: array::Array<i64>,
+    action_pdoms: array::Array<ActionParamDomains>,
+    need_deadlock: bool,
+    tables: PackedTables,
+    qhead_in: i64,
+    var inv_slots: []i64,
+    var inv_regs: []i64,
+    var inv_passed: []bool,
+    var reach_done: []bool,
+    var active_invs: i64,
+    var active_reaches: i64,
+    var total_edges: i64,
+    var truncated: bool,
+    var bail_kind: i64,
+    var jit_compiled: bool,
+    var jit_distinct_states: i64,
+    var jit_deadlock_id: i64,
+    var jit_deadlock_trace: array::Array<TraceStep> in out_r,
+    var heap: ValHeap in out_r,
+    var inv_results: array::Array<InvExploreResult> in out_r,
+    var reach_results: array::Array<ReachResult> in out_r,
+) -> void {
+    jit_compiled = false;
+    if !jit_arm64_supported() {
+        return;
+    }
+    let key_mode = jit_compute_key_mode(prog.layout);
+    let compact_step = jit_check_compact_steps(prog, action_pdoms);
+    let cand_16 = key_mode == 0 and compact_step;
+    let cand_stride: i64 = if cand_16 { 16 } else { 32 };
+    var jc = JitCode { addr: 0, map_len: 0, insn_count: 0 };
+    region compile_r(mem::page_backing()) {
+        jc = compile_bc_jit_arm64(var compile_r, prog, spec.invariants.len(), need_deadlock, key_mode, compact_step, cand_16);
+    }
+    if jc.addr == 0 {
+        return;
+    }
+    defer jit_code_deinit(var jc);
+
+    let max_states_eff = if spec.explore_max_states < max_state_id_u32 {
+        spec.explore_max_states
+    } else {
+        max_state_id_u32
+    };
+
+    var bufs = jit_bufs_empty(key_mode, cand_stride);
+    if !jit_bufs_init_from_table1(var bufs, tables.tbl1, max_states_eff) {
+        return;
+    }
+    defer jit_bufs_deinit(var bufs);
+
+    jit_compiled = true;
+
+    var first_dl: i64 = -1;
+    if need_deadlock {
+        var u: i64 = 0;
+        while u < qhead_in {
+            if !bitflags_get(tables.enabled_bits, u) {
+                first_dl = u;
+                break;
+            }
+            u = u + 1;
+        }
+    }
+
+    var ptable_addr: usize = 0;
+    if prog.param_table.len() > 0 {
+        let pview = prog.param_table.as_slice();
+        ptable_addr = unsafe int_from_ptr<usize>(ptr_of(pview));
+    }
+
+    var ctx = [32]u64{};
+    ctx[jit_ctx_ht_ptr] = cast<u64>(bufs.ht_addr);
+    ctx[jit_ctx_ht_mask] = bufs.ht_mask;
+    ctx[jit_ctx_states_ptr] = cast<u64>(bufs.states_addr);
+    ctx[jit_ctx_parent_id_ptr] = cast<u64>(bufs.parent_id_addr);
+    ctx[jit_ctx_parent_step_ptr] = cast<u64>(bufs.parent_step_addr);
+    ctx[jit_ctx_cand_ptr] = cast<u64>(bufs.cand_addr);
+    ctx[jit_ctx_cand_cap] = cast<u64>(bufs.cand_cap);
+    ctx[jit_ctx_param_table_ptr] = cast<u64>(ptable_addr);
+    ctx[jit_ctx_qhead] = cast<u64>(qhead_in);
+    ctx[jit_ctx_state_count] = cast<u64>(bufs.state_count);
+    ctx[jit_ctx_total_edges] = cast<u64>(total_edges);
+    ctx[jit_ctx_grow_limit] = cast<u64>(jit_bufs_grow_limit(bufs));
+    ctx[jit_ctx_max_states] = cast<u64>(max_states_eff);
+    ctx[jit_ctx_cand_pos] = 0;
+    ctx[jit_ctx_cand_len] = 0;
+    ctx[jit_ctx_inv_active_mask] = jit_build_inv_mask(spec, inv_passed);
+    ctx[jit_ctx_reach_active_mask] = jit_build_reach_mask(spec, reach_done);
+    ctx[jit_ctx_first_deadlock_id] = cast<u64>(first_dl);
+    ctx[jit_ctx_truncated] = if truncated { 1 } else { 0 };
+    ctx[jit_ctx_has_sentinel] = if bufs.has_sentinel { 1 } else { 0 };
+    ctx[jit_ctx_event_state_id] = 0;
+    ctx[jit_ctx_event_conj_idx] = 0;
+    ctx[jit_ctx_event_action_idx] = 0;
+    ctx[jit_ctx_event_word] = 0;
+    ctx[jit_ctx_bail_kind] = 0;
+    ctx[jit_ctx_ht_shift] = bufs.ht_shift;
+
+    let pack_meta = prog.pack_meta.as_slice();
+    let pack_mask = prog.pack_mask.as_slice();
+    let pack_min = prog.pack_min.as_slice();
+    let acts = prog.actions.as_slice();
+    let nslots = prog.layout.total_slots;
+
+    while true {
+        var rc: i64 = 0;
+        {
+            let ctx_view = ctx.as_mut_slice();
+            rc = jit_os_invoke(jc.addr, mut_ptr_of(ctx_view));
+        }
+        bufs.state_count = cast<i64>(ctx[jit_ctx_state_count]);
+        bufs.has_sentinel = ctx[jit_ctx_has_sentinel] != 0;
+        if rc == jit_rc_done {
+            break;
+        }
+        if rc == jit_rc_need_grow {
+            if !jit_bufs_grow(var bufs, max_states_eff) {
+                bail_kind = 1;
+                return;
+            }
+            jit_bufs_rehash_cand_pos(bufs, cast<i64>(ctx[jit_ctx_cand_pos]), cast<i64>(ctx[jit_ctx_cand_len]));
+            ctx[jit_ctx_ht_ptr] = cast<u64>(bufs.ht_addr);
+            ctx[jit_ctx_ht_mask] = bufs.ht_mask;
+            ctx[jit_ctx_ht_shift] = bufs.ht_shift;
+            ctx[jit_ctx_states_ptr] = cast<u64>(bufs.states_addr);
+            ctx[jit_ctx_parent_id_ptr] = cast<u64>(bufs.parent_id_addr);
+            ctx[jit_ctx_parent_step_ptr] = cast<u64>(bufs.parent_step_addr);
+            ctx[jit_ctx_grow_limit] = cast<u64>(jit_bufs_grow_limit(bufs));
+            continue;
+        }
+        if rc == jit_rc_need_cand_grow {
+            if !jit_bufs_grow_cand(var bufs) {
+                bail_kind = 1;
+                return;
+            }
+            ctx[jit_ctx_cand_ptr] = cast<u64>(bufs.cand_addr);
+            ctx[jit_ctx_cand_cap] = cast<u64>(bufs.cand_cap);
+            continue;
+        }
+        if rc == jit_rc_inv_fail {
+            let sid = cast<i64>(ctx[jit_ctx_event_state_id]);
+            let ai = cast<i64>(ctx[jit_ctx_event_action_idx]);
+            let ev_word = ctx[jit_ctx_event_word];
+            let act = acts[ai];
+            bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, ev_word, var inv_slots);
+            jit_check_state_action_conjuncts(
+                var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                bufs, inv_slots, sid, act.check_conj_start, act.check_conj_len,
+                var inv_regs, var inv_passed, var active_invs, var heap, var inv_results, var bail_kind,
+            );
+            if bail_kind != 0 {
+                return;
+            }
+            if active_reaches > 0 {
+                jit_check_state_reaches(
+                    var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                    bufs, inv_slots, sid,
+                    var inv_regs, var reach_done, var active_reaches, var heap, var reach_results, var bail_kind,
+                );
+                if bail_kind != 0 {
+                    return;
+                }
+            }
+            ctx[jit_ctx_inv_active_mask] = jit_build_inv_mask(spec, inv_passed);
+            ctx[jit_ctx_reach_active_mask] = jit_build_reach_mask(spec, reach_done);
+            continue;
+        }
+        if rc == jit_rc_reach {
+            let sid = cast<i64>(ctx[jit_ctx_event_state_id]);
+            let ev_word = ctx[jit_ctx_event_word];
+            bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, ev_word, var inv_slots);
+            jit_check_state_reaches(
+                var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                bufs, inv_slots, sid,
+                var inv_regs, var reach_done, var active_reaches, var heap, var reach_results, var bail_kind,
+            );
+            if bail_kind != 0 {
+                return;
+            }
+            ctx[jit_ctx_reach_active_mask] = jit_build_reach_mask(spec, reach_done);
+            continue;
+        }
+        if rc == jit_rc_deadlock {
+            continue;
+        }
+        if rc == jit_rc_truncated {
+            truncated = true;
+            continue;
+        }
+        let bk = cast<i64>(ctx[jit_ctx_bail_kind]);
+        bail_kind = if bk == 2 { 2 } else { 1 };
+        return;
+    }
+
+    jit_distinct_states = cast<i64>(ctx[jit_ctx_state_count]);
+    total_edges = cast<i64>(ctx[jit_ctx_total_edges]);
+    truncated = truncated or ctx[jit_ctx_truncated] != 0;
+    jit_deadlock_id = cast<i64>(ctx[jit_ctx_first_deadlock_id]);
+    if need_deadlock and jit_deadlock_id >= 0 {
+        jit_deadlock_trace = jit_build_trace(
+            var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+            bufs, var heap, jit_deadlock_id,
+        );
+    }
+}

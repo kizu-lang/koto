@@ -175,8 +175,10 @@ pub struct ExploreDiag {
     pub report: ExploreReport,
     pub used_packed: bool,
     pub used_bc: bool,
+    pub used_jit: bool,
     pub fell_back: bool,
     pub bc_fell_back: bool,
+    pub jit_fell_back: bool,
     pub layout_words: i64,
 }
 
@@ -6373,6 +6375,7 @@ fn run_bfs_core_diag(
 ) -> ExploreDiag {
     if !opts.force_generic {
         var bc_fell_back = false;
+        var jit_fell_back = false;
         if !opts.disable_bc {
             let bc_out = run_bfs_bc(var r, spec, mutant_idx, opts, stop_on_fail_invs);
             if !bc_out.fell_back {
@@ -6380,22 +6383,66 @@ fn run_bfs_core_diag(
                     report: move bc_out.report,
                     used_packed: true,
                     used_bc: true,
+                    used_jit: bc_out.used_jit,
                     fell_back: false,
                     bc_fell_back: false,
+                    jit_fell_back: false,
                     layout_words: bc_out.layout_words,
                 };
             }
-            bc_fell_back = bc_out.bc_compiled;
-            if bc_out.bail_to_generic {
-                let rep = run_bfs_generic(var r, spec, mutant_idx, opts, stop_on_fail_invs);
-                return ExploreDiag {
-                    report: move rep,
-                    used_packed: false,
-                    used_bc: false,
-                    fell_back: bc_out.layout_supported,
-                    bc_fell_back: bc_fell_back,
-                    layout_words: 0,
+            if bc_out.jit_fell_back {
+                jit_fell_back = true;
+                let no_jit_opts = ExploreOptions {
+                    record_graph: opts.record_graph,
+                    max_graph_nodes: opts.max_graph_nodes,
+                    max_graph_edges: opts.max_graph_edges,
+                    force_generic: opts.force_generic,
+                    disable_bc: false,
+                    disable_jit: true,
+                    jit_threshold: opts.jit_threshold,
                 };
+                let retry_out = run_bfs_bc(var r, spec, mutant_idx, no_jit_opts, stop_on_fail_invs);
+                if !retry_out.fell_back {
+                    return ExploreDiag {
+                        report: move retry_out.report,
+                        used_packed: true,
+                        used_bc: true,
+                        used_jit: false,
+                        fell_back: false,
+                        bc_fell_back: false,
+                        jit_fell_back: true,
+                        layout_words: retry_out.layout_words,
+                    };
+                }
+                bc_fell_back = retry_out.bc_compiled;
+                if retry_out.bail_to_generic {
+                    let rep = run_bfs_generic(var r, spec, mutant_idx, opts, stop_on_fail_invs);
+                    return ExploreDiag {
+                        report: move rep,
+                        used_packed: false,
+                        used_bc: false,
+                        used_jit: false,
+                        fell_back: retry_out.layout_supported,
+                        bc_fell_back: bc_fell_back,
+                        jit_fell_back: true,
+                        layout_words: 0,
+                    };
+                }
+            } else {
+                bc_fell_back = bc_out.bc_compiled;
+                if bc_out.bail_to_generic {
+                    let rep = run_bfs_generic(var r, spec, mutant_idx, opts, stop_on_fail_invs);
+                    return ExploreDiag {
+                        report: move rep,
+                        used_packed: false,
+                        used_bc: false,
+                        used_jit: false,
+                        fell_back: bc_out.layout_supported,
+                        bc_fell_back: bc_fell_back,
+                        jit_fell_back: false,
+                        layout_words: 0,
+                    };
+                }
             }
         }
         let out = run_bfs_packed(var r, spec, mutant_idx, opts, stop_on_fail_invs);
@@ -6404,8 +6451,10 @@ fn run_bfs_core_diag(
                 report: move out.report,
                 used_packed: true,
                 used_bc: false,
+                used_jit: false,
                 fell_back: false,
                 bc_fell_back: bc_fell_back,
+                jit_fell_back: jit_fell_back,
                 layout_words: out.layout_words,
             };
         }
@@ -6414,8 +6463,10 @@ fn run_bfs_core_diag(
             report: move rep,
             used_packed: false,
             used_bc: false,
+            used_jit: false,
             fell_back: out.layout_supported,
             bc_fell_back: bc_fell_back,
+            jit_fell_back: jit_fell_back,
             layout_words: 0,
         };
     }
@@ -6424,8 +6475,10 @@ fn run_bfs_core_diag(
         report: move rep,
         used_packed: false,
         used_bc: false,
+        used_jit: false,
         fell_back: false,
         bc_fell_back: false,
+        jit_fell_back: false,
         layout_words: 0,
     };
 }
@@ -6447,6 +6500,8 @@ fn run_single_mutant_core(
     mi: i64,
     force_generic: bool,
     disable_bc: bool,
+    disable_jit: bool,
+    jit_threshold: i64,
     var out_eval_err: bool,
     var out_eval_err_msg: string::String in r,
 ) -> MutantResult in r {
@@ -6489,6 +6544,8 @@ fn run_single_mutant_core(
                 max_graph_edges: 0,
                 force_generic: force_generic,
                 disable_bc: disable_bc,
+                disable_jit: disable_jit,
+                jit_threshold: jit_threshold,
             };
             let mrep = run_bfs_core(var mut_r, spec, mi, mopts, stop_invs);
             states_explored = mrep.distinct_states;
@@ -6621,7 +6678,7 @@ pub fn explore_base(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
 pub fn explore_single_mutant(var r: mem::Region, spec: ast::Spec, mutant_idx: i64) -> MutantResult {
     var dummy_err = false;
     var dummy_msg = string::new(var r);
-    return run_single_mutant_core(var r, spec, mutant_idx, false, false, var dummy_err, var dummy_msg);
+    return run_single_mutant_core(var r, spec, mutant_idx, false, false, false, 64, var dummy_err, var dummy_msg);
 }
 
 pub fn explore_with_options(var r: mem::Region, spec: ast::Spec, opts: ExploreOptions) -> ExploreReport {
@@ -6629,11 +6686,19 @@ pub fn explore_with_options(var r: mem::Region, spec: ast::Spec, opts: ExploreOp
     var report = run_bfs_core(var r, spec, -1, opts, empty_stops);
     var mi: i64 = 0;
     while mi < spec.mutants.len() {
-        let mres = run_single_mutant_core(var r, spec, mi, opts.force_generic, opts.disable_bc, var report.eval_error, var report.eval_error_msg);
+        let mres = run_single_mutant_core(var r, spec, mi, opts.force_generic, opts.disable_bc, opts.disable_jit, opts.jit_threshold, var report.eval_error, var report.eval_error_msg);
         report.mutant_results.push(var r, move mres);
         mi = mi + 1;
     }
     return move report;
+}
+
+pub fn explore_jit_forced(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
+    return explore_with_options(var r, spec, jit_force_explore_options());
+}
+
+pub fn explore_bc_v2(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
+    return explore_with_options(var r, spec, bc_v2_explore_options());
 }
 
 pub fn explore_packed_v1(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
@@ -6647,6 +6712,8 @@ pub fn explore_generic(var r: mem::Region, spec: ast::Spec) -> ExploreReport {
         max_graph_edges: 0,
         force_generic: true,
         disable_bc: true,
+        disable_jit: true,
+        jit_threshold: 64,
     };
     return explore_with_options(var r, spec, opts);
 }

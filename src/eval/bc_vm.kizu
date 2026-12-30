@@ -1012,12 +1012,27 @@ fn bc_check_state_reaches(
     }
 }
 
+fn clone_trace_steps(var out_r: mem::Region, src: array::Array<TraceStep>) -> array::Array<TraceStep> in out_r {
+    var out = array::with_capacity<TraceStep>(var out_r, src.len());
+    var i: i64 = 0;
+    while src.at(i) |ts| {
+        let cp = TraceStep {
+            action_label: string::from_bytes(var out_r, ts.action_label.as_bytes()),
+            vals: copy_vals(var out_r, ts.vals),
+        };
+        out.push(var out_r, move cp);
+        i = i + 1;
+    }
+    return move out;
+}
+
 fn run_bc_bfs_fast_1w(
     var out_r: mem::Region,
     spec: ast::Spec,
     prog: BcProgram,
     const_vals: array::Array<i64>,
     mutant_idx: i64,
+    opts: ExploreOptions,
     action_ov_idx: array::Array<i64>,
     action_pdoms: array::Array<ActionParamDomains>,
     need_deadlock: bool,
@@ -1033,6 +1048,11 @@ fn run_bc_bfs_fast_1w(
     var total_edges: i64,
     var truncated: bool,
     var bail_kind: i64,
+    var used_jit: bool,
+    var jit_fell_back: bool,
+    var jit_distinct_states: i64,
+    var jit_deadlock_id: i64,
+    var jit_deadlock_trace: array::Array<TraceStep> in out_r,
     var heap: ValHeap in out_r,
     var inv_results: array::Array<InvExploreResult> in out_r,
     var reach_results: array::Array<ReachResult> in out_r,
@@ -1048,11 +1068,31 @@ fn run_bc_bfs_fast_1w(
     let max_states = spec.explore_max_states;
 
     var qhead: i64 = 0;
+    var jit_tried = false;
 
     while bail_kind == 0 {
         let total_now = tables.tbl1.states.len();
         if qhead >= total_now {
             break;
+        }
+        if !opts.disable_jit and !jit_tried and total_now >= opts.jit_threshold and jit_arm64_supported() {
+            jit_tried = true;
+            var jit_compiled = false;
+            run_jit_bfs_1w(
+                var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                need_deadlock, tables, qhead, var inv_slots, var inv_regs, var inv_passed, var reach_done,
+                var active_invs, var active_reaches, var total_edges, var truncated, var bail_kind,
+                var jit_compiled, var jit_distinct_states, var jit_deadlock_id, var jit_deadlock_trace,
+                var heap, var inv_results, var reach_results,
+            );
+            if jit_compiled {
+                if bail_kind != 0 {
+                    jit_fell_back = true;
+                } else {
+                    used_jit = true;
+                }
+                return;
+            }
         }
         let cur_id = qhead;
         qhead = qhead + 1;
@@ -2091,6 +2131,8 @@ fn check_single_liveness_bc(
 struct BcBfsOutcome {
     layout_supported: bool,
     bc_compiled: bool,
+    used_jit: bool,
+    jit_fell_back: bool,
     fell_back: bool,
     bail_to_generic: bool,
     layout_words: i64,
@@ -2101,12 +2143,15 @@ fn empty_bc_outcome(
     var r: mem::Region,
     layout_supported: bool,
     bc_compiled: bool,
+    jit_fell_back: bool,
     fell_back: bool,
     bail_to_generic: bool,
 ) -> BcBfsOutcome {
     return BcBfsOutcome {
         layout_supported: layout_supported,
         bc_compiled: bc_compiled,
+        used_jit: false,
+        jit_fell_back: jit_fell_back,
         fell_back: fell_back,
         bail_to_generic: bail_to_generic,
         layout_words: 0,
@@ -2139,6 +2184,8 @@ fn run_bfs_bc(
     var bail_to_generic = false;
     var layout_supported = false;
     var bc_compiled = false;
+    var used_jit = false;
+    var jit_fell_back = false;
     var out_layout_words: i64 = 0;
 
     var heap = new_val_heap(var r);
@@ -2406,6 +2453,9 @@ fn run_bfs_bc(
                     }
 
                     let init_count = if is_1w { tables.tbl1.states.len() } else { tables.tblw.count };
+                    var jit_distinct_states: i64 = 0;
+                    var jit_deadlock_id: i64 = -1;
+                    var jit_deadlock_trace = array::new<TraceStep>(var r);
 
                     if bail_kind == 0 and !stop_now {
                         let cw_m = cur_words_arr.as_mut_slice();
@@ -2418,10 +2468,12 @@ fn run_bfs_bc(
                         let rdone_m = reach_done_arr.as_mut_slice();
                         if use_fast_1w {
                             run_bc_bfs_fast_1w(
-                                var r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                                var r, spec, prog, const_vals, mutant_idx, opts, action_ov_idx, action_pdoms,
                                 need_deadlock, var tables, var pre_m, var post_m, var regs_m, var iregs_m,
                                 var ipass_m, var rdone_m, var active_invs, var active_reaches,
-                                var total_edges, var truncated, var bail_kind, var heap, var inv_results, var reach_results,
+                                var total_edges, var truncated, var bail_kind,
+                                var used_jit, var jit_fell_back, var jit_distinct_states, var jit_deadlock_id, var jit_deadlock_trace,
+                                var heap, var inv_results, var reach_results,
                             );
                         } else {
                             run_bc_bfs_general(
@@ -2439,7 +2491,13 @@ fn run_bfs_bc(
                         fell_back = true;
                         bail_to_generic = bail_kind == 2;
                     } else {
-                        distinct_states = if is_1w { tables.tbl1.states.len() } else { tables.tblw.count };
+                        distinct_states = if used_jit {
+                            jit_distinct_states
+                        } else if is_1w {
+                            tables.tbl1.states.len()
+                        } else {
+                            tables.tblw.count
+                        };
                         if distinct_states == 0 {
                             var li: i64 = 0;
                             while spec.liveness.at(li) |lv| {
@@ -2459,16 +2517,24 @@ fn run_bfs_bc(
                             var li: i64 = 0;
                             while spec.liveness.at(li) |lv| {
                                 var dead_u: i64 = -1;
-                                var u: i64 = 0;
-                                while u < distinct_states {
-                                    if !bitflags_get(tables.enabled_bits, u) {
-                                        dead_u = u;
-                                        break;
+                                if used_jit {
+                                    dead_u = jit_deadlock_id;
+                                } else {
+                                    var u: i64 = 0;
+                                    while u < distinct_states {
+                                        if !bitflags_get(tables.enabled_bits, u) {
+                                            dead_u = u;
+                                            break;
+                                        }
+                                        u = u + 1;
                                     }
-                                    u = u + 1;
                                 }
                                 if dead_u >= 0 {
-                                    let tr = bc_build_trace(var r, spec, prog.layout, const_vals, mutant_idx, action_ov_idx, action_pdoms, tables.tbl1, tables.tblw, var heap, dead_u);
+                                    let tr = if used_jit {
+                                        clone_trace_steps(var r, jit_deadlock_trace)
+                                    } else {
+                                        bc_build_trace(var r, spec, prog.layout, const_vals, mutant_idx, action_ov_idx, action_pdoms, tables.tbl1, tables.tblw, var heap, dead_u)
+                                    };
                                     let lres = LivenessResult {
                                         name: string::from_bytes(var r, lv.name.as_bytes()),
                                         passed: false,
@@ -2561,12 +2627,14 @@ fn run_bfs_bc(
     }
 
     if fell_back {
-        return empty_bc_outcome(var r, layout_supported, bc_compiled, true, bail_to_generic);
+        return empty_bc_outcome(var r, layout_supported, bc_compiled, jit_fell_back, true, bail_to_generic);
     }
 
     return BcBfsOutcome {
         layout_supported: layout_supported,
         bc_compiled: bc_compiled,
+        used_jit: used_jit,
+        jit_fell_back: jit_fell_back,
         fell_back: false,
         bail_to_generic: false,
         layout_words: out_layout_words,
