@@ -730,6 +730,9 @@ fn BigRat_from_int(var r: mem::Region, n: bigint::BigInt, one: bigint::BigInt) -
 }
 
 fn fc_widen_cap(var r: mem::Region, fc: FloatConsts, bits: i64) -> bigint::BigInt {
+    if bits <= 0 {
+        return bigint::big_pow2_u64(var r, 0);
+    }
     if bits == 128 {
         return bigint::big_clone(var r, fc.sqrt_scale);
     }
@@ -1173,17 +1176,22 @@ fn floor_log2_u64(v: u64) -> i64 {
 
 fn approx_log2_scaled(b: bigint::BigInt) -> i64 {
     let len = b.limbs.len();
-    if len == 0 {
+    if len <= 0 {
         return 0;
     }
     if len == 1 {
-        let top = cast<u64>(b.limbs.get_or_panic(0));
-        return floor_log2_u64(top) * 1048576;
+        if b.limbs.get(0) |l0| {
+            return floor_log2_u64(cast<u64>(l0)) * 1048576;
+        }
+        return 0;
     }
-    let hi = cast<u64>(b.limbs.get_or_panic(len - 1));
-    let lo = cast<u64>(b.limbs.get_or_panic(len - 2));
-    let two_limbs = hi * 1000000000 + lo;
-    return floor_log2_u64(two_limbs) * 1048576 + (len - 2) * 31349645;
+    if b.limbs.get(len - 1) |hi_l| {
+        if b.limbs.get(len - 2) |lo_l| {
+            let two_limbs = cast<u64>(hi_l) * 1000000000 + cast<u64>(lo_l);
+            return floor_log2_u64(two_limbs) * 1048576 + (len - 2) * 31349645;
+        }
+    }
+    return 0;
 }
 
 fn widen_rat_with_cap(var r: mem::Region, move x: bigint::BigRat, bits: i64, cap_den: bigint::BigInt, round_up: bool) -> bigint::BigRat {
@@ -1199,7 +1207,15 @@ fn widen_rat_with_cap(var r: mem::Region, move x: bigint::BigRat, bits: i64, cap
     let fd = bigint::big_try_factor_2_5(x.den);
     if fd.ok {
         let num_len = x.num.limbs.len();
-        let top_num = cast<u64>(x.num.limbs.get_or_panic(num_len - 1));
+        if num_len <= 0 {
+            return move x;
+        }
+        var top_num: u64 = 0;
+        if x.num.limbs.get(num_len - 1) |tl| {
+            top_num = cast<u64>(tl);
+        } else {
+            return move x;
+        }
         let num_bits_lb = (num_len - 1) * 29 + floor_log2_u64(top_num);
         let max_num_drop = num_bits_lb - bits - 1;
         let den_bits_lb = fd.twos + (fd.fives * 232) / 100;
@@ -3077,14 +3093,24 @@ fn parse_primary(var r: mem::Region, var p: NumParser, var spec: NumSpec) -> i64
                     fail_parse(var r, var p, "unary builtin requires exactly 1 argument");
                     return 0;
                 }
-                return push_expr(var r, var spec, uop, 0, args.get_or_panic(0), -1, -1, "");
+                if args.get(0) |a0| {
+                    return push_expr(var r, var spec, uop, 0, a0, -1, -1, "");
+                }
+                fail_parse(var r, var p, "unary builtin missing argument");
+                return 0;
             }
             if builtin_binary_op(sb) |bop| {
                 if args.len() != 2 {
                     fail_parse(var r, var p, "binary builtin requires exactly 2 arguments");
                     return 0;
                 }
-                return push_expr(var r, var spec, bop, 0, args.get_or_panic(0), args.get_or_panic(1), -1, "");
+                if args.get(0) |a0| {
+                    if args.get(1) |a1| {
+                        return push_expr(var r, var spec, bop, 0, a0, a1, -1, "");
+                    }
+                }
+                fail_parse(var r, var p, "binary builtin missing argument");
+                return 0;
             }
             let start = spec.call_args.len();
             var ai: i64 = 0;
@@ -3812,11 +3838,18 @@ fn check_expr_type(var r: mem::Region, var spec: NumSpec, eid: i64, env: array::
     }
     var k: i64 = 0;
     while k < b {
-        let aid = spec.call_args.get_or_panic(a + k);
-        let ar = check_expr_type(var r, var spec, aid, env);
-        if !ar.ok { return move ar; }
-        if ar.ty != param_tys.get_or_panic(k) {
-            return type_err(var r, "argument type mismatch in call to ", nm.as_bytes());
+        if spec.call_args.get(a + k) |aid| {
+            let ar = check_expr_type(var r, var spec, aid, env);
+            if !ar.ok { return move ar; }
+            if param_tys.get(k) |pty| {
+                if ar.ty != pty {
+                    return type_err(var r, "argument type mismatch in call to ", nm.as_bytes());
+                }
+            } else {
+                return type_err(var r, "argument index out of range in call to ", nm.as_bytes());
+            }
+        } else {
+            return type_err(var r, "call argument index out of range in call to ", nm.as_bytes());
         }
         k = k + 1;
     }
@@ -3851,7 +3884,9 @@ fn collect_callees(var r: mem::Region, spec: NumSpec, eid: i64, var out: array::
             }
             var k: i64 = 0;
             while k < nd.b {
-                collect_callees(var r, spec, spec.call_args.get_or_panic(nd.a + k), var out);
+                if spec.call_args.get(nd.a + k) |aid| {
+                    collect_callees(var r, spec, aid, var out);
+                }
                 k = k + 1;
             }
         }
@@ -3859,7 +3894,15 @@ fn collect_callees(var r: mem::Region, spec: NumSpec, eid: i64, var out: array::
 }
 
 fn dfs_def_acyclic(var r: mem::Region, spec: NumSpec, didx: i64, var state: array::Array<i64>) -> bool {
-    let cur_st = state.get_or_panic(didx);
+    if didx < 0 or didx >= state.len() {
+        return false;
+    }
+    var cur_st: i64 = 0;
+    if state.get(didx) |st_val| {
+        cur_st = st_val;
+    } else {
+        return false;
+    }
     if cur_st == 1 {
         return false;
     }
@@ -4800,10 +4843,18 @@ fn read_iv6(var r: mem::Region, buf: []i64, base: i64) -> Interval {
 fn hash_rat_u64(q: bigint::BigRat) -> u64 {
     let nl = q.num.limbs.len();
     let dl = q.den.limbs.len();
-    let n0 = if nl > 0 { cast<u64>(q.num.limbs.get_or_panic(0)) } else { 0 };
-    let ntop = if nl > 1 { cast<u64>(q.num.limbs.get_or_panic(nl - 1)) } else { 0 };
-    let d0 = if dl > 0 { cast<u64>(q.den.limbs.get_or_panic(0)) } else { 0 };
-    let dtop = if dl > 1 { cast<u64>(q.den.limbs.get_or_panic(dl - 1)) } else { 0 };
+    var n0: u64 = 0;
+    var ntop: u64 = 0;
+    var d0: u64 = 0;
+    var dtop: u64 = 0;
+    if q.num.limbs.get(0) |v| { n0 = cast<u64>(v); }
+    if nl > 1 {
+        if q.num.limbs.get(nl - 1) |v| { ntop = cast<u64>(v); }
+    }
+    if q.den.limbs.get(0) |v| { d0 = cast<u64>(v); }
+    if dl > 1 {
+        if q.den.limbs.get(dl - 1) |v| { dtop = cast<u64>(v); }
+    }
     let sb: u64 = if q.num.neg { 7919 } else { 0 };
     let h = n0 * 1315423911 + ntop * 2654435761 + d0 * 97531 + dtop * 40503 + cast<u64>(nl) * 17 + cast<u64>(dl) * 31 + sb;
     return h ^ (h >> 13);
@@ -5476,7 +5527,7 @@ fn eval_ad(
         Call => {
             let didx = int_val;
             if spec.defs.at(didx) |d| {
-                if d.ret_ty != NumValType::Real {
+                if d.ret_ty != NumValType::Real or b != d.params.len() {
                     return non_smooth_ad(var r);
                 }
                 var cenv = array::with_capacity<AdBinding>(var r, d.params.len());
@@ -5486,13 +5537,18 @@ fn eval_ad(
                         if pm.ty != NumValType::Real {
                             return non_smooth_ad(var r);
                         }
-                        let aid = spec.call_args.get_or_panic(a + k);
-                        let aad = eval_ad(var r, spec, fc, var tc, aid, var env, nvars, widen_bits);
-                        if !aad.smooth {
+                        if spec.call_args.get(a + k) |aid| {
+                            let aad = eval_ad(var r, spec, fc, var tc, aid, var env, nvars, widen_bits);
+                            if !aad.smooth {
+                                return non_smooth_ad(var r);
+                            }
+                            let pnm = string::from_bytes(var r, pm.name.as_bytes());
+                            cenv.push(var r, AdBinding { name: move pnm, ad: move aad });
+                        } else {
                             return non_smooth_ad(var r);
                         }
-                        let pnm = string::from_bytes(var r, pm.name.as_bytes());
-                        cenv.push(var r, AdBinding { name: move pnm, ad: move aad });
+                    } else {
+                        return non_smooth_ad(var r);
                     }
                     k = k + 1;
                 }
@@ -5847,28 +5903,36 @@ fn eval_real_expr(
         Call => {
             let didx = int_val;
             if spec.defs.at(didx) |d| {
+                if b != d.params.len() {
+                    return iv_err(var r, false, "argument count mismatch in call");
+                }
                 var cenv = array::with_capacity<ValBinding>(var r, d.params.len());
                 var k: i64 = 0;
                 while k < b {
-                    let aid = spec.call_args.get_or_panic(a + k);
-                    if d.params.at(k) |pm| {
-                        let pnm = string::from_bytes(var r, pm.name.as_bytes());
-                        if pm.ty == NumValType::Bool {
-                            let br = eval_bool_expr(var r, spec, fc, var tc, aid, var env, thm_vars, top_box, use_top_ad, widen_bits);
-                            if br.val == Kleene::DomainError {
-                                return iv_err_str(var r, br.definite_err, br.error_msg);
+                    if spec.call_args.get(a + k) |aid| {
+                        if d.params.at(k) |pm| {
+                            let pnm = string::from_bytes(var r, pm.name.as_bytes());
+                            if pm.ty == NumValType::Bool {
+                                let br = eval_bool_expr(var r, spec, fc, var tc, aid, var env, thm_vars, top_box, use_top_ad, widen_bits);
+                                if br.val == Kleene::DomainError {
+                                    return iv_err_str(var r, br.definite_err, br.error_msg);
+                                }
+                                let z = bigint::rat_zero(var r);
+                                let zp = iv_point(var r, z);
+                                cenv.push(var r, ValBinding { name: move pnm, is_bool: true, bval: move br, ival: move zp });
+                            } else {
+                                let rr = eval_real_expr(var r, spec, fc, var tc, aid, var env, thm_vars, top_box, use_top_ad, widen_bits);
+                                if !rr.ok {
+                                    return move rr;
+                                }
+                                let bv = bool_ok(var r, Kleene::Unknown);
+                                cenv.push(var r, ValBinding { name: move pnm, is_bool: false, bval: move bv, ival: move rr.iv });
                             }
-                            let z = bigint::rat_zero(var r);
-                            let zp = iv_point(var r, z);
-                            cenv.push(var r, ValBinding { name: move pnm, is_bool: true, bval: move br, ival: move zp });
                         } else {
-                            let rr = eval_real_expr(var r, spec, fc, var tc, aid, var env, thm_vars, top_box, use_top_ad, widen_bits);
-                            if !rr.ok {
-                                return move rr;
-                            }
-                            let bv = bool_ok(var r, Kleene::Unknown);
-                            cenv.push(var r, ValBinding { name: move pnm, is_bool: false, bval: move bv, ival: move rr.iv });
+                            return iv_err(var r, false, "parameter index out of range in call");
                         }
+                    } else {
+                        return iv_err(var r, false, "call argument index out of range");
                     }
                     k = k + 1;
                 }
@@ -6184,7 +6248,11 @@ fn expr_can_be_smooth(spec: NumSpec, eid: i64) -> bool {
                 }
                 var k: i64 = 0;
                 while k < nd.b {
-                    if !expr_can_be_smooth(spec, spec.call_args.get_or_panic(nd.a + k)) {
+                    if spec.call_args.get(nd.a + k) |aid| {
+                        if !expr_can_be_smooth(spec, aid) {
+                            return false;
+                        }
+                    } else {
                         return false;
                     }
                     k = k + 1;
@@ -6310,7 +6378,7 @@ fn eval_ideal(
         Call => {
             let didx = int_val;
             if spec.defs.at(didx) |d| {
-                if d.ret_ty != NumValType::Real {
+                if d.ret_ty != NumValType::Real or b != d.params.len() {
                     return ideal_fail(var r);
                 }
                 var cenv = array::with_capacity<IdealBinding>(var r, d.params.len());
@@ -6320,13 +6388,18 @@ fn eval_ideal(
                         if pm.ty != NumValType::Real {
                             return ideal_fail(var r);
                         }
-                        let aid = spec.call_args.get_or_panic(a + k);
-                        let aiv = eval_ideal(var r, spec, fc, var tc, aid, var env, widen_bits);
-                        if !aiv.ok {
+                        if spec.call_args.get(a + k) |aid| {
+                            let aiv = eval_ideal(var r, spec, fc, var tc, aid, var env, widen_bits);
+                            if !aiv.ok {
+                                return ideal_fail(var r);
+                            }
+                            let pnm = string::from_bytes(var r, pm.name.as_bytes());
+                            cenv.push(var r, IdealBinding { name: move pnm, iv: move aiv.iv });
+                        } else {
                             return ideal_fail(var r);
                         }
-                        let pnm = string::from_bytes(var r, pm.name.as_bytes());
-                        cenv.push(var r, IdealBinding { name: move pnm, iv: move aiv.iv });
+                    } else {
+                        return ideal_fail(var r);
                     }
                     k = k + 1;
                 }
@@ -6632,7 +6705,15 @@ fn exprs_structurally_eq(spec: NumSpec, e1: i64, e2: i64) -> bool {
                 }
                 var k: i64 = 0;
                 while k < n1.b {
-                    if !exprs_structurally_eq(spec, spec.call_args.get_or_panic(n1.a + k), spec.call_args.get_or_panic(n2.a + k)) {
+                    if spec.call_args.get(n1.a + k) |a1| {
+                        if spec.call_args.get(n2.a + k) |a2| {
+                            if !exprs_structurally_eq(spec, a1, a2) {
+                                return false;
+                            }
+                        } else {
+                            return false;
+                        }
+                    } else {
                         return false;
                     }
                     k = k + 1;
@@ -7117,6 +7198,9 @@ fn jet_pow(var r: mem::Region, fc: FloatConsts, ua: Jet1D, exp_k: i64, deg: i64,
         return jet_fail(var r);
     }
     if ua.c.at(0) |u0| {
+        if res.c.len() <= 0 {
+            return jet_fail(var r);
+        }
         let p0 = iv_pow(var r, u0, exp_k);
         if !p0.ok {
             return jet_fail(var r);
@@ -7487,7 +7571,7 @@ fn eval_jet1d(
         Call => {
             let didx = int_val;
             if spec.defs.at(didx) |d| {
-                if d.ret_ty != NumValType::Real {
+                if d.ret_ty != NumValType::Real or b != d.params.len() {
                     return jet_fail(var r);
                 }
                 var cenv = array::with_capacity<JetBinding>(var r, d.params.len());
@@ -7497,13 +7581,18 @@ fn eval_jet1d(
                         if pm.ty != NumValType::Real {
                             return jet_fail(var r);
                         }
-                        let aid = spec.call_args.get_or_panic(a + k);
-                        let aj = eval_jet1d(var r, spec, fc, var tc, aid, var env, deg, widen_bits);
-                        if !aj.ok {
+                        if spec.call_args.get(a + k) |aid| {
+                            let aj = eval_jet1d(var r, spec, fc, var tc, aid, var env, deg, widen_bits);
+                            if !aj.ok {
+                                return jet_fail(var r);
+                            }
+                            let pnm = string::from_bytes(var r, pm.name.as_bytes());
+                            cenv.push(var r, JetBinding { name: move pnm, jet: move aj });
+                        } else {
                             return jet_fail(var r);
                         }
-                        let pnm = string::from_bytes(var r, pm.name.as_bytes());
-                        cenv.push(var r, JetBinding { name: move pnm, jet: move aj });
+                    } else {
+                        return jet_fail(var r);
                     }
                     k = k + 1;
                 }
@@ -8373,28 +8462,36 @@ fn eval_bool_expr(
         Call => {
             let didx = int_val;
             if spec.defs.at(didx) |d| {
+                if b != d.params.len() {
+                    return bool_dom_err(var r, false, "argument count mismatch in boolean call");
+                }
                 var cenv = array::with_capacity<ValBinding>(var r, d.params.len());
                 var k: i64 = 0;
                 while k < b {
-                    let aid = spec.call_args.get_or_panic(a + k);
-                    if d.params.at(k) |pm| {
-                        let pnm = string::from_bytes(var r, pm.name.as_bytes());
-                        if pm.ty == NumValType::Bool {
-                            let br = eval_bool_expr(var r, spec, fc, var tc, aid, var env, thm_vars, top_box, use_top_ad, widen_bits);
-                            if br.val == Kleene::DomainError {
-                                return move br;
+                    if spec.call_args.get(a + k) |aid| {
+                        if d.params.at(k) |pm| {
+                            let pnm = string::from_bytes(var r, pm.name.as_bytes());
+                            if pm.ty == NumValType::Bool {
+                                let br = eval_bool_expr(var r, spec, fc, var tc, aid, var env, thm_vars, top_box, use_top_ad, widen_bits);
+                                if br.val == Kleene::DomainError {
+                                    return move br;
+                                }
+                                let z = bigint::rat_zero(var r);
+                                let zp = iv_point(var r, z);
+                                cenv.push(var r, ValBinding { name: move pnm, is_bool: true, bval: move br, ival: move zp });
+                            } else {
+                                let rr = eval_real_expr(var r, spec, fc, var tc, aid, var env, thm_vars, top_box, use_top_ad, widen_bits);
+                                if !rr.ok {
+                                    return bool_dom_err(var r, rr.definite_err, rr.error_msg.as_bytes());
+                                }
+                                let bv = bool_ok(var r, Kleene::Unknown);
+                                cenv.push(var r, ValBinding { name: move pnm, is_bool: false, bval: move bv, ival: move rr.iv });
                             }
-                            let z = bigint::rat_zero(var r);
-                            let zp = iv_point(var r, z);
-                            cenv.push(var r, ValBinding { name: move pnm, is_bool: true, bval: move br, ival: move zp });
                         } else {
-                            let rr = eval_real_expr(var r, spec, fc, var tc, aid, var env, thm_vars, top_box, use_top_ad, widen_bits);
-                            if !rr.ok {
-                                return bool_dom_err(var r, rr.definite_err, rr.error_msg.as_bytes());
-                            }
-                            let bv = bool_ok(var r, Kleene::Unknown);
-                            cenv.push(var r, ValBinding { name: move pnm, is_bool: false, bval: move bv, ival: move rr.iv });
+                            return bool_dom_err(var r, false, "parameter index out of range in boolean call");
                         }
+                    } else {
+                        return bool_dom_err(var r, false, "call argument index out of range in boolean call");
                     }
                     k = k + 1;
                 }
@@ -8587,11 +8684,13 @@ fn narrow_box_rec(
             if bigint::rat_cmp(var r, new_lo, new_hi) > 0 {
                 return true;
             }
-            let _ = cur_box.replace(lv_idx, Interval { lo: move new_lo, hi: move new_hi });
+            if lv_idx < cur_box.len() {
+                let _ = cur_box.replace(lv_idx, Interval { lo: move new_lo, hi: move new_hi });
+            }
         }
     }
     let rv_idx = find_thm_var_idx(vars, b, spec);
-    if rv_idx >= 0 {
+    if rv_idx >= 0 and rv_idx < cur_box.len() {
         var env = make_box_val_env(var r, vars, cur_box);
         let lr = eval_real_expr(var r, spec, fc, var tc, a, var env, vars, dummy_box, false, widen_bits);
         if lr.ok {
@@ -9100,12 +9199,17 @@ fn kernel_check_node(
     var visited: array::Array<i64>,
     var err: string::String,
 ) -> bool {
-    if nid < 0 or nid >= cert.nodes.len() {
+    if nid < 0 or nid >= cert.nodes.len() or nid >= visited.len() {
         err.append_bytes(var r, "kernel: certificate node id out of range");
         return false;
     }
-    if visited.get_or_panic(nid) != 0 {
-        err.append_bytes(var r, "kernel: cycle or shared node in certificate tree");
+    if visited.get(nid) |vst| {
+        if vst != 0 {
+            err.append_bytes(var r, "kernel: cycle or shared node in certificate tree");
+            return false;
+        }
+    } else {
+        err.append_bytes(var r, "kernel: certificate node id out of range");
         return false;
     }
     let _ = visited.replace(nid, 1);
@@ -9279,8 +9383,14 @@ fn verify_interval_cert(
             } else {
                 i = 0;
                 while i < visited.len() {
-                    if visited.get_or_panic(i) == 0 {
-                        err.append_bytes(var r, "kernel: unreachable unverified nodes present in certificate");
+                    if visited.get(i) |vst| {
+                        if vst == 0 {
+                            err.append_bytes(var r, "kernel: unreachable unverified nodes present in certificate");
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        err.append_bytes(var r, "kernel: visited array out of bounds");
                         ok = false;
                         break;
                     }
@@ -9428,7 +9538,11 @@ fn append_expr_json(var r: mem::Region, var out: string::String, spec: NumSpec, 
             var k: i64 = 0;
             while k < nd.b {
                 if k > 0 { out.append_byte(var r, 44); }
-                append_expr_json(var r, var out, spec, spec.call_args.get_or_panic(nd.a + k));
+                if spec.call_args.get(nd.a + k) |aid| {
+                    append_expr_json(var r, var out, spec, aid);
+                } else {
+                    out.append_bytes(var r, "null");
+                }
                 k = k + 1;
             }
             out.append_byte(var r, 93);
@@ -10411,8 +10525,7 @@ fn finish_frontier_sequential(
 }
 
 fn deinit_worker_bufs(alloc: Allocator, var worker_states: array::Array<WorkerThreadBuf>) -> void {
-    while worker_states.len() > 0 {
-        let wst = worker_states.pop_or_panic();
+    while worker_states.pop() |wst| {
         wst.out_stream.deinit(alloc);
     }
 }

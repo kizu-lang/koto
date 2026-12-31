@@ -210,7 +210,12 @@ struct BcCompiler {
     active_defs: array::Array<i64>,
 }
 
-fn bc_inst(op: BcOp, dst: u16, a: u16, b: u16, c: u16, aux: i32, imm: i64) -> BcInst {
+const bc_max_op_tag: u64 = 78;
+const bc_max_field_12: i64 = 4095;
+const bc_max_aux_20: i64 = 1048575;
+const bc_max_code_len: i64 = 1048576;
+
+pub fn bc_inst(op: BcOp, dst: u16, a: u16, b: u16, c: u16, aux: i32, imm: i64) -> BcInst {
     return BcInst {
         op: op,
         dst: dst,
@@ -334,22 +339,37 @@ fn bc_op_tag(op: BcOp) -> u64 {
     }
 }
 
-fn bc_encode_inst_word(inst: BcInst, var out_imm: i64) -> u64 {
+pub fn bc_encode_inst_checked(inst: BcInst, var out_word: u64, var out_imm: i64) -> bool {
     let tag = bc_op_tag(inst.op);
+    if tag > bc_max_op_tag {
+        out_word = 0;
+        out_imm = 0;
+        return false;
+    }
+    let dst_i = cast<i64>(inst.dst);
+    let a_i = cast<i64>(inst.a);
+    let b_i = cast<i64>(inst.b);
+    let c_i = cast<i64>(inst.c);
+    let aux_i = cast<i64>(inst.aux);
+    if dst_i < 0 or dst_i > bc_max_field_12 or a_i < 0 or a_i > bc_max_field_12 or b_i < 0 or b_i > bc_max_field_12 or c_i < 0 or c_i > bc_max_field_12 or aux_i < 0 or aux_i > bc_max_aux_20 {
+        out_word = 0;
+        out_imm = 0;
+        return false;
+    }
     var b_field = cast<u64>(inst.b);
     out_imm = inst.imm;
     if inst.op == BcOp::LoadPreIdx or inst.op == BcOp::LoadPostIdx or inst.op == BcOp::SumPre or inst.op == BcOp::SumPost {
         b_field = cast<u64>(inst.c);
-    } else if inst.op == BcOp::StorePostIdx {
-        out_imm = cast<i64>(inst.c);
-    } else if inst.op == BcOp::MapSet {
+    } else if inst.op == BcOp::StorePostIdx or inst.op == BcOp::MapSet {
         out_imm = cast<i64>(inst.c);
     }
-    let dst_u = cast<u64>(inst.dst) & 4095;
-    let a_u = cast<u64>(inst.a) & 4095;
-    let b_u = b_field & 4095;
-    let aux_u = cast<u64>(inst.aux) & 1048575;
-    return tag | (dst_u << 8) | (a_u << 20) | (b_u << 32) | (aux_u << 44);
+    if b_field > cast<u64>(bc_max_field_12) {
+        out_word = 0;
+        out_imm = 0;
+        return false;
+    }
+    out_word = tag | (cast<u64>(dst_i) << 8) | (cast<u64>(a_i) << 20) | (b_field << 32) | (cast<u64>(aux_i) << 44);
+    return true;
 }
 
 fn build_slot_packs(var r: mem::Region, layout: StateLayout) -> array::Array<BcSlotPack> {
@@ -468,10 +488,12 @@ fn bc_emit(var sr: mem::Region, var c: BcCompiler in sr, inst: BcInst) -> i64 {
 }
 
 fn bc_patch_aux(var c: BcCompiler, pc: i64, target: i64) -> void {
-    if pc >= 0 and pc < c.code.len() {
-        if c.code.at_mut(pc) |var inst| {
-            inst.aux = cast<i32>(target);
-        }
+    if target < 0 or target > bc_max_aux_20 or pc < 0 or pc >= c.code.len() {
+        c.ok = false;
+        return;
+    }
+    if c.code.at_mut(pc) |var inst| {
+        inst.aux = cast<i32>(target);
     }
 }
 
@@ -3522,10 +3544,14 @@ fn bc_compile_action(
             is_cont = bc_dom_is_contiguous(dom, var dlo, var dhi);
             if !is_cont {
                 tbl_off = c.param_table.len();
-                var di: i64 = 0;
-                while dom.get(di) |dv| {
-                    c.param_table.push(var sr, dv);
-                    di = di + 1;
+                if tbl_off < 0 or tbl_off > bc_max_aux_20 {
+                    c.ok = false;
+                } else if c.ok {
+                    var di: i64 = 0;
+                    while dom.get(di) |dv| {
+                        c.param_table.push(var sr, dv);
+                        di = di + 1;
+                    }
                 }
             }
         }
@@ -3937,17 +3963,23 @@ fn compile_bc_program(
         if compiled_ok {
             var ci2: i64 = 0;
             while c.code.get(ci2) |inst| {
+                var ew: u64 = 0;
                 var eimm: i64 = 0;
-                let ew = bc_encode_inst_word(inst, var eimm);
+                if !bc_encode_inst_checked(inst, var ew, var eimm) {
+                    compiled_ok = false;
+                    break;
+                }
                 out_code.push(var r, inst);
                 out_code_op.push(var r, ew);
                 out_code_imm.push(var r, eimm);
                 ci2 = ci2 + 1;
             }
-            var pi2: i64 = 0;
-            while c.param_table.get(pi2) |pv| {
-                out_param_table.push(var r, pv);
-                pi2 = pi2 + 1;
+            if compiled_ok {
+                var pi2: i64 = 0;
+                while c.param_table.get(pi2) |pv| {
+                    out_param_table.push(var r, pv);
+                    pi2 = pi2 + 1;
+                }
             }
         }
     }
@@ -3957,7 +3989,7 @@ fn compile_bc_program(
     }
 
     let sb = layout.set_base;
-    return BcProgram {
+    var prog = BcProgram {
         supported: true,
         layout: move layout,
         mask_mode: mask_mode,
@@ -3982,6 +4014,10 @@ fn compile_bc_program(
         reaches: move reaches,
         liveness_preds: move liveness_preds,
     };
+    if !verify_bc_program(prog, prog.layout) {
+        prog.supported = false;
+    }
+    return move prog;
 }
 
 pub fn compile_spec_bc(var r: mem::Region, spec: ast::Spec) -> BcProgram {

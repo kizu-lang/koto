@@ -1,0 +1,474 @@
+spec KotoParBfsProtocol
+
+enum CoordPc {
+    Init,
+    AllocShards,
+    SpawnPool,
+    WaveCheck,
+    Step1Run,
+    Step1Barrier,
+    Step2Run,
+    Step2Barrier,
+    DrainPool,
+    FreeShards,
+    UnmapJit,
+    Done,
+}
+
+enum WorkerPc {
+    Idle,
+    ExpandRunning,
+    ExpandGrowing,
+    ExpandDone,
+    DedupRunning,
+    DedupGrowing,
+    DedupDone,
+}
+
+enum BailKind {
+    None,
+    VmBail,
+    Truncated,
+    Oom,
+}
+
+const InitCap: int = 2
+const MaxCap: int = 4
+const MaxStates: int = 4
+const MaxOut: int = 1
+const MaxWaves: int = 2
+
+var coord: CoordPc
+var jit_mapped: bool
+var pool_alive: bool
+var shard_alloc: [2]bool
+var w_pc: [2]WorkerPc
+var qhead: [2]int
+var wave_end: [2]int
+var state_count: [2]int
+var ht_cap: [2]int
+var out_remote: [2]int
+var in_remote: [2]int
+var shard_bail: [2]BailKind
+var early_exited: bool
+var exit_reason: BailKind
+var completed_waves: int
+
+def worker_active(p: WorkerPc) -> bool {
+    p == WorkerPc::ExpandRunning
+    or p == WorkerPc::ExpandGrowing
+    or p == WorkerPc::DedupRunning
+    or p == WorkerPc::DedupGrowing
+}
+
+def worker_in_step1(p: WorkerPc) -> bool {
+    p == WorkerPc::ExpandRunning
+    or p == WorkerPc::ExpandGrowing
+    or p == WorkerPc::ExpandDone
+}
+
+def worker_in_step2(p: WorkerPc) -> bool {
+    p == WorkerPc::DedupRunning
+    or p == WorkerPc::DedupGrowing
+    or p == WorkerPc::DedupDone
+}
+
+init {
+    coord == CoordPc::Init
+    jit_mapped == false
+    pool_alive == false
+    shard_alloc[0] == false
+    shard_alloc[1] == false
+    w_pc[0] == WorkerPc::Idle
+    w_pc[1] == WorkerPc::Idle
+    qhead[0] == 0
+    qhead[1] == 0
+    wave_end[0] == 0
+    wave_end[1] == 0
+    state_count[0] == 1
+    state_count[1] == 1
+    ht_cap[0] == InitCap
+    ht_cap[1] == InitCap
+    out_remote[0] == 0
+    out_remote[1] == 0
+    in_remote[0] == 0
+    in_remote[1] == 0
+    shard_bail[0] == BailKind::None
+    shard_bail[1] == BailKind::None
+    early_exited == false
+    exit_reason == BailKind::None
+    completed_waves == 0
+}
+
+fair action map_jit_ok {
+    require coord == CoordPc::Init
+    jit_mapped' = true
+    coord' = CoordPc::AllocShards
+}
+
+action map_jit_oom {
+    require coord == CoordPc::Init
+    early_exited' = true
+    exit_reason' = BailKind::Oom
+    coord' = CoordPc::Done
+}
+
+fair action alloc_shards_ok {
+    require coord == CoordPc::AllocShards
+    shard_alloc'[0] = true
+    shard_alloc'[1] = true
+    coord' = CoordPc::SpawnPool
+}
+
+action alloc_shards_partial_oom {
+    require coord == CoordPc::AllocShards
+    shard_alloc'[0] = true
+    shard_alloc'[1] = false
+    early_exited' = true
+    exit_reason' = BailKind::Oom
+    coord' = CoordPc::FreeShards
+}
+
+fair action spawn_pool_ok {
+    require coord == CoordPc::SpawnPool
+    pool_alive' = true
+    coord' = CoordPc::WaveCheck
+}
+
+action spawn_pool_oom {
+    require coord == CoordPc::SpawnPool
+    early_exited' = true
+    exit_reason' = BailKind::Oom
+    coord' = CoordPc::FreeShards
+}
+
+fair action wave_dispatch_or_finish {
+    require coord == CoordPc::WaveCheck
+    let frontier = (state_count[0] - qhead[0]) + (state_count[1] - qhead[1])
+    if frontier == 0 or completed_waves >= MaxWaves {
+        coord' = CoordPc::DrainPool
+    } else {
+        wave_end'[0] = state_count[0]
+        wave_end'[1] = state_count[1]
+        shard_bail'[0] = BailKind::None
+        shard_bail'[1] = BailKind::None
+        w_pc'[0] = if qhead[0] < state_count[0] then WorkerPc::ExpandRunning else WorkerPc::ExpandDone
+        w_pc'[1] = if qhead[1] < state_count[1] then WorkerPc::ExpandRunning else WorkerPc::ExpandDone
+        coord' = CoordPc::Step1Run
+    }
+}
+
+action worker_step1_emit_local(s: int) {
+    require coord == CoordPc::Step1Run
+    require s >= 0 and s <= 1
+    require w_pc[s] == WorkerPc::ExpandRunning
+    require qhead[s] < wave_end[s]
+    require state_count[s] < MaxStates
+    if state_count[s] >= ht_cap[s] {
+        w_pc'[s] = WorkerPc::ExpandGrowing
+    } else {
+        state_count'[s] = state_count[s] + 1
+        qhead'[s] = qhead[s] + 1
+        if qhead[s] + 1 >= wave_end[s] {
+            w_pc'[s] = WorkerPc::ExpandDone
+        }
+    }
+}
+
+action worker_step1_emit_remote(s: int) {
+    require coord == CoordPc::Step1Run
+    require s >= 0 and s <= 1
+    require w_pc[s] == WorkerPc::ExpandRunning
+    require qhead[s] < wave_end[s]
+    require out_remote[s] < MaxOut
+    out_remote'[s] = out_remote[s] + 1
+    qhead'[s] = qhead[s] + 1
+    if qhead[s] + 1 >= wave_end[s] {
+        w_pc'[s] = WorkerPc::ExpandDone
+    }
+}
+
+fair action worker_step1_dup(s: int) {
+    require coord == CoordPc::Step1Run
+    require s >= 0 and s <= 1
+    require w_pc[s] == WorkerPc::ExpandRunning
+    require qhead[s] < wave_end[s]
+    qhead'[s] = qhead[s] + 1
+    if qhead[s] + 1 >= wave_end[s] {
+        w_pc'[s] = WorkerPc::ExpandDone
+    }
+}
+
+fair action worker_step1_grow_ok(s: int) {
+    require coord == CoordPc::Step1Run
+    require s >= 0 and s <= 1
+    require w_pc[s] == WorkerPc::ExpandGrowing
+    if ht_cap[s] < MaxCap {
+        ht_cap'[s] = MaxCap
+        w_pc'[s] = WorkerPc::ExpandRunning
+    } else {
+        shard_bail'[s] = BailKind::Oom
+        w_pc'[s] = WorkerPc::ExpandDone
+    }
+}
+
+action worker_step1_grow_oom(s: int) {
+    require coord == CoordPc::Step1Run
+    require s >= 0 and s <= 1
+    require w_pc[s] == WorkerPc::ExpandGrowing
+    shard_bail'[s] = BailKind::Oom
+    w_pc'[s] = WorkerPc::ExpandDone
+}
+
+action worker_step1_bail(s: int) {
+    require coord == CoordPc::Step1Run
+    require s >= 0 and s <= 1
+    require w_pc[s] == WorkerPc::ExpandRunning
+    shard_bail'[s] = BailKind::VmBail
+    w_pc'[s] = WorkerPc::ExpandDone
+}
+
+action worker_step1_trunc(s: int) {
+    require coord == CoordPc::Step1Run
+    require s >= 0 and s <= 1
+    require w_pc[s] == WorkerPc::ExpandRunning
+    shard_bail'[s] = BailKind::Truncated
+    w_pc'[s] = WorkerPc::ExpandDone
+}
+
+fair action step1_join_barrier {
+    require coord == CoordPc::Step1Run
+    require w_pc[0] == WorkerPc::ExpandDone and w_pc[1] == WorkerPc::ExpandDone
+    coord' = CoordPc::Step1Barrier
+}
+
+fair action step1_barrier_check_and_transfer {
+    require coord == CoordPc::Step1Barrier
+    if shard_bail[0] != BailKind::None or shard_bail[1] != BailKind::None {
+        early_exited' = true
+        exit_reason' = if shard_bail[0] != BailKind::None then shard_bail[0] else shard_bail[1]
+        out_remote'[0] = 0
+        out_remote'[1] = 0
+        w_pc'[0] = WorkerPc::Idle
+        w_pc'[1] = WorkerPc::Idle
+        coord' = CoordPc::DrainPool
+    } else {
+        let r0 = out_remote[1]
+        let r1 = out_remote[0]
+        out_remote'[0] = 0
+        out_remote'[1] = 0
+        in_remote'[0] = r0
+        in_remote'[1] = r1
+        if r0 + r1 > 0 {
+            w_pc'[0] = if r0 > 0 then WorkerPc::DedupRunning else WorkerPc::DedupDone
+            w_pc'[1] = if r1 > 0 then WorkerPc::DedupRunning else WorkerPc::DedupDone
+            coord' = CoordPc::Step2Run
+        } else {
+            completed_waves' = completed_waves + 1
+            w_pc'[0] = WorkerPc::Idle
+            w_pc'[1] = WorkerPc::Idle
+            coord' = CoordPc::WaveCheck
+        }
+    }
+}
+
+action worker_step2_insert(s: int) {
+    require coord == CoordPc::Step2Run
+    require s >= 0 and s <= 1
+    require w_pc[s] == WorkerPc::DedupRunning
+    require in_remote[s] > 0
+    if state_count[s] >= MaxStates {
+        shard_bail'[s] = BailKind::Truncated
+        in_remote'[s] = 0
+        w_pc'[s] = WorkerPc::DedupDone
+    } else if state_count[s] >= ht_cap[s] {
+        w_pc'[s] = WorkerPc::DedupGrowing
+    } else {
+        state_count'[s] = state_count[s] + 1
+        in_remote'[s] = in_remote[s] - 1
+        if in_remote[s] - 1 == 0 {
+            w_pc'[s] = WorkerPc::DedupDone
+        }
+    }
+}
+
+fair action worker_step2_dup(s: int) {
+    require coord == CoordPc::Step2Run
+    require s >= 0 and s <= 1
+    require w_pc[s] == WorkerPc::DedupRunning
+    require in_remote[s] > 0
+    in_remote'[s] = in_remote[s] - 1
+    if in_remote[s] - 1 == 0 {
+        w_pc'[s] = WorkerPc::DedupDone
+    }
+}
+
+fair action worker_step2_grow_ok(s: int) {
+    require coord == CoordPc::Step2Run
+    require s >= 0 and s <= 1
+    require w_pc[s] == WorkerPc::DedupGrowing
+    if ht_cap[s] < MaxCap {
+        ht_cap'[s] = MaxCap
+        w_pc'[s] = WorkerPc::DedupRunning
+    } else {
+        shard_bail'[s] = BailKind::Oom
+        in_remote'[s] = 0
+        w_pc'[s] = WorkerPc::DedupDone
+    }
+}
+
+action worker_step2_grow_oom(s: int) {
+    require coord == CoordPc::Step2Run
+    require s >= 0 and s <= 1
+    require w_pc[s] == WorkerPc::DedupGrowing
+    shard_bail'[s] = BailKind::Oom
+    in_remote'[s] = 0
+    w_pc'[s] = WorkerPc::DedupDone
+}
+
+action worker_step2_bail(s: int) {
+    require coord == CoordPc::Step2Run
+    require s >= 0 and s <= 1
+    require w_pc[s] == WorkerPc::DedupRunning
+    shard_bail'[s] = BailKind::VmBail
+    in_remote'[s] = 0
+    w_pc'[s] = WorkerPc::DedupDone
+}
+
+fair action step2_join_barrier {
+    require coord == CoordPc::Step2Run
+    require w_pc[0] == WorkerPc::DedupDone and w_pc[1] == WorkerPc::DedupDone
+    coord' = CoordPc::Step2Barrier
+}
+
+fair action step2_barrier_check {
+    require coord == CoordPc::Step2Barrier
+    w_pc'[0] = WorkerPc::Idle
+    w_pc'[1] = WorkerPc::Idle
+    if shard_bail[0] != BailKind::None or shard_bail[1] != BailKind::None {
+        early_exited' = true
+        exit_reason' = if shard_bail[0] != BailKind::None then shard_bail[0] else shard_bail[1]
+        coord' = CoordPc::DrainPool
+    } else if state_count[0] + state_count[1] > MaxStates {
+        early_exited' = true
+        exit_reason' = BailKind::Truncated
+        coord' = CoordPc::DrainPool
+    } else {
+        completed_waves' = completed_waves + 1
+        coord' = CoordPc::WaveCheck
+    }
+}
+
+fair action drain_pool {
+    require coord == CoordPc::DrainPool
+    require !worker_active(w_pc[0]) and !worker_active(w_pc[1])
+    pool_alive' = false
+    coord' = CoordPc::FreeShards
+}
+
+fair action free_shards {
+    require coord == CoordPc::FreeShards
+    require !pool_alive
+    shard_alloc'[0] = false
+    shard_alloc'[1] = false
+    coord' = CoordPc::UnmapJit
+}
+
+fair action unmap_jit {
+    require coord == CoordPc::UnmapJit
+    require !pool_alive
+    jit_mapped' = false
+    coord' = CoordPc::Done
+}
+
+fair action done_stutter {
+    require coord == CoordPc::Done
+    coord' = CoordPc::Done
+}
+
+invariant no_exec_after_unmap {
+    (worker_active(w_pc[0]) or worker_active(w_pc[1])) => (jit_mapped and pool_alive)
+}
+
+invariant no_use_after_free_shards {
+    (worker_active(w_pc[0]) or worker_active(w_pc[1])) => (shard_alloc[0] and shard_alloc[1])
+}
+
+invariant pool_drained_before_unmap {
+    (!jit_mapped and coord != CoordPc::Init) => (!pool_alive and !shard_alloc[0] and !shard_alloc[1])
+}
+
+invariant no_resource_leak_at_done {
+    coord == CoordPc::Done => (!pool_alive and !jit_mapped and !shard_alloc[0] and !shard_alloc[1])
+}
+
+invariant barrier_phase_separation {
+    !(worker_in_step1(w_pc[0]) and worker_in_step2(w_pc[1]))
+    and !(worker_in_step2(w_pc[0]) and worker_in_step1(w_pc[1]))
+    and ((worker_in_step1(w_pc[0]) or worker_in_step1(w_pc[1])) => (coord == CoordPc::Step1Run or coord == CoordPc::Step1Barrier))
+    and ((worker_in_step2(w_pc[0]) or worker_in_step2(w_pc[1])) => (coord == CoordPc::Step2Run or coord == CoordPc::Step2Barrier))
+}
+
+invariant shard_cursor_and_capacity {
+    forall s in 0..1:
+        qhead[s] >= 0
+        and qhead[s] <= state_count[s]
+        and wave_end[s] <= state_count[s]
+        and state_count[s] <= ht_cap[s]
+}
+
+invariant remote_queue_drained_before_next_wave {
+    coord == CoordPc::WaveCheck => (out_remote[0] == 0 and out_remote[1] == 0 and in_remote[0] == 0 and in_remote[1] == 0)
+}
+
+invariant bailout_halts_next_wave {
+    early_exited => (coord != CoordPc::Step1Run and coord != CoordPc::Step2Run)
+}
+
+reach reach_normal_done { coord == CoordPc::Done and !early_exited and completed_waves >= 1 }
+reach reach_grow_done { ht_cap[0] == MaxCap or ht_cap[1] == MaxCap }
+reach reach_remote_dedup { coord == CoordPc::Step2Run and (in_remote[0] > 0 or in_remote[1] > 0) }
+reach reach_bailout_done { coord == CoordPc::Done and exit_reason == BailKind::VmBail }
+reach reach_truncated_done { coord == CoordPc::Done and exit_reason == BailKind::Truncated }
+reach reach_oom_done { coord == CoordPc::Done and exit_reason == BailKind::Oom }
+
+liveness no_deadlock_check { no_deadlock }
+liveness always_terminates { coord == CoordPc::Init ~> coord == CoordPc::Done }
+
+mutant unmap_before_pool_drain {
+    override action drain_pool {
+        require coord == CoordPc::DrainPool
+        jit_mapped' = false
+        coord' = CoordPc::FreeShards
+    }
+    expect_fail pool_drained_before_unmap
+}
+
+mutant leak_shards_on_early_exit {
+    override action free_shards {
+        require coord == CoordPc::FreeShards
+        require !pool_alive
+        if !early_exited {
+            shard_alloc'[0] = false
+            shard_alloc'[1] = false
+        }
+        coord' = CoordPc::UnmapJit
+    }
+    expect_fail no_resource_leak_at_done
+}
+
+mutant skip_step2_remote_dedup {
+    override action step1_barrier_check_and_transfer {
+        require coord == CoordPc::Step1Barrier
+        completed_waves' = completed_waves + 1
+        w_pc'[0] = WorkerPc::Idle
+        w_pc'[1] = WorkerPc::Idle
+        coord' = CoordPc::WaveCheck
+    }
+    expect_fail remote_queue_drained_before_next_wave
+}
+
+explore {
+    s in 0..1
+    max_states = 50000
+}

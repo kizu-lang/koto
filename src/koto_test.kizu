@@ -5687,3 +5687,510 @@ test "audit regressions: const shadowing in write_mask/read_mask and forall hois
         if r_hs.inv_results.at(0) |ir0| { testing::expect(ir0.passed); } else { testing::expect(false); }
     }
 }
+
+test "bc encoding field bounds and 20-bit aux overflow fallback to Phase 1" {
+    region r(mem::page_backing()) {
+        var w: u64 = 0;
+        var imm: i64 = 0;
+        let max_valid = eval::bc_inst(eval::BcOp::LoadConstTable, 4095, 4095, 4095, 4095, 1048575, 123);
+        testing::expect(eval::bc_encode_inst_checked(max_valid, var w, var imm));
+        testing::expect_equal<i64>(1048575, cast<i64>(w >> 44));
+        testing::expect_equal<i64>(4095, cast<i64>((w >> 8) & 4095));
+        testing::expect_equal<i64>(4095, cast<i64>((w >> 20) & 4095));
+        testing::expect_equal<i64>(4095, cast<i64>((w >> 32) & 4095));
+        testing::expect_equal<i64>(123, imm);
+
+        testing::expect(!eval::bc_encode_inst_checked(eval::bc_inst(eval::BcOp::LoadConstTable, 0, 0, 0, 0, 1048576, 0), var w, var imm));
+        testing::expect(!eval::bc_encode_inst_checked(eval::bc_inst(eval::BcOp::Jmp, 0, 0, 0, 0, -1, 0), var w, var imm));
+        testing::expect(!eval::bc_encode_inst_checked(eval::bc_inst(eval::BcOp::Move, 4096, 0, 0, 0, 0, 0), var w, var imm));
+        testing::expect(!eval::bc_encode_inst_checked(eval::bc_inst(eval::BcOp::Move, 0, 4096, 0, 0, 0, 0), var w, var imm));
+        testing::expect(!eval::bc_encode_inst_checked(eval::bc_inst(eval::BcOp::Add, 0, 0, 4096, 0, 0, 0), var w, var imm));
+        testing::expect(!eval::bc_encode_inst_checked(eval::bc_inst(eval::BcOp::MapSet, 0, 0, 0, 4096, 0, 0), var w, var imm));
+        testing::expect(!eval::bc_encode_inst_checked(eval::bc_inst(eval::BcOp::LoadPreIdx, 0, 0, 0, 4096, 0, 0), var w, var imm));
+
+        let aux_overflow_src =
+            \\spec AuxOverflowFallback
+            \\var x: int
+            \\init { x == 0 }
+            \\action a0(p: int) {
+            \\    require x == 9
+            \\    require p == 9223372036854775807
+            \\    x' = 1
+            \\}
+            \\action a1(q: int) {
+            \\    require x == 9
+            \\    require q == 9223372036854775807
+            \\    x' = 1
+            \\}
+            \\action a2(v: int) {
+            \\    require x == 0
+            \\    require v == 9223372036854775807
+            \\    x' = 1
+            \\}
+            \\invariant ok { x >= 0 and x <= 1 }
+            \\explore {
+            \\    p in 9223372036854225808..9223372036854775807
+            \\    q in 9223372036854225808..9223372036854775807
+            \\    v in 9223372036854775806..9223372036854775807
+            \\    max_states = 10
+            \\}
+        ;
+        var parsed = parser::parse(var r, aux_overflow_src);
+        testing::expect(parsed.ok);
+        testing::expect(check::check_spec(var r, var parsed.spec).ok);
+        let prog = eval::compile_spec_bc(var r, parsed.spec);
+        testing::expect(!prog.supported);
+        let diag = eval::explore_base_diag(var r, parsed.spec, eval::default_explore_options());
+        testing::expect(diag.used_packed);
+        testing::expect(!diag.used_bc);
+        testing::expect(!diag.used_jit);
+        testing::expect(!diag.fell_back);
+        testing::expect(!diag.report.eval_error);
+        testing::expect_equal<i64>(2, diag.report.distinct_states);
+        if diag.report.inv_results.at(0) |ir0| {
+            testing::expect(ir0.passed);
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+fn bc_test_replace_inst(var prog: eval::BcProgram, pc: i64, inst: eval::BcInst) -> void {
+    var w: u64 = 0;
+    var imm: i64 = 0;
+    let _ = eval::bc_encode_inst_checked(inst, var w, var imm);
+    let _ = prog.code.replace(pc, inst);
+    let _ = prog.code_op.replace(pc, w);
+    let _ = prog.code_imm.replace(pc, imm);
+}
+
+test "verify_bc_program rejects corrupted jump, register, slot, ptable, schema, and terminator bytecode" {
+    region r(mem::page_backing()) {
+        let base_src =
+            \\spec VerifyBcTarget
+            \\var x: int
+            \\var a: [2]int
+            \\var m: map<int, int>
+            \\init {
+            \\    x == 0
+            \\    a[0] == 0
+            \\    a[1] == 0
+            \\    m == map_empty(0)
+            \\}
+            \\action step(p: int) {
+            \\    require p == 9223372036854775806 or p == 9223372036854775807
+            \\    require x < 2
+            \\    let k = if p == 9223372036854775806 then 0 else 1
+            \\    x' = x + 1
+            \\    a'[k] = 1
+            \\    m' = map_set(m, k, x + 1)
+            \\}
+            \\invariant ok { x >= 0 and x <= 2 and map_get(m, 0) <= 2 and a[0] <= 1 and a[1] <= 1 }
+            \\reach hit { x == 2 }
+            \\explore {
+            \\    p in 9223372036854775806..9223372036854775807
+            \\    max_states = 64
+            \\}
+        ;
+        var parsed = parser::parse(var r, base_src);
+        testing::expect(parsed.ok);
+        testing::expect(check::check_spec(var r, var parsed.spec).ok);
+        var prog = eval::compile_spec_bc(var r, parsed.spec);
+        testing::expect(prog.supported);
+        testing::expect(eval::verify_bc_program(prog, prog.layout));
+        testing::expect(prog.actions.len() == 1);
+        testing::expect(prog.conjuncts.len() > 0);
+        testing::expect(prog.param_table.len() > 0);
+        testing::expect(prog.layout.map_schemas.len() > 0);
+
+        var act_start: i64 = 0;
+        var act_len: i64 = 0;
+        var act_regs: i64 = 0;
+        if prog.actions.get(0) |act| {
+            act_start = act.code_start;
+            act_len = act.code_len;
+            act_regs = act.num_regs;
+        }
+        var cj_start: i64 = 0;
+        if prog.conjuncts.get(0) |cj| {
+            cj_start = cj.code_start;
+        }
+        let orig0 = prog.code.get_or_panic(act_start);
+        let orig_end = prog.code.get_or_panic(act_start + act_len - 1);
+
+        bc_test_replace_inst(var prog, act_start, eval::bc_inst(eval::BcOp::Jmp, 0, 0, 0, 0, 99999, 0));
+        testing::expect(!eval::verify_bc_program(prog, prog.layout));
+        bc_test_replace_inst(var prog, act_start, orig0);
+        testing::expect(eval::verify_bc_program(prog, prog.layout));
+
+        bc_test_replace_inst(var prog, act_start, eval::bc_inst(eval::BcOp::Jmp, 0, 0, 0, 0, cast<i32>(cj_start), 0));
+        testing::expect(!eval::verify_bc_program(prog, prog.layout));
+        bc_test_replace_inst(var prog, act_start, orig0);
+
+        bc_test_replace_inst(var prog, act_start, eval::bc_inst(eval::BcOp::LoadImm, cast<u16>(act_regs), 0, 0, 0, 0, 1));
+        testing::expect(!eval::verify_bc_program(prog, prog.layout));
+        bc_test_replace_inst(var prog, act_start, orig0);
+
+        bc_test_replace_inst(var prog, act_start, eval::bc_inst(eval::BcOp::Move, 0, cast<u16>(act_regs), 0, 0, 0, 0));
+        testing::expect(!eval::verify_bc_program(prog, prog.layout));
+        bc_test_replace_inst(var prog, act_start, orig0);
+
+        bc_test_replace_inst(var prog, act_start, eval::bc_inst(eval::BcOp::MapSet, 0, 0, 0, cast<u16>(act_regs), 0, 0));
+        testing::expect(!eval::verify_bc_program(prog, prog.layout));
+        bc_test_replace_inst(var prog, act_start, orig0);
+
+        let nschemas = prog.layout.map_schemas.len();
+        let nslots = prog.layout.total_slots;
+        let nptable = prog.param_table.len();
+        let nconj = prog.conjuncts.len();
+
+        bc_test_replace_inst(var prog, act_start, eval::bc_inst(eval::BcOp::MapGet, 0, 0, 0, 0, cast<i32>(nschemas), 0));
+        testing::expect(!eval::verify_bc_program(prog, prog.layout));
+        bc_test_replace_inst(var prog, act_start, orig0);
+
+        bc_test_replace_inst(var prog, act_start, eval::bc_inst(eval::BcOp::LoadPre, 0, 0, 0, 0, cast<i32>(nslots), 0));
+        testing::expect(!eval::verify_bc_program(prog, prog.layout));
+        bc_test_replace_inst(var prog, act_start, orig0);
+
+        bc_test_replace_inst(var prog, act_start, eval::bc_inst(eval::BcOp::StorePost, 0, cast<u16>(nslots), 0, 0, 0, 0));
+        testing::expect(!eval::verify_bc_program(prog, prog.layout));
+        bc_test_replace_inst(var prog, act_start, orig0);
+
+        bc_test_replace_inst(var prog, act_start, eval::bc_inst(eval::BcOp::StorePostIdx, 0, 0, 0, 2, cast<i32>(nslots - 1), 0));
+        testing::expect(!eval::verify_bc_program(prog, prog.layout));
+        bc_test_replace_inst(var prog, act_start, orig0);
+
+        bc_test_replace_inst(var prog, act_start, eval::bc_inst(eval::BcOp::LoadConstTable, 0, 0, 0, 0, cast<i32>(nptable), 0));
+        testing::expect(!eval::verify_bc_program(prog, prog.layout));
+        bc_test_replace_inst(var prog, act_start, orig0);
+
+        bc_test_replace_inst(var prog, act_start, eval::bc_inst(eval::BcOp::Emit, 0, 0, 0, 0, 1, 0));
+        testing::expect(!eval::verify_bc_program(prog, prog.layout));
+        bc_test_replace_inst(var prog, act_start, orig0);
+
+        bc_test_replace_inst(var prog, act_start + act_len - 1, eval::bc_inst(eval::BcOp::Nop, 0, 0, 0, 0, 0, 0));
+        testing::expect(!eval::verify_bc_program(prog, prog.layout));
+        bc_test_replace_inst(var prog, act_start + act_len - 1, orig_end);
+
+        let orig_op = prog.code_op.get_or_panic(act_start);
+        let _ = prog.code_op.replace(act_start, orig_op | 255);
+        testing::expect(!eval::verify_bc_program(prog, prog.layout));
+        let _ = prog.code_op.replace(act_start, orig_op);
+
+        if prog.action_conjuncts.len() > 0 {
+            let orig_ac = prog.action_conjuncts.get_or_panic(0);
+            let _ = prog.action_conjuncts.replace(0, nconj);
+            testing::expect(!eval::verify_bc_program(prog, prog.layout));
+            let _ = prog.action_conjuncts.replace(0, orig_ac);
+        }
+        testing::expect(eval::verify_bc_program(prog, prog.layout));
+    }
+}
+
+fn fuzz_next_u64(var s: u64) -> u64 {
+    var x = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    s = x;
+    return x;
+}
+
+fn fuzz_range(var s: u64, lo: i64, hi: i64) -> i64 {
+    let span = hi - lo + 1;
+    let v = fuzz_next_u64(var s);
+    return lo + cast<i64>(v % cast<u64>(span));
+}
+
+fn fuzz_append_int(var r: mem::Region, var out: string::String, v: i64) -> void {
+    fmt::append_i64(var r, var out, v);
+}
+
+fn fuzz_gen_arith_array_spec(var r: mem::Region, idx: i64, var rng: u64) -> string::String {
+    let mod_a = fuzz_range(var rng, 3, 5);
+    let mod_b = fuzz_range(var rng, 3, 5);
+    let step_a = fuzz_range(var rng, 1, 2);
+    let step_b = fuzz_range(var rng, 1, 2);
+    let fail_inv = fuzz_range(var rng, 0, 1) == 1;
+    let allow_deadlock = fuzz_range(var rng, 0, 1) == 1;
+    let reach_t = fuzz_range(var rng, 1, mod_a - 1);
+    let inv_cap = if fail_inv { mod_a + mod_b - 3 } else { mod_a + mod_b + 4 };
+    let cap_arr = fuzz_range(var rng, 2, 3);
+    let trunc_cap = if fuzz_range(var rng, 0, 3) == 0 { 18 } else { 400 };
+
+    var out = string::new(var r);
+    out.append_bytes(var r, "spec FuzzArith");
+    fuzz_append_int(var r, var out, idx);
+    out.append_bytes(var r, "\nvar a: int\nvar b: int\nvar arr: [3]int\nvar done: bool\n");
+    out.append_bytes(var r, "def combine(x: int, y: int) -> int { (x * 2 + y) % ");
+    fuzz_append_int(var r, var out, cap_arr + 1);
+    out.append_bytes(var r, " }\ninit {\n a == 0\n b == 0\n arr[0] == 0\n arr[1] == 0\n arr[2] == 0\n done == false\n}\n");
+    out.append_bytes(var r, "action step_a(k: int) {\n require !done\n require k >= 0 and k <= 2\n let na = (a + ");
+    fuzz_append_int(var r, var out, step_a);
+    out.append_bytes(var r, ") % ");
+    fuzz_append_int(var r, var out, mod_a);
+    out.append_bytes(var r, "\n a' = na\n if na > b {\n  arr'[k] = combine(na, k)\n } else {\n  arr'[k] = (arr[k] + 1) % ");
+    fuzz_append_int(var r, var out, cap_arr + 1);
+    out.append_bytes(var r, "\n }\n}\n");
+    out.append_bytes(var r, "action step_b {\n require !done\n b' = (b + ");
+    fuzz_append_int(var r, var out, step_b);
+    out.append_bytes(var r, ") % ");
+    fuzz_append_int(var r, var out, mod_b);
+    out.append_bytes(var r, "\n if a == ");
+    fuzz_append_int(var r, var out, reach_t);
+    out.append_bytes(var r, " and b == 1 {\n  done' = true\n }\n}\n");
+    if !allow_deadlock {
+        out.append_bytes(var r, "action reset_done {\n require done\n done' = false\n a' = 0\n}\n");
+    }
+    out.append_bytes(var r, "invariant bounds_ok {\n a >= 0 and a < ");
+    fuzz_append_int(var r, var out, mod_a);
+    out.append_bytes(var r, " and b >= 0 and b < ");
+    fuzz_append_int(var r, var out, mod_b);
+    out.append_bytes(var r, " and (forall i in 0..2: arr[i] >= 0 and arr[i] <= ");
+    fuzz_append_int(var r, var out, cap_arr);
+    out.append_bytes(var r, ")\n}\n");
+    out.append_bytes(var r, "invariant probe_inv {\n (a + b) <= ");
+    fuzz_append_int(var r, var out, inv_cap);
+    out.append_bytes(var r, " and (exists i in 0..2: arr[i] >= 0)\n}\n");
+    out.append_bytes(var r, "reach hit_target { a == ");
+    fuzz_append_int(var r, var out, reach_t);
+    out.append_bytes(var r, " and sum(arr) >= 1 }\n");
+    out.append_bytes(var r, "liveness dl { no_deadlock }\n");
+    out.append_bytes(var r, "explore { k in 0..2 max_states = ");
+    fuzz_append_int(var r, var out, trunc_cap);
+    out.append_bytes(var r, " }\n");
+    return move out;
+}
+
+fn fuzz_gen_set_spec(var r: mem::Region, idx: i64, var rng: u64) -> string::String {
+    let base_v = fuzz_range(var rng, 0, 2);
+    let max_k = base_v + 3;
+    let inv_max_sz = fuzz_range(var rng, 2, 4);
+    let has_deadlock = fuzz_range(var rng, 0, 1) == 1;
+    let reach_sz = fuzz_range(var rng, 2, 3);
+
+    var out = string::new(var r);
+    out.append_bytes(var r, "spec FuzzSet");
+    fuzz_append_int(var r, var out, idx);
+    out.append_bytes(var r, "\nvar s: set<int>\nvar t: set<int>\nvar phase: int\n");
+    out.append_bytes(var r, "init {\n s == set_of(");
+    fuzz_append_int(var r, var out, base_v);
+    out.append_bytes(var r, ")\n t == set_empty()\n phase == 0\n}\n");
+    out.append_bytes(var r, "action toggle(v: int) {\n require phase < 2\n require v >= ");
+    fuzz_append_int(var r, var out, base_v);
+    out.append_bytes(var r, " and v <= ");
+    fuzz_append_int(var r, var out, max_k);
+    out.append_bytes(var r, "\n if set_has(s, v) {\n  s' = set_remove(s, v)\n  t' = set_add(t, v)\n } else {\n  s' = set_add(s, v)\n  t' = set_remove(t, v)\n }\n}\n");
+    out.append_bytes(var r, "action mix_phase {\n require phase < 2\n let u = set_union(s, t)\n if set_size(u) >= 2 {\n  phase' = phase + 1\n  t' = set_diff(u, s)\n } else {\n  s' = set_add(s, ");
+    fuzz_append_int(var r, var out, base_v + 1);
+    out.append_bytes(var r, ")\n }\n}\n");
+    if !has_deadlock {
+        out.append_bytes(var r, "action reopen {\n require phase == 2\n phase' = 0\n}\n");
+    }
+    out.append_bytes(var r, "invariant set_props {\n set_size(s) <= ");
+    fuzz_append_int(var r, var out, inv_max_sz);
+    out.append_bytes(var r, " and (forall x in s: x >= ");
+    fuzz_append_int(var r, var out, base_v);
+    out.append_bytes(var r, " and x <= ");
+    fuzz_append_int(var r, var out, max_k);
+    out.append_bytes(var r, ")\n}\n");
+    out.append_bytes(var r, "invariant disjoint_or_phase {\n phase == 0 => (forall x in s: !set_has(set_inter(s, t), x) or x >= ");
+    fuzz_append_int(var r, var out, base_v);
+    out.append_bytes(var r, ")\n}\n");
+    out.append_bytes(var r, "reach reach_sz { set_size(s) == ");
+    fuzz_append_int(var r, var out, reach_sz);
+    out.append_bytes(var r, " and (exists y in s: y == ");
+    fuzz_append_int(var r, var out, base_v + 1);
+    out.append_bytes(var r, ") }\n");
+    out.append_bytes(var r, "liveness dl { no_deadlock }\n");
+    out.append_bytes(var r, "explore { v in ");
+    fuzz_append_int(var r, var out, base_v);
+    out.append_bytes(var r, "..");
+    fuzz_append_int(var r, var out, max_k);
+    out.append_bytes(var r, " max_states = 400 }\n");
+    return move out;
+}
+
+fn fuzz_gen_map_spec(var r: mem::Region, idx: i64, var rng: u64) -> string::String {
+    let max_val = fuzz_range(var rng, 2, 3);
+    let fail_inv = fuzz_range(var rng, 0, 1) == 1;
+    let inv_limit = if fail_inv { max_val - 1 } else { max_val };
+    let deadlock_on = fuzz_range(var rng, 0, 1) == 1;
+
+    var out = string::new(var r);
+    out.append_bytes(var r, "spec FuzzMap");
+    fuzz_append_int(var r, var out, idx);
+    out.append_bytes(var r, "\nvar m: map<int, int>\nvar cur: int\n");
+    out.append_bytes(var r, "init {\n m == map_empty(0)\n cur == 0\n}\n");
+    out.append_bytes(var r, "action put(k: int) {\n require cur < 3\n require k >= 0 and k <= 2\n let old = map_get(m, k)\n let nv = if old < ");
+    fuzz_append_int(var r, var out, max_val);
+    out.append_bytes(var r, " then old + 1 else 0\n m' = map_set(m, k, nv)\n cur' = if nv == ");
+    fuzz_append_int(var r, var out, max_val);
+    out.append_bytes(var r, " then cur + 1 else cur\n}\n");
+    if !deadlock_on {
+        out.append_bytes(var r, "action reset_cur {\n require cur == 3\n cur' = 0\n}\n");
+    }
+    out.append_bytes(var r, "invariant map_vals_ok {\n (forall k in 0..2: map_has(m, k) and map_get(m, k) >= 0 and map_get(m, k) <= ");
+    fuzz_append_int(var r, var out, inv_limit);
+    out.append_bytes(var r, ") and set_size(map_keys(m)) == 3\n}\n");
+    out.append_bytes(var r, "reach map_sum_hit { map_get(m, 0) + map_get(m, 1) + map_get(m, 2) >= 3 }\n");
+    out.append_bytes(var r, "liveness dl { no_deadlock }\n");
+    out.append_bytes(var r, "explore { k in 0..2 max_states = 400 }\n");
+    return move out;
+}
+
+fn fuzz_gen_par_wave_spec(var r: mem::Region, idx: i64, var rng: u64, var out_expect_par: bool) -> string::String {
+    let lim_x = fuzz_range(var rng, 8, 10);
+    let lim_y = fuzz_range(var rng, 8, 10);
+    let lim_z = fuzz_range(var rng, 3, 4);
+    let fail_inv = fuzz_range(var rng, 0, 1) == 1;
+    let use_trunc = fuzz_range(var rng, 0, 2) == 0;
+    out_expect_par = !use_trunc;
+    let max_st = if use_trunc { 120 } else { 2000 };
+    let bad_x = fuzz_range(var rng, 4, lim_x - 1);
+
+    var out = string::new(var r);
+    out.append_bytes(var r, "spec FuzzParWave");
+    fuzz_append_int(var r, var out, idx);
+    out.append_bytes(var r, "\nvar x: int\nvar y: int\nvar z: int\nvar s: set<int>\n");
+    out.append_bytes(var r, "init {\n x == 0\n y == 0\n z == 0\n s == set_empty()\n}\n");
+    out.append_bytes(var r, "action inc_x {\n x' = (x + 1) % ");
+    fuzz_append_int(var r, var out, lim_x);
+    out.append_bytes(var r, "\n if x % 2 == 0 { s' = set_add(s, x % 3) } else { s' = set_remove(s, x % 3) }\n}\n");
+    out.append_bytes(var r, "action inc_y {\n y' = (y + 1) % ");
+    fuzz_append_int(var r, var out, lim_y);
+    out.append_bytes(var r, "\n}\n");
+    out.append_bytes(var r, "action inc_z {\n require x + y >= 2\n z' = (z + 1) % ");
+    fuzz_append_int(var r, var out, lim_z);
+    out.append_bytes(var r, "\n}\n");
+    out.append_bytes(var r, "invariant dom_ok {\n x >= 0 and x < ");
+    fuzz_append_int(var r, var out, lim_x);
+    out.append_bytes(var r, " and y >= 0 and y < ");
+    fuzz_append_int(var r, var out, lim_y);
+    out.append_bytes(var r, " and z >= 0 and z < ");
+    fuzz_append_int(var r, var out, lim_z);
+    out.append_bytes(var r, " and set_size(s) <= 3\n}\n");
+    if fail_inv {
+        out.append_bytes(var r, "invariant trip_fail { !(x == ");
+        fuzz_append_int(var r, var out, bad_x);
+        out.append_bytes(var r, " and y == 3 and z == 1) }\n");
+    }
+    out.append_bytes(var r, "reach corner { x == ");
+    fuzz_append_int(var r, var out, bad_x);
+    out.append_bytes(var r, " and y == 4 and set_has(s, 0) }\n");
+    out.append_bytes(var r, "liveness dl { no_deadlock }\n");
+    out.append_bytes(var r, "explore { max_states = ");
+    fuzz_append_int(var r, var out, max_st);
+    out.append_bytes(var r, " }\n");
+    return move out;
+}
+
+test "deterministic seeded differential fuzzing: 5-engine exact equivalence" {
+    var rng: u64 = 6840202619101;
+    var i: i64 = 0;
+    while i < 8 {
+        region r(mem::page_backing()) {
+            let src = fuzz_gen_arith_array_spec(var r, i, var rng);
+            let _ = expect_all_engines_match(var r, src.as_bytes(), false);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 6 {
+        region r(mem::page_backing()) {
+            let src = fuzz_gen_set_spec(var r, i, var rng);
+            let _ = expect_all_engines_match(var r, src.as_bytes(), false);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 6 {
+        region r(mem::page_backing()) {
+            let src = fuzz_gen_map_spec(var r, i, var rng);
+            let _ = expect_all_engines_match(var r, src.as_bytes(), false);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 6 {
+        region r(mem::page_backing()) {
+            var expect_par = false;
+            let src = fuzz_gen_par_wave_spec(var r, i, var rng, var expect_par);
+            let _ = expect_all_engines_match(var r, src.as_bytes(), expect_par);
+        }
+        i = i + 1;
+    }
+}
+
+test "num boundary hardening and koto_par_bfs_protocol self-verification" {
+    region r(mem::page_backing()) {
+        let bad_unary =
+            \\theorem BadUnary {
+            \\    var x in [0, 1]
+            \\    ensures sin(x, 1) <= 2
+            \\}
+        ;
+        testing::expect(!num::check_num_source(var r, bad_unary).ok);
+
+        let bad_binary =
+            \\theorem BadBinary {
+            \\    var x in [0, 1]
+            \\    ensures min(x) <= 2
+            \\}
+        ;
+        testing::expect(!num::check_num_source(var r, bad_binary).ok);
+
+        let bad_call_arity =
+            \\def f(a: Real, b: Real) -> Real { a + b }
+            \\theorem BadArity {
+            \\    var x in [0, 1]
+            \\    ensures f(x) <= 2
+            \\}
+        ;
+        testing::expect(!num::check_num_source(var r, bad_call_arity).ok);
+
+        let bad_cycle =
+            \\def cyc_a(x: Real) -> Real { cyc_b(x) }
+            \\def cyc_b(x: Real) -> Real { cyc_a(x) }
+            \\theorem BadCycle {
+            \\    var x in [0, 1]
+            \\    ensures cyc_a(x) <= 2
+            \\}
+        ;
+        testing::expect(!num::check_num_source(var r, bad_cycle).ok);
+
+        let io_h = io::blocking();
+        if fs::read_file(io_h, var r, "examples/koto_par_bfs_protocol.koto", mem::Limit::Bytes(1024 * 1024)) |src| {
+            var parsed = parser::parse(var r, src.as_bytes());
+            testing::expect(parsed.ok);
+            let checked = check::check_spec(var r, var parsed.spec);
+            testing::expect(checked.ok);
+            let exp = eval::explore(var r, parsed.spec);
+            testing::expect(!exp.eval_error);
+            testing::expect(!exp.truncated);
+            testing::expect(exp.distinct_states > 500);
+            var ii: i64 = 0;
+            while exp.inv_results.at(ii) |ir| {
+                testing::expect(ir.passed);
+                ii = ii + 1;
+            }
+            var ri: i64 = 0;
+            while exp.reach_results.at(ri) |rr| {
+                testing::expect(rr.reached);
+                ri = ri + 1;
+            }
+            var li: i64 = 0;
+            while exp.liveness_results.at(li) |lr| {
+                testing::expect(lr.passed);
+                li = li + 1;
+            }
+            var mi: i64 = 0;
+            while exp.mutant_results.at(mi) |mr| {
+                testing::expect(mr.passed);
+                mi = mi + 1;
+            }
+        } else |_| {
+            testing::expect(false);
+        }
+    }
+}

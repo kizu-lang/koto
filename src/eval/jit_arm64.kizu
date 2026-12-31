@@ -117,6 +117,12 @@ const jit_r_state_w: u32 = 26;
 const jit_r_post_w: u32 = 27;
 const jit_r_clen: u32 = 28;
 
+const jit_prot_rwx: i32 = 7;
+const jit_map_flags: i32 = 6146;
+const jit_page_size: usize = 16384;
+const jit_max_ht_cap: i64 = 1073741824;
+const jit_max_cand_cap: i64 = 4194304;
+
 pub fn jit_arm64_supported() -> bool {
     comptime if std::target::is_darwin() and std::target::is_arm64() {
         return true;
@@ -128,27 +134,39 @@ pub fn jit_arm64_supported() -> bool {
 fn jit_os_alloc_exec(insns: []u32, var out_map_len: usize) -> usize {
     comptime if std::target::is_darwin() and std::target::is_arm64() {
         let count = mem::count<u32>(insns);
-        if count <= 0 {
+        if count <= 0 or count > a64_max_insns {
             out_map_len = 0;
             return 0;
         }
         let byte_len = cast<usize>(count) * 4;
-        let page: usize = 16384;
+        let page = jit_page_size;
         let map_len = ((byte_len + page - 1) / page) * page;
-        let raw = unsafe mmap(null, map_len, 7, 6146, -1, 0);
-        let addr = unsafe int_from_ptr<usize>(raw);
-        if addr == 0 or addr == cast<usize>(0xffffffffffffffff) {
+        if map_len < byte_len or map_len == 0 or (map_len & (page - 1)) != 0 {
             out_map_len = 0;
             return 0;
         }
-        unsafe pthread_jit_write_protect_np(0);
-        var i: i64 = 0;
-        while i < count {
-            let slot = unsafe ptr_from_int<ptr<u32>>(addr + cast<usize>(i) * 4);
-            unsafe slot.* = insns[i];
-            i = i + 1;
+        let raw = unsafe mmap(null, map_len, jit_prot_rwx, jit_map_flags, -1, 0);
+        let addr = unsafe int_from_ptr<usize>(raw);
+        let map_failed = cast<usize>(0xffffffffffffffff);
+        if addr == 0 or addr == map_failed {
+            out_map_len = 0;
+            return 0;
         }
-        unsafe pthread_jit_write_protect_np(1);
+        if (addr & (page - 1)) != 0 {
+            let _ = unsafe munmap(raw, map_len);
+            out_map_len = 0;
+            return 0;
+        }
+        {
+            unsafe pthread_jit_write_protect_np(0);
+            defer unsafe pthread_jit_write_protect_np(1);
+            var i: i64 = 0;
+            while i < count {
+                let slot = unsafe ptr_from_int<ptr<u32>>(addr + cast<usize>(i) * 4);
+                unsafe slot.* = insns[i];
+                i = i + 1;
+            }
+        }
         unsafe sys_icache_invalidate(raw, map_len);
         out_map_len = map_len;
         return addr;
@@ -161,7 +179,9 @@ fn jit_os_alloc_exec(insns: []u32, var out_map_len: usize) -> usize {
 
 fn jit_os_free_exec(addr: usize, map_len: usize) -> void {
     comptime if std::target::is_darwin() and std::target::is_arm64() {
-        if addr != 0 and map_len > 0 {
+        let map_failed = cast<usize>(0xffffffffffffffff);
+        let page_mask = jit_page_size - 1;
+        if addr != 0 and addr != map_failed and map_len > 0 and (addr & page_mask) == 0 and (map_len & page_mask) == 0 {
             let p = unsafe ptr_from_int<ptr<u8>>(addr);
             let _ = unsafe munmap(p, map_len);
         }
@@ -173,6 +193,10 @@ fn jit_os_free_exec(addr: usize, map_len: usize) -> void {
 
 fn jit_os_invoke(code_addr: usize, ctx_ptr: ptr<u64>) -> i64 {
     comptime if std::target::is_darwin() and std::target::is_arm64() {
+        let map_failed = cast<usize>(0xffffffffffffffff);
+        if code_addr == 0 or code_addr == map_failed or (code_addr & 3) != 0 {
+            return jit_rc_bailout;
+        }
         let raw = unsafe ptr_from_int<ptr<const u8>>(code_addr);
         let f = unsafe cast<extern "c" fn(ptr<u64>) -> i64>(raw);
         return unsafe f(ctx_ptr);
@@ -185,6 +209,9 @@ fn jit_os_invoke(code_addr: usize, ctx_ptr: ptr<u64>) -> i64 {
 
 fn jit_os_malloc(bytes: usize) -> usize {
     comptime if std::target::is_darwin() and std::target::is_arm64() {
+        if bytes == 0 {
+            return 0;
+        }
         if unsafe malloc(bytes) |p| {
             return unsafe int_from_ptr<usize>(p);
         }
@@ -197,6 +224,9 @@ fn jit_os_malloc(bytes: usize) -> usize {
 
 fn jit_os_realloc(addr: usize, bytes: usize) -> usize {
     comptime if std::target::is_darwin() and std::target::is_arm64() {
+        if bytes == 0 {
+            return 0;
+        }
         if addr == 0 {
             if unsafe malloc(bytes) |p| {
                 return unsafe int_from_ptr<usize>(p);
@@ -236,20 +266,24 @@ fn jit_os_memset(addr: usize, val: i32, bytes: usize) -> void {
     }
 }
 
-struct JitCode {
+resource struct JitCode {
     addr: usize,
     map_len: usize,
     insn_count: i64,
 }
 
-fn jit_code_deinit(var jc: JitCode) -> void {
-    jit_os_free_exec(jc.addr, jc.map_len);
-    jc.addr = 0;
-    jc.map_len = 0;
-    jc.insn_count = 0;
+fn (move self: JitCode) deinit() -> void {
+    jit_os_free_exec(self.addr, self.map_len);
 }
 
-struct JitBfsBufs {
+fn (self: JitCode) invoke(ctx_ptr: ptr<u64>) -> i64 {
+    if self.addr == 0 or self.map_len == 0 {
+        return jit_rc_bailout;
+    }
+    return jit_os_invoke(self.addr, ctx_ptr);
+}
+
+resource struct JitBfsBufs {
     key_mode: i64,
     cand_stride: i64,
     ht_addr: usize,
@@ -267,65 +301,64 @@ struct JitBfsBufs {
     has_sentinel: bool,
 }
 
-fn jit_bufs_empty(key_mode: i64, cand_stride: i64) -> JitBfsBufs {
-    return JitBfsBufs {
-        key_mode: key_mode,
-        cand_stride: cand_stride,
-        ht_addr: 0,
-        ht_cap: 0,
-        ht_mask: 0,
-        ht_shift: 0,
-        ht_grow_at: 0,
-        states_addr: 0,
-        parent_id_addr: 0,
-        parent_step_addr: 0,
-        buf_cap: 0,
-        state_count: 0,
-        cand_addr: 0,
-        cand_cap: 0,
-        has_sentinel: false,
-    };
-}
-
-fn jit_bufs_deinit(var b: JitBfsBufs) -> void {
-    jit_os_free(b.ht_addr);
-    jit_os_free(b.states_addr);
-    jit_os_free(b.parent_id_addr);
-    jit_os_free(b.parent_step_addr);
-    jit_os_free(b.cand_addr);
-    b.ht_addr = 0;
-    b.states_addr = 0;
-    b.parent_id_addr = 0;
-    b.parent_step_addr = 0;
-    b.cand_addr = 0;
+fn (move self: JitBfsBufs) deinit() -> void {
+    jit_os_free(self.ht_addr);
+    jit_os_free(self.states_addr);
+    jit_os_free(self.parent_id_addr);
+    jit_os_free(self.parent_step_addr);
+    jit_os_free(self.cand_addr);
 }
 
 fn jit_buf_get_state(b: JitBfsBufs, idx: i64) -> u64 {
+    if b.states_addr == 0 or idx < 0 or idx >= b.buf_cap {
+        oom_trap();
+        return 0;
+    }
     let p = unsafe ptr_from_int<ptr<const u64>>(b.states_addr + cast<usize>(idx) * 8);
     return unsafe p.*;
 }
 
-fn jit_buf_set_state(b: JitBfsBufs, idx: i64, val: u64) -> void {
+fn jit_buf_set_state(var b: JitBfsBufs, idx: i64, val: u64) -> void {
+    if b.states_addr == 0 or idx < 0 or idx >= b.buf_cap {
+        oom_trap();
+        return;
+    }
     let p = unsafe ptr_from_int<ptr<u64>>(b.states_addr + cast<usize>(idx) * 8);
     unsafe p.* = val;
 }
 
 fn jit_buf_get_parent_id(b: JitBfsBufs, idx: i64) -> u32 {
+    if b.parent_id_addr == 0 or idx < 0 or idx >= b.buf_cap {
+        oom_trap();
+        return empty_u32;
+    }
     let p = unsafe ptr_from_int<ptr<const u32>>(b.parent_id_addr + cast<usize>(idx) * 4);
     return unsafe p.*;
 }
 
-fn jit_buf_set_parent_id(b: JitBfsBufs, idx: i64, val: u32) -> void {
+fn jit_buf_set_parent_id(var b: JitBfsBufs, idx: i64, val: u32) -> void {
+    if b.parent_id_addr == 0 or idx < 0 or idx >= b.buf_cap {
+        oom_trap();
+        return;
+    }
     let p = unsafe ptr_from_int<ptr<u32>>(b.parent_id_addr + cast<usize>(idx) * 4);
     unsafe p.* = val;
 }
 
 fn jit_buf_get_parent_step(b: JitBfsBufs, idx: i64) -> u32 {
+    if b.parent_step_addr == 0 or idx < 0 or idx >= b.buf_cap {
+        oom_trap();
+        return empty_u32;
+    }
     let p = unsafe ptr_from_int<ptr<const u32>>(b.parent_step_addr + cast<usize>(idx) * 4);
     return unsafe p.*;
 }
 
-fn jit_buf_set_parent_step(b: JitBfsBufs, idx: i64, val: u32) -> void {
+fn jit_buf_set_parent_step(var b: JitBfsBufs, idx: i64, val: u32) -> void {
+    if b.parent_step_addr == 0 or idx < 0 or idx >= b.buf_cap {
+        oom_trap();
+        return;
+    }
     let p = unsafe ptr_from_int<ptr<u32>>(b.parent_step_addr + cast<usize>(idx) * 4);
     unsafe p.* = val;
 }
@@ -338,7 +371,10 @@ fn jit_hash_pos(key: u64, ht_shift: u64, use_key32: bool) -> u64 {
 }
 
 fn jit_ht_insert_rehash(ht_addr: usize, mask: u64, ht_shift: u64, use_key32: bool, key: u64) -> void {
-    var pos = jit_hash_pos(key, ht_shift, use_key32);
+    if ht_addr == 0 {
+        return;
+    }
+    var pos = jit_hash_pos(key, ht_shift, use_key32) & mask;
     if use_key32 {
         let k32 = cast<u32>(key);
         while true {
@@ -361,7 +397,10 @@ fn jit_ht_insert_rehash(ht_addr: usize, mask: u64, ht_shift: u64, use_key32: boo
     }
 }
 
-fn jit_bufs_rehash_cand_pos(b: JitBfsBufs, cand_pos: i64, cand_len: i64) -> void {
+fn jit_bufs_rehash_cand_pos(var b: JitBfsBufs, cand_pos: i64, cand_len: i64) -> void {
+    if b.cand_addr == 0 or cand_pos < 0 or cand_len < cand_pos or cand_len > b.cand_cap {
+        return;
+    }
     let use_key32 = b.key_mode == 0;
     var i = cand_pos;
     if b.cand_stride == 16 {
@@ -387,18 +426,28 @@ fn jit_bufs_rehash_cand_pos(b: JitBfsBufs, cand_pos: i64, cand_len: i64) -> void
     }
 }
 
-fn jit_bufs_init_from_table1(
-    var b: JitBfsBufs,
+fn jit_bufs_new_from_table1(
+    key_mode: i64,
+    cand_stride: i64,
     tbl1: PackedStateTable1,
     max_states_eff: i64,
-) -> bool {
+) -> ?JitBfsBufs {
+    if cand_stride != 16 and cand_stride != 32 {
+        return null;
+    }
     let n = tbl1.states.len();
+    if n < 0 {
+        return null;
+    }
     var hcap = tbl1.cap;
     if hcap < 256 {
         hcap = 256;
     }
-    while (hcap * 5) / 8 <= n and hcap < 1073741824 {
+    while (hcap * 5) / 8 <= n and hcap < jit_max_ht_cap {
         hcap = hcap * 2;
+    }
+    if hcap <= 0 or hcap > jit_max_ht_cap or (hcap & (hcap - 1)) != 0 {
+        return null;
     }
     let grow_at = (hcap * 5) / 8;
     var bcap = if max_states_eff > 0 and max_states_eff < grow_at { max_states_eff } else { grow_at };
@@ -408,42 +457,51 @@ fn jit_bufs_init_from_table1(
     if bcap < 16 {
         bcap = 16;
     }
+    if bcap > jit_max_ht_cap {
+        return null;
+    }
 
-    let use_key32 = b.key_mode == 0;
+    let use_key32 = key_mode == 0;
     let elem_sz: usize = if use_key32 { 4 } else { 8 };
     let ht_bytes = cast<usize>(hcap) * elem_sz;
     let ht_addr = jit_os_malloc(ht_bytes);
     if ht_addr == 0 {
-        return false;
+        return null;
     }
     jit_os_memset(ht_addr, 255, ht_bytes);
 
     let st_addr = jit_os_malloc(cast<usize>(bcap) * 8);
     let pid_addr = jit_os_malloc(cast<usize>(bcap) * 4);
     let pst_addr = jit_os_malloc(cast<usize>(bcap) * 4);
-    let cand_addr = jit_os_malloc(cast<usize>(jit_init_cand_cap) * cast<usize>(b.cand_stride));
+    let cand_addr = jit_os_malloc(cast<usize>(jit_init_cand_cap) * cast<usize>(cand_stride));
     if st_addr == 0 or pid_addr == 0 or pst_addr == 0 or cand_addr == 0 {
         jit_os_free(ht_addr);
         jit_os_free(st_addr);
         jit_os_free(pid_addr);
         jit_os_free(pst_addr);
         jit_os_free(cand_addr);
-        return false;
+        return null;
     }
 
-    b.ht_addr = ht_addr;
-    b.ht_cap = hcap;
-    b.ht_mask = cast<u64>(hcap - 1);
-    b.ht_shift = cast<u64>(math::leading_zeros<u64>(b.ht_mask));
-    b.ht_grow_at = grow_at;
-    b.states_addr = st_addr;
-    b.parent_id_addr = pid_addr;
-    b.parent_step_addr = pst_addr;
-    b.buf_cap = bcap;
-    b.state_count = n;
-    b.cand_addr = cand_addr;
-    b.cand_cap = jit_init_cand_cap;
-    b.has_sentinel = false;
+    let ht_mask = cast<u64>(hcap - 1);
+    let ht_shift = cast<u64>(math::leading_zeros<u64>(ht_mask));
+    var b = JitBfsBufs {
+        key_mode: key_mode,
+        cand_stride: cand_stride,
+        ht_addr: ht_addr,
+        ht_cap: hcap,
+        ht_mask: ht_mask,
+        ht_shift: ht_shift,
+        ht_grow_at: grow_at,
+        states_addr: st_addr,
+        parent_id_addr: pid_addr,
+        parent_step_addr: pst_addr,
+        buf_cap: bcap,
+        state_count: n,
+        cand_addr: cand_addr,
+        cand_cap: jit_init_cand_cap,
+        has_sentinel: false,
+    };
 
     let sslice = tbl1.states.as_slice();
     let pslice = tbl1.parent_id.as_slice();
@@ -451,22 +509,22 @@ fn jit_bufs_init_from_table1(
     var i: i64 = 0;
     while i < n {
         let key = sslice[i];
-        jit_buf_set_state(b, i, key);
-        jit_buf_set_parent_id(b, i, pslice[i]);
-        jit_buf_set_parent_step(b, i, kslice[i]);
+        jit_buf_set_state(var b, i, key);
+        jit_buf_set_parent_id(var b, i, pslice[i]);
+        jit_buf_set_parent_step(var b, i, kslice[i]);
         if b.key_mode == 2 and key == 0xffffffffffffffff {
             b.has_sentinel = true;
         } else {
-            jit_ht_insert_rehash(ht_addr, b.ht_mask, b.ht_shift, use_key32, key);
+            jit_ht_insert_rehash(b.ht_addr, b.ht_mask, b.ht_shift, use_key32, key);
         }
         i = i + 1;
     }
-    return true;
+    return move b;
 }
 
 fn jit_bufs_grow(var b: JitBfsBufs, max_states_eff: i64) -> bool {
     let new_cap = b.ht_cap * 2;
-    if new_cap <= b.ht_cap or new_cap > 1073741824 {
+    if new_cap <= b.ht_cap or new_cap > jit_max_ht_cap {
         return false;
     }
     let use_key32 = b.key_mode == 0;
@@ -501,6 +559,9 @@ fn jit_bufs_grow(var b: JitBfsBufs, max_states_eff: i64) -> bool {
     if target_bcap <= b.state_count {
         target_bcap = b.state_count + 1;
     }
+    if target_bcap <= 0 or target_bcap > jit_max_ht_cap {
+        return false;
+    }
     if target_bcap > b.buf_cap {
         let new_st = jit_os_realloc(b.states_addr, cast<usize>(target_bcap) * 8);
         if new_st == 0 {
@@ -524,7 +585,7 @@ fn jit_bufs_grow(var b: JitBfsBufs, max_states_eff: i64) -> bool {
 
 fn jit_bufs_grow_cand(var b: JitBfsBufs) -> bool {
     let new_cap = b.cand_cap * 2;
-    if new_cap <= b.cand_cap or new_cap > 4194304 {
+    if new_cap <= b.cand_cap or new_cap > jit_max_cand_cap {
         return false;
     }
     let new_cand = jit_os_realloc(b.cand_addr, cast<usize>(new_cap) * cast<usize>(b.cand_stride));
@@ -2136,7 +2197,7 @@ fn jit_check_compact_steps(prog: BcProgram, action_pdoms: array::Array<ActionPar
     return true;
 }
 
-fn compile_bc_jit_arm64(
+fn compile_bc_jit_arm64_in(
     var sr: mem::Region,
     prog: BcProgram,
     num_invs: i64,
@@ -2144,24 +2205,29 @@ fn compile_bc_jit_arm64(
     key_mode: i64,
     compact_step: bool,
     cand_16: bool,
-) -> JitCode {
-    let empty = JitCode { addr: 0, map_len: 0, insn_count: 0 };
-    if !jit_arm64_supported() or !prog.supported or prog.layout.words != 1 {
-        return empty;
+    var out_addr: usize,
+    var out_map_len: usize,
+    var out_insn_count: i64,
+) -> bool {
+    out_addr = 0;
+    out_map_len = 0;
+    out_insn_count = 0;
+    if !jit_arm64_supported() or !verify_bc_program(prog, prog.layout) or prog.layout.words != 1 {
+        return false;
     }
     if num_invs > 64 or prog.reaches.len() > 64 {
-        return empty;
+        return false;
     }
     let max_vreg = if prog.max_regs > prog.max_inv_regs { prog.max_regs } else { prog.max_inv_regs };
     if max_vreg > jit_max_vregs {
-        return empty;
+        return false;
     }
 
     let spill_vregs = if max_vreg > jit_hw_vregs { max_vreg - jit_hw_vregs } else { 0 };
     let local_bytes_raw = (2 + spill_vregs) * 8;
     let local_bytes = ((local_bytes_raw + 15) / 16) * 16;
     if local_bytes > 4080 {
-        return empty;
+        return false;
     }
 
     let use_key32 = key_mode == 0;
@@ -2605,17 +2671,44 @@ fn compile_bc_jit_arm64(
     a64_ret(var sr, var a);
 
     if !a.ok {
-        return empty;
+        return false;
     }
     var map_len: usize = 0;
     let addr = jit_os_alloc_exec(a.code.as_slice(), var map_len);
     if addr == 0 {
-        return empty;
+        return false;
+    }
+    out_addr = addr;
+    out_map_len = map_len;
+    out_insn_count = a.code.len();
+    return true;
+}
+
+fn compile_bc_jit_arm64_owned(
+    prog: BcProgram,
+    num_invs: i64,
+    need_deadlock: bool,
+    key_mode: i64,
+    compact_step: bool,
+    cand_16: bool,
+) -> ?JitCode {
+    var addr: usize = 0;
+    var map_len: usize = 0;
+    var insn_count: i64 = 0;
+    var ok = false;
+    region compile_r(mem::page_backing()) {
+        ok = compile_bc_jit_arm64_in(
+            var compile_r, prog, num_invs, need_deadlock, key_mode, compact_step, cand_16,
+            var addr, var map_len, var insn_count,
+        );
+    }
+    if !ok or addr == 0 {
+        return null;
     }
     return JitCode {
         addr: addr,
         map_len: map_len,
-        insn_count: a.code.len(),
+        insn_count: insn_count,
     };
 }
 
@@ -2868,184 +2961,177 @@ fn run_jit_bfs_1w(
     let compact_step = jit_check_compact_steps(prog, action_pdoms);
     let cand_16 = key_mode == 0 and compact_step;
     let cand_stride: i64 = if cand_16 { 16 } else { 32 };
-    var jc = JitCode { addr: 0, map_len: 0, insn_count: 0 };
-    region compile_r(mem::page_backing()) {
-        jc = compile_bc_jit_arm64(var compile_r, prog, spec.invariants.len(), need_deadlock, key_mode, compact_step, cand_16);
-    }
-    if jc.addr == 0 {
-        return;
-    }
-    defer jit_code_deinit(var jc);
+    if compile_bc_jit_arm64_owned(prog, spec.invariants.len(), need_deadlock, key_mode, compact_step, cand_16) |jc| {
+        defer jc.deinit();
 
-    let max_states_eff = if spec.explore_max_states < max_state_id_u32 {
-        spec.explore_max_states
-    } else {
-        max_state_id_u32
-    };
+        let max_states_eff = if spec.explore_max_states < max_state_id_u32 {
+            spec.explore_max_states
+        } else {
+            max_state_id_u32
+        };
 
-    var bufs = jit_bufs_empty(key_mode, cand_stride);
-    if !jit_bufs_init_from_table1(var bufs, tables.tbl1, max_states_eff) {
-        return;
-    }
-    defer jit_bufs_deinit(var bufs);
+        if jit_bufs_new_from_table1(key_mode, cand_stride, tables.tbl1, max_states_eff) |var bufs| {
+            defer bufs.deinit();
 
-    jit_compiled = true;
+            jit_compiled = true;
 
-    var first_dl: i64 = -1;
-    if need_deadlock {
-        var u: i64 = 0;
-        while u < qhead_in {
-            if !bitflags_get(tables.enabled_bits, u) {
-                first_dl = u;
-                break;
+            var first_dl: i64 = -1;
+            if need_deadlock {
+                var u: i64 = 0;
+                while u < qhead_in {
+                    if !bitflags_get(tables.enabled_bits, u) {
+                        first_dl = u;
+                        break;
+                    }
+                    u = u + 1;
+                }
             }
-            u = u + 1;
-        }
-    }
 
-    var ptable_addr: usize = 0;
-    if prog.param_table.len() > 0 {
-        let pview = prog.param_table.as_slice();
-        ptable_addr = unsafe int_from_ptr<usize>(ptr_of(pview));
-    }
-
-    var ctx = [32]u64{};
-    ctx[jit_ctx_ht_ptr] = cast<u64>(bufs.ht_addr);
-    ctx[jit_ctx_ht_mask] = bufs.ht_mask;
-    ctx[jit_ctx_states_ptr] = cast<u64>(bufs.states_addr);
-    ctx[jit_ctx_parent_id_ptr] = cast<u64>(bufs.parent_id_addr);
-    ctx[jit_ctx_parent_step_ptr] = cast<u64>(bufs.parent_step_addr);
-    ctx[jit_ctx_cand_ptr] = cast<u64>(bufs.cand_addr);
-    ctx[jit_ctx_cand_cap] = cast<u64>(bufs.cand_cap);
-    ctx[jit_ctx_param_table_ptr] = cast<u64>(ptable_addr);
-    ctx[jit_ctx_qhead] = cast<u64>(qhead_in);
-    ctx[jit_ctx_state_count] = cast<u64>(bufs.state_count);
-    ctx[jit_ctx_total_edges] = cast<u64>(total_edges);
-    ctx[jit_ctx_grow_limit] = cast<u64>(jit_bufs_grow_limit(bufs));
-    ctx[jit_ctx_max_states] = cast<u64>(max_states_eff);
-    ctx[jit_ctx_cand_pos] = 0;
-    ctx[jit_ctx_cand_len] = 0;
-    ctx[jit_ctx_inv_active_mask] = jit_build_inv_mask(spec, inv_passed);
-    ctx[jit_ctx_reach_active_mask] = jit_build_reach_mask(spec, reach_done);
-    ctx[jit_ctx_first_deadlock_id] = cast<u64>(first_dl);
-    ctx[jit_ctx_truncated] = if truncated { 1 } else { 0 };
-    ctx[jit_ctx_has_sentinel] = if bufs.has_sentinel { 1 } else { 0 };
-    ctx[jit_ctx_event_state_id] = 0;
-    ctx[jit_ctx_event_conj_idx] = 0;
-    ctx[jit_ctx_event_action_idx] = 0;
-    ctx[jit_ctx_event_word] = 0;
-    ctx[jit_ctx_bail_kind] = 0;
-    ctx[jit_ctx_ht_shift] = bufs.ht_shift;
-
-    let pack_meta = prog.pack_meta.as_slice();
-    let pack_mask = prog.pack_mask.as_slice();
-    let pack_min = prog.pack_min.as_slice();
-    let acts = prog.actions.as_slice();
-    let nslots = prog.layout.total_slots;
-
-    while true {
-        var rc: i64 = 0;
-        {
-            let ctx_view = ctx.as_mut_slice();
-            rc = jit_os_invoke(jc.addr, mut_ptr_of(ctx_view));
-        }
-        bufs.state_count = cast<i64>(ctx[jit_ctx_state_count]);
-        bufs.has_sentinel = ctx[jit_ctx_has_sentinel] != 0;
-        if rc == jit_rc_done {
-            break;
-        }
-        if rc == jit_rc_need_grow {
-            if !jit_bufs_grow(var bufs, max_states_eff) {
-                bail_kind = 1;
-                return;
+            var ptable_addr: usize = 0;
+            if prog.param_table.len() > 0 {
+                let pview = prog.param_table.as_slice();
+                ptable_addr = unsafe int_from_ptr<usize>(ptr_of(pview));
             }
-            jit_bufs_rehash_cand_pos(bufs, cast<i64>(ctx[jit_ctx_cand_pos]), cast<i64>(ctx[jit_ctx_cand_len]));
+
+            var ctx = [32]u64{};
             ctx[jit_ctx_ht_ptr] = cast<u64>(bufs.ht_addr);
             ctx[jit_ctx_ht_mask] = bufs.ht_mask;
-            ctx[jit_ctx_ht_shift] = bufs.ht_shift;
             ctx[jit_ctx_states_ptr] = cast<u64>(bufs.states_addr);
             ctx[jit_ctx_parent_id_ptr] = cast<u64>(bufs.parent_id_addr);
             ctx[jit_ctx_parent_step_ptr] = cast<u64>(bufs.parent_step_addr);
-            ctx[jit_ctx_grow_limit] = cast<u64>(jit_bufs_grow_limit(bufs));
-            continue;
-        }
-        if rc == jit_rc_need_cand_grow {
-            if !jit_bufs_grow_cand(var bufs) {
-                bail_kind = 1;
-                return;
-            }
             ctx[jit_ctx_cand_ptr] = cast<u64>(bufs.cand_addr);
             ctx[jit_ctx_cand_cap] = cast<u64>(bufs.cand_cap);
-            continue;
-        }
-        if rc == jit_rc_inv_fail {
-            let sid = cast<i64>(ctx[jit_ctx_event_state_id]);
-            let ai = cast<i64>(ctx[jit_ctx_event_action_idx]);
-            let ev_word = ctx[jit_ctx_event_word];
-            let act = acts[ai];
-            bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, ev_word, var inv_slots);
-            jit_check_state_action_conjuncts(
-                var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
-                bufs, inv_slots, sid, act.check_conj_start, act.check_conj_len,
-                var inv_regs, var inv_passed, var active_invs, var heap, var inv_results, var bail_kind,
-            );
-            if bail_kind != 0 {
-                return;
-            }
-            if active_reaches > 0 {
-                jit_check_state_reaches(
-                    var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
-                    bufs, inv_slots, sid,
-                    var inv_regs, var reach_done, var active_reaches, var heap, var reach_results, var bail_kind,
-                );
-                if bail_kind != 0 {
-                    return;
-                }
-            }
+            ctx[jit_ctx_param_table_ptr] = cast<u64>(ptable_addr);
+            ctx[jit_ctx_qhead] = cast<u64>(qhead_in);
+            ctx[jit_ctx_state_count] = cast<u64>(bufs.state_count);
+            ctx[jit_ctx_total_edges] = cast<u64>(total_edges);
+            ctx[jit_ctx_grow_limit] = cast<u64>(jit_bufs_grow_limit(bufs));
+            ctx[jit_ctx_max_states] = cast<u64>(max_states_eff);
+            ctx[jit_ctx_cand_pos] = 0;
+            ctx[jit_ctx_cand_len] = 0;
             ctx[jit_ctx_inv_active_mask] = jit_build_inv_mask(spec, inv_passed);
             ctx[jit_ctx_reach_active_mask] = jit_build_reach_mask(spec, reach_done);
-            continue;
-        }
-        if rc == jit_rc_reach {
-            let sid = cast<i64>(ctx[jit_ctx_event_state_id]);
-            let ev_word = ctx[jit_ctx_event_word];
-            bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, ev_word, var inv_slots);
-            jit_check_state_reaches(
-                var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
-                bufs, inv_slots, sid,
-                var inv_regs, var reach_done, var active_reaches, var heap, var reach_results, var bail_kind,
-            );
-            if bail_kind != 0 {
+            ctx[jit_ctx_first_deadlock_id] = cast<u64>(first_dl);
+            ctx[jit_ctx_truncated] = if truncated { 1 } else { 0 };
+            ctx[jit_ctx_has_sentinel] = if bufs.has_sentinel { 1 } else { 0 };
+            ctx[jit_ctx_event_state_id] = 0;
+            ctx[jit_ctx_event_conj_idx] = 0;
+            ctx[jit_ctx_event_action_idx] = 0;
+            ctx[jit_ctx_event_word] = 0;
+            ctx[jit_ctx_bail_kind] = 0;
+            ctx[jit_ctx_ht_shift] = bufs.ht_shift;
+
+            let pack_meta = prog.pack_meta.as_slice();
+            let pack_mask = prog.pack_mask.as_slice();
+            let pack_min = prog.pack_min.as_slice();
+            let acts = prog.actions.as_slice();
+            let nslots = prog.layout.total_slots;
+
+            while true {
+                var rc: i64 = 0;
+                {
+                    let ctx_view = ctx.as_mut_slice();
+                    rc = jc.invoke(mut_ptr_of(ctx_view));
+                }
+                bufs.state_count = cast<i64>(ctx[jit_ctx_state_count]);
+                bufs.has_sentinel = ctx[jit_ctx_has_sentinel] != 0;
+                if rc == jit_rc_done {
+                    break;
+                }
+                if rc == jit_rc_need_grow {
+                    if !jit_bufs_grow(var bufs, max_states_eff) {
+                        bail_kind = 1;
+                        return;
+                    }
+                    jit_bufs_rehash_cand_pos(var bufs, cast<i64>(ctx[jit_ctx_cand_pos]), cast<i64>(ctx[jit_ctx_cand_len]));
+                    ctx[jit_ctx_ht_ptr] = cast<u64>(bufs.ht_addr);
+                    ctx[jit_ctx_ht_mask] = bufs.ht_mask;
+                    ctx[jit_ctx_ht_shift] = bufs.ht_shift;
+                    ctx[jit_ctx_states_ptr] = cast<u64>(bufs.states_addr);
+                    ctx[jit_ctx_parent_id_ptr] = cast<u64>(bufs.parent_id_addr);
+                    ctx[jit_ctx_parent_step_ptr] = cast<u64>(bufs.parent_step_addr);
+                    ctx[jit_ctx_grow_limit] = cast<u64>(jit_bufs_grow_limit(bufs));
+                    continue;
+                }
+                if rc == jit_rc_need_cand_grow {
+                    if !jit_bufs_grow_cand(var bufs) {
+                        bail_kind = 1;
+                        return;
+                    }
+                    ctx[jit_ctx_cand_ptr] = cast<u64>(bufs.cand_addr);
+                    ctx[jit_ctx_cand_cap] = cast<u64>(bufs.cand_cap);
+                    continue;
+                }
+                if rc == jit_rc_inv_fail {
+                    let sid = cast<i64>(ctx[jit_ctx_event_state_id]);
+                    let ai = cast<i64>(ctx[jit_ctx_event_action_idx]);
+                    let ev_word = ctx[jit_ctx_event_word];
+                    let act = acts[ai];
+                    bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, ev_word, var inv_slots);
+                    jit_check_state_action_conjuncts(
+                        var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                        bufs, inv_slots, sid, act.check_conj_start, act.check_conj_len,
+                        var inv_regs, var inv_passed, var active_invs, var heap, var inv_results, var bail_kind,
+                    );
+                    if bail_kind != 0 {
+                        return;
+                    }
+                    if active_reaches > 0 {
+                        jit_check_state_reaches(
+                            var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                            bufs, inv_slots, sid,
+                            var inv_regs, var reach_done, var active_reaches, var heap, var reach_results, var bail_kind,
+                        );
+                        if bail_kind != 0 {
+                            return;
+                        }
+                    }
+                    ctx[jit_ctx_inv_active_mask] = jit_build_inv_mask(spec, inv_passed);
+                    ctx[jit_ctx_reach_active_mask] = jit_build_reach_mask(spec, reach_done);
+                    continue;
+                }
+                if rc == jit_rc_reach {
+                    let sid = cast<i64>(ctx[jit_ctx_event_state_id]);
+                    let ev_word = ctx[jit_ctx_event_word];
+                    bc_unpack_1w(pack_meta, pack_mask, pack_min, nslots, ev_word, var inv_slots);
+                    jit_check_state_reaches(
+                        var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                        bufs, inv_slots, sid,
+                        var inv_regs, var reach_done, var active_reaches, var heap, var reach_results, var bail_kind,
+                    );
+                    if bail_kind != 0 {
+                        return;
+                    }
+                    ctx[jit_ctx_reach_active_mask] = jit_build_reach_mask(spec, reach_done);
+                    continue;
+                }
+                if rc == jit_rc_deadlock {
+                    continue;
+                }
+                if rc == jit_rc_truncated {
+                    truncated = true;
+                    continue;
+                }
+                let bk = cast<i64>(ctx[jit_ctx_bail_kind]);
+                bail_kind = if bk == 2 { 2 } else { 1 };
                 return;
             }
-            ctx[jit_ctx_reach_active_mask] = jit_build_reach_mask(spec, reach_done);
-            continue;
-        }
-        if rc == jit_rc_deadlock {
-            continue;
-        }
-        if rc == jit_rc_truncated {
-            truncated = true;
-            continue;
-        }
-        let bk = cast<i64>(ctx[jit_ctx_bail_kind]);
-        bail_kind = if bk == 2 { 2 } else { 1 };
-        return;
-    }
 
-    jit_distinct_states = cast<i64>(ctx[jit_ctx_state_count]);
-    total_edges = cast<i64>(ctx[jit_ctx_total_edges]);
-    truncated = truncated or ctx[jit_ctx_truncated] != 0;
-    jit_deadlock_id = cast<i64>(ctx[jit_ctx_first_deadlock_id]);
-    if need_deadlock and jit_deadlock_id >= 0 {
-        jit_deadlock_trace = jit_build_trace(
-            var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
-            bufs, var heap, jit_deadlock_id,
-        );
+            jit_distinct_states = cast<i64>(ctx[jit_ctx_state_count]);
+            total_edges = cast<i64>(ctx[jit_ctx_total_edges]);
+            truncated = truncated or ctx[jit_ctx_truncated] != 0;
+            jit_deadlock_id = cast<i64>(ctx[jit_ctx_first_deadlock_id]);
+            if need_deadlock and jit_deadlock_id >= 0 {
+                jit_deadlock_trace = jit_build_trace(
+                    var out_r, spec, prog, const_vals, mutant_idx, action_ov_idx, action_pdoms,
+                    bufs, var heap, jit_deadlock_id,
+                );
+            }
+        }
     }
 }
 
-fn compile_par_jit_arm64(
+fn compile_par_jit_arm64_in(
     var sr: mem::Region,
     prog: BcProgram,
     num_invs: i64,
@@ -3054,27 +3140,32 @@ fn compile_par_jit_arm64(
     compact_step: bool,
     cand_16: bool,
     par_shard_bits: u64,
-) -> JitCode {
-    let empty = JitCode { addr: 0, map_len: 0, insn_count: 0 };
-    if !jit_arm64_supported() or !prog.supported or prog.layout.words != 1 {
-        return empty;
+    var out_addr: usize,
+    var out_map_len: usize,
+    var out_insn_count: i64,
+) -> bool {
+    out_addr = 0;
+    out_map_len = 0;
+    out_insn_count = 0;
+    if !jit_arm64_supported() or !verify_bc_program(prog, prog.layout) or prog.layout.words != 1 {
+        return false;
     }
     if num_invs > 64 or prog.reaches.len() > 64 {
-        return empty;
+        return false;
     }
     if par_shard_bits != 1 and par_shard_bits != 2 {
-        return empty;
+        return false;
     }
     let max_vreg = if prog.max_regs > prog.max_inv_regs { prog.max_regs } else { prog.max_inv_regs };
     if max_vreg > jit_max_vregs {
-        return empty;
+        return false;
     }
 
     let spill_vregs = if max_vreg > jit_hw_vregs { max_vreg - jit_hw_vregs } else { 0 };
     let local_bytes_raw = (2 + spill_vregs) * 8;
     let local_bytes = ((local_bytes_raw + 15) / 16) * 16;
     if local_bytes > 4080 {
-        return empty;
+        return false;
     }
 
     let use_key32 = key_mode == 0;
@@ -3573,16 +3664,44 @@ fn compile_par_jit_arm64(
     a64_ret(var sr, var a);
 
     if !a.ok {
-        return empty;
+        return false;
     }
     var map_len: usize = 0;
     let addr = jit_os_alloc_exec(a.code.as_slice(), var map_len);
     if addr == 0 {
-        return empty;
+        return false;
+    }
+    out_addr = addr;
+    out_map_len = map_len;
+    out_insn_count = a.code.len();
+    return true;
+}
+
+fn compile_par_jit_arm64_owned(
+    prog: BcProgram,
+    num_invs: i64,
+    need_deadlock: bool,
+    key_mode: i64,
+    compact_step: bool,
+    cand_16: bool,
+    par_shard_bits: u64,
+) -> ?JitCode {
+    var addr: usize = 0;
+    var map_len: usize = 0;
+    var insn_count: i64 = 0;
+    var ok = false;
+    region compile_r(mem::page_backing()) {
+        ok = compile_par_jit_arm64_in(
+            var compile_r, prog, num_invs, need_deadlock, key_mode, compact_step, cand_16, par_shard_bits,
+            var addr, var map_len, var insn_count,
+        );
+    }
+    if !ok or addr == 0 {
+        return null;
     }
     return JitCode {
         addr: addr,
         map_len: map_len,
-        insn_count: a.code.len(),
+        insn_count: insn_count,
     };
 }

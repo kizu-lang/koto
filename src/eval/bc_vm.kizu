@@ -5,6 +5,323 @@ import std::math;
 import std::mem;
 import std::string;
 
+fn bc_verify_code_range(
+    prog: BcProgram,
+    layout: StateLayout,
+    start: i64,
+    len: i64,
+    num_regs: i64,
+    max_reg_cap: i64,
+    is_action: bool,
+    allow_post: bool,
+    expected_action_idx: i64,
+) -> bool {
+    let code_len = prog.code_op.len();
+    if start < 0 or len <= 0 or start + len > code_len {
+        return false;
+    }
+    if num_regs < 0 or num_regs > max_reg_cap or num_regs > bc_max_field_12 {
+        return false;
+    }
+    let end = start + len;
+    let nslots = layout.total_slots;
+    let nschemas = layout.map_schemas.len();
+    let ptable_len = prog.param_table.len();
+    let nacts = prog.actions.len();
+    let code_op = prog.code_op.as_slice();
+    let code_imm = prog.code_imm.as_slice();
+
+    var pc = start;
+    while pc < end {
+        let w = code_op[pc];
+        let op = w & 255;
+        let dst = cast<i64>((w >> 8) & 4095);
+        let a = cast<i64>((w >> 20) & 4095);
+        let b = cast<i64>((w >> 32) & 4095);
+        let aux = cast<i64>(w >> 44);
+        let imm = code_imm[pc];
+        if op > bc_max_op_tag or aux < 0 or aux > bc_max_aux_20 {
+            return false;
+        }
+        if op == 0 or op == 1 {
+        } else if op == 2 {
+            if aux != 0 and aux != 1 { return false; }
+        } else if op == 3 {
+            if is_action or a >= num_regs { return false; }
+        } else if op == 4 {
+            if is_action { return false; }
+        } else if op == 5 {
+            if dst >= num_regs { return false; }
+        } else if op == 6 or op == 19 or op == 21 or op == 23 or op == 25 or op == 27 or op == 29 or op == 30 or op == 32 or op == 34 or (op >= 42 and op <= 47) or op == 51 {
+            if dst >= num_regs or a >= num_regs { return false; }
+        } else if op == 7 {
+            if !is_action or dst >= num_regs or a >= num_regs or aux >= ptable_len { return false; }
+        } else if op == 8 {
+            if dst >= num_regs or aux >= nslots { return false; }
+        } else if op == 9 {
+            if dst >= num_regs or a >= num_regs or b <= 0 or aux + b > nslots { return false; }
+        } else if op == 10 {
+            if !allow_post or dst >= num_regs or aux >= nslots { return false; }
+        } else if op == 11 {
+            if !allow_post or dst >= num_regs or a >= num_regs or b <= 0 or aux + b > nslots { return false; }
+        } else if op == 12 {
+            if dst >= num_regs or aux + b > nslots { return false; }
+        } else if op == 13 {
+            if !allow_post or dst >= num_regs or aux + b > nslots { return false; }
+        } else if op == 14 {
+            if !is_action { return false; }
+        } else if op == 15 {
+            if !is_action or a >= nslots or b >= num_regs { return false; }
+        } else if op == 16 {
+            if !is_action or a >= nslots { return false; }
+        } else if op == 17 {
+            if !is_action or a >= num_regs or b >= num_regs or imm <= 0 or aux + imm > nslots { return false; }
+        } else if op == 18 {
+            if !is_action or aux >= nacts { return false; }
+            if expected_action_idx >= 0 and aux != expected_action_idx { return false; }
+            if b != 0 and a >= num_regs { return false; }
+        } else if op == 20 or op == 22 or op == 24 or op == 26 or op == 28 or op == 31 or op == 33 or op == 35 or (op >= 36 and op <= 41) or op == 48 or op == 49 or op == 50 or op == 52 or op == 53 {
+            if dst >= num_regs or a >= num_regs or b >= num_regs { return false; }
+        } else if op == 54 {
+            if dst >= num_regs or a >= num_regs or aux < start or aux >= end { return false; }
+        } else if op == 55 or op == 57 {
+            if dst >= num_regs or a >= num_regs or b >= num_regs or aux >= nschemas { return false; }
+        } else if op == 56 {
+            if dst >= num_regs or a >= num_regs or b >= num_regs or imm < 0 or imm >= num_regs or aux >= nschemas { return false; }
+        } else if op == 58 or op == 59 {
+            if dst >= num_regs or a >= num_regs or aux >= nschemas { return false; }
+        } else if op == 60 {
+            if aux < start or aux >= end { return false; }
+        } else if op == 61 or op == 62 or (op >= 69 and op <= 77) {
+            if a >= num_regs or aux < start or aux >= end { return false; }
+        } else if op >= 63 and op <= 68 {
+            if a >= num_regs or b >= num_regs or aux < start or aux >= end { return false; }
+        } else if op == 78 {
+            if a >= num_regs or b >= num_regs { return false; }
+        } else {
+            return false;
+        }
+        pc = pc + 1;
+    }
+
+    let last_op = code_op[end - 1] & 255;
+    if is_action {
+        if last_op != 1 and last_op != 2 and last_op != 60 {
+            return false;
+        }
+    } else {
+        if last_op != 1 and last_op != 2 and last_op != 3 and last_op != 4 and last_op != 60 {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn verify_bc_program(prog: BcProgram, layout: StateLayout) -> bool {
+    if !prog.supported or !layout.supported {
+        return false;
+    }
+    let nslots = layout.total_slots;
+    let nwords = layout.words;
+    if nslots <= 0 or nslots > bc_max_field_12 or nwords <= 0 or nwords > 65535 {
+        return false;
+    }
+    if prog.layout.total_slots != nslots or prog.layout.words != nwords {
+        return false;
+    }
+    if layout.slots.len() != nslots or prog.layout.slots.len() != nslots {
+        return false;
+    }
+    if prog.slot_packs.len() != nslots
+        or prog.pack_meta.len() != nslots
+        or prog.pack_mask.len() != nslots
+        or prog.pack_clear.len() != nslots
+        or prog.pack_min.len() != nslots
+        or prog.pack_limit.len() != nslots {
+        return false;
+    }
+    if prog.layout.map_schemas.len() != layout.map_schemas.len() or layout.map_schemas.len() > bc_max_aux_20 + 1 {
+        return false;
+    }
+    if prog.max_regs < 0 or prog.max_regs > bc_max_field_12 or prog.max_inv_regs < 0 or prog.max_inv_regs > bc_max_field_12 {
+        return false;
+    }
+    if prog.actions.len() > bc_max_aux_20 + 1 {
+        return false;
+    }
+
+    var si: i64 = 0;
+    while si < nslots {
+        if layout.slots.get(si) |sl| {
+            if sl.word_idx < 0 or sl.word_idx >= nwords or sl.bit_offset < 0 or sl.bit_offset >= 64 or sl.bit_width <= 0 or sl.bit_offset + sl.bit_width > 64 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if prog.slot_packs.get(si) |sp| {
+            if sp.word_idx < 0 or sp.word_idx >= nwords or sp.bit_offset >= 64 or sp.set_shift >= 64 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if prog.pack_meta.get(si) |pm| {
+            let pk = pm & 7;
+            let wi = cast<i64>((pm >> 24) & 65535);
+            if pk > 4 or wi < 0 or wi >= nwords {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        si = si + 1;
+    }
+
+    let code_len = prog.code.len();
+    if code_len < 0 or code_len > bc_max_code_len or prog.code_op.len() != code_len or prog.code_imm.len() != code_len {
+        return false;
+    }
+    var pc: i64 = 0;
+    while pc < code_len {
+        if prog.code.get(pc) |inst| {
+            var ew: u64 = 0;
+            var eimm: i64 = 0;
+            if !bc_encode_inst_checked(inst, var ew, var eimm) {
+                return false;
+            }
+            if prog.code_op.get(pc) |opw| {
+                if opw != ew { return false; }
+            } else {
+                return false;
+            }
+            if prog.code_imm.get(pc) |imv| {
+                if imv != eimm { return false; }
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        pc = pc + 1;
+    }
+
+    let nconj = prog.conjuncts.len();
+    var aci: i64 = 0;
+    while prog.action_conjuncts.get(aci) |cj_idx| {
+        if cj_idx < 0 or cj_idx >= nconj {
+            return false;
+        }
+        aci = aci + 1;
+    }
+
+    var ci: i64 = 0;
+    while prog.conjuncts.get(ci) |cj| {
+        if cj.inv_idx < 0 {
+            return false;
+        }
+        if !bc_verify_code_range(prog, layout, cj.code_start, cj.code_len, cj.num_regs, prog.max_inv_regs, false, false, -1) {
+            return false;
+        }
+        ci = ci + 1;
+    }
+
+    var pii: i64 = 0;
+    while prog.prime_invs.get(pii) |pi| {
+        if pi.inv_idx < 0 {
+            return false;
+        }
+        if !bc_verify_code_range(prog, layout, pi.code_start, pi.code_len, pi.num_regs, prog.max_inv_regs, false, true, -1) {
+            return false;
+        }
+        pii = pii + 1;
+    }
+
+    var ri: i64 = 0;
+    while prog.reaches.get(ri) |rc| {
+        if rc.prop_idx < 0 {
+            return false;
+        }
+        if !bc_verify_code_range(prog, layout, rc.code_start, rc.code_len, rc.num_regs, prog.max_inv_regs, false, false, -1) {
+            return false;
+        }
+        ri = ri + 1;
+    }
+
+    var li: i64 = 0;
+    while prog.liveness_preds.get(li) |lp| {
+        if lp.lv_idx < 0 {
+            return false;
+        }
+        if !bc_verify_code_range(prog, layout, lp.cond_a_start, lp.cond_a_len, lp.cond_a_regs, prog.max_inv_regs, false, false, -1) {
+            return false;
+        }
+        if lp.kind == ast::LivenessKind::LeadsTo {
+            if !bc_verify_code_range(prog, layout, lp.cond_b_start, lp.cond_b_len, lp.cond_b_regs, prog.max_inv_regs, false, false, -1) {
+                return false;
+            }
+        }
+        li = li + 1;
+    }
+
+    let ac_len = prog.action_conjuncts.len();
+    var ai: i64 = 0;
+    while prog.actions.get(ai) |act| {
+        if act.action_idx != ai {
+            return false;
+        }
+        if act.check_conj_start < 0 or act.check_conj_len < 0 or act.check_conj_start + act.check_conj_len > ac_len {
+            return false;
+        }
+        if !bc_verify_code_range(prog, layout, act.code_start, act.code_len, act.num_regs, prog.max_regs, true, false, ai) {
+            return false;
+        }
+        ai = ai + 1;
+    }
+    return true;
+}
+
+fn verify_bc_program_for_spec(prog: BcProgram, spec: ast::Spec) -> bool {
+    if !verify_bc_program(prog, prog.layout) {
+        return false;
+    }
+    if prog.actions.len() != spec.actions.len() {
+        return false;
+    }
+    let ninvs = spec.invariants.len();
+    var ci: i64 = 0;
+    while prog.conjuncts.get(ci) |cj| {
+        if cj.inv_idx < 0 or cj.inv_idx >= ninvs {
+            return false;
+        }
+        ci = ci + 1;
+    }
+    var pii: i64 = 0;
+    while prog.prime_invs.get(pii) |pi| {
+        if pi.inv_idx < 0 or pi.inv_idx >= ninvs {
+            return false;
+        }
+        pii = pii + 1;
+    }
+    let nrc = spec.reaches.len();
+    var ri: i64 = 0;
+    while prog.reaches.get(ri) |rc| {
+        if rc.prop_idx < 0 or rc.prop_idx >= nrc {
+            return false;
+        }
+        ri = ri + 1;
+    }
+    let nlv = spec.liveness.len();
+    var li: i64 = 0;
+    while prog.liveness_preds.get(li) |lp| {
+        if lp.lv_idx < 0 or lp.lv_idx >= nlv {
+            return false;
+        }
+        li = li + 1;
+    }
+    return true;
+}
+
 fn bc_checked_mul(a: i64, b: i64, var ok: bool) -> i64 {
     if a == 0 or b == 0 {
         return 0;
@@ -407,7 +724,9 @@ fn bc_exec_all_actions_1w(
             6 => { regs[cast<i64>((w >> 8) & 4095)] = regs[cast<i64>((w >> 20) & 4095)]; },
             7 => {
                 let ptable = prog.param_table.as_slice();
-                regs[cast<i64>((w >> 8) & 4095)] = ptable[cast<i64>(w >> 44) + regs[cast<i64>((w >> 20) & 4095)]];
+                let tidx = cast<i64>(w >> 44) + regs[cast<i64>((w >> 20) & 4095)];
+                if tidx < 0 or tidx >= mem::count<i64>(ptable) { st.status = 2; return; }
+                regs[cast<i64>((w >> 8) & 4095)] = ptable[tidx];
             },
             8 => { regs[cast<i64>((w >> 8) & 4095)] = pre[cast<i64>(w >> 44)]; },
             9 => {
@@ -1284,7 +1603,11 @@ fn bc_exec_action_mw(
             },
             5 => { regs[cast<i64>((w >> 8) & 4095)] = code_imm[cur_pc]; },
             6 => { regs[cast<i64>((w >> 8) & 4095)] = regs[cast<i64>((w >> 20) & 4095)]; },
-            7 => { regs[cast<i64>((w >> 8) & 4095)] = ptable[cast<i64>(w >> 44) + regs[cast<i64>((w >> 20) & 4095)]]; },
+            7 => {
+                let tidx = cast<i64>(w >> 44) + regs[cast<i64>((w >> 20) & 4095)];
+                if tidx < 0 or tidx >= mem::count<i64>(ptable) { return 2; }
+                regs[cast<i64>((w >> 8) & 4095)] = ptable[tidx];
+            },
             8 => { regs[cast<i64>((w >> 8) & 4095)] = pre[cast<i64>(w >> 44)]; },
             9 => {
                 let idx = regs[cast<i64>((w >> 20) & 4095)];
@@ -2321,7 +2644,7 @@ fn run_bfs_bc(
 
             if !fell_back {
                 let prog = compile_bc_program(var bfs_r, spec, move layout, const_vals, action_pdoms, mutant_idx);
-                if !prog.supported {
+                if !prog.supported or !verify_bc_program_for_spec(prog, spec) {
                     fell_back = true;
                     bail_to_generic = false;
                 } else {
